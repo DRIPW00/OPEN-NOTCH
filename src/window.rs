@@ -233,7 +233,10 @@ pub(crate) fn run() -> Result<()> {
         with_app(|app| app.privacy_info = Some(privacy_info));
 
         // Tray icon with a Quit menu. If the taskbar isn't available, carry on without it.
-        let _tray = tray::Tray::create(instance).ok();
+        let _tray = tray::Tray::create(instance, hwnd).ok();
+        // Volume keys: caught here so the notch's slider replaces Windows' pop-up (keys.rs).
+        let _keys = keys::install(hwnd);
+        with_app(|app| app.update_key_catcher());
 
         run_message_loop();
 
@@ -371,6 +374,12 @@ pub(crate) fn mouse_pos(lparam: LPARAM) -> (f32, f32) {
     (x, y)
 }
 
+/// A mouse message's window point, mapped onto the content as drawn (edge.rs).
+fn content_pos(lparam: LPARAM) -> (f32, f32) {
+    let p = mouse_pos(lparam);
+    with_app(|app| app.content_point(p)).unwrap_or(p)
+}
+
 pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -378,7 +387,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
 
             WM_MOUSEMOVE => {
-                let (x, y) = mouse_pos(lparam);
+                let (x, y) = content_pos(lparam);
                 // Dragging a shelf file out: start Windows' drag outside the app borrow (its
                 // drag loop calls back into this window).
                 if let Some(paths) = with_app(|app| app.shelf_drag_start(x, y)).flatten() {
@@ -388,7 +397,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 }
                 with_app(|app| {
                     if app.dragging.is_some() {
-                        app.drag_to(x);
+                        app.drag_to(x, y);
                         return;
                     }
                     if app.reorder.is_some() {
@@ -522,8 +531,8 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let mut point = POINT { x: sx as i32, y: sy as i32 };
                 let _ = ScreenToClient(hwnd, &mut point);
                 let handled = with_app(|app| {
-                    (msg == WM_MOUSEWHEEL && app.wheel_slider(point.x as f32, point.y as f32, delta))
-                        || app.wheel_shelf(point.x as f32, point.y as f32, delta)
+                    let (x, y) = app.content_point((point.x as f32, point.y as f32));
+                    (msg == WM_MOUSEWHEEL && app.wheel_slider(x, y, delta)) || app.wheel_shelf(x, y, delta)
                 })
                 .unwrap_or(false);
                 if !handled {
@@ -540,7 +549,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
 
             WM_LBUTTONDOWN => {
-                let (x, y) = mouse_pos(lparam);
+                let (x, y) = content_pos(lparam);
                 with_app(|app| {
                     if !app.hovered && app.prefs.click_opens() {
                         // Open on: Click / Both — open now, no hover delay.
@@ -556,7 +565,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
 
             WM_LBUTTONUP => {
-                let (x, y) = mouse_pos(lparam);
+                let (x, y) = content_pos(lparam);
                 with_app(|app| {
                     app.shelf_press = None;
                     if !app.end_drag() {
@@ -640,6 +649,22 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     app.wifi.refresh_list();
                     app.bt.refresh();
                     app.redraw();
+                });
+                LRESULT(0)
+            }
+
+            claude::WM_CLAUDE_UPDATE => {
+                with_app(|app| {
+                    let was_shown = app.claude_shown();
+                    app.claude_usage = app.claude.get();
+                    if claude::should_warn(&app.claude_usage, &mut app.claude_warned) {
+                        app.show_hud(Hud::Claude);
+                    }
+                    if app.claude_shown() != was_shown {
+                        app.claude_resize(); // first numbers turn the bar into the status
+                    } else if app.claude_focus || (app.hovered && app.page_kind() == Page::Claude) {
+                        app.redraw();
+                    }
                 });
                 LRESULT(0)
             }
@@ -748,6 +773,19 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         let _ = app.render();
                     }
                 });
+                LRESULT(0)
+            }
+
+            // Tray menu > Position.
+            keys::WM_VOLUME_KEY => {
+                if let Some(key) = keys::VolumeKey::from_wparam(wparam.0) {
+                    with_app(|app| app.volume_key(key));
+                }
+                LRESULT(0)
+            }
+
+            tray::WM_SET_EDGE => {
+                with_app(|app| app.set_edge(EDGES[wparam.0.min(EDGES.len() - 1)].1));
                 LRESULT(0)
             }
 

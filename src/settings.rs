@@ -2,10 +2,16 @@
 //! the options in Settings. Saved to a small text file (%APPDATA%\OpenNotch\settings.ini)
 //! so they survive restarts.
 
+use crate::edge::Edge;
 use crate::Page;
 
-/// Every page you can arrange (Home is always first and always on).
-const ALL: [Page; 5] = [Page::Music, Page::Shelf, Page::Controls, Page::Network, Page::System];
+/// Every page you can arrange (Home is always first and always on). Claude only while the
+/// feature is switched on (claude::ENABLED).
+const ALL: &[Page] = if crate::claude::ENABLED {
+    &[Page::Music, Page::Shelf, Page::Controls, Page::Network, Page::System, Page::Claude]
+} else {
+    &[Page::Music, Page::Shelf, Page::Controls, Page::Network, Page::System]
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prefs {
@@ -24,6 +30,10 @@ pub struct Prefs {
     pub open_mode: usize,
     /// How long paused music stays on the closed notch: index into PAUSED_HIDE.
     pub paused_hide: usize,
+    /// Settings > General > Replace Windows pop-ups: the notch's slider instead of Windows'.
+    pub replace_flyouts: bool,
+    /// The screen edge the notch sits on.
+    pub edge: Edge,
 }
 
 /// Paused music goes back to the clock after: (label, seconds; None = never).
@@ -72,7 +82,7 @@ fn choice(v: &str, count: usize, default: usize) -> usize {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT }
+        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true }
     }
 }
 
@@ -84,6 +94,7 @@ pub fn name(page: Page) -> &'static str {
         Page::Controls => "Controls",
         Page::Network => "Network",
         Page::System => "System",
+        Page::Claude => "Claude",
     }
 }
 
@@ -95,6 +106,7 @@ fn key(page: Page) -> &'static str {
         Page::Controls => "controls",
         Page::Network => "network",
         Page::System => "system",
+        Page::Claude => "claude",
     }
 }
 
@@ -141,12 +153,14 @@ impl Prefs {
                 }
                 "open" => prefs.open_mode = choice(v, OPEN_MODES.len(), OPEN_HOVER),
                 "paused_hide" => prefs.paused_hide = choice(v, PAUSED_HIDE.len(), PAUSED_HIDE_DEFAULT),
+                "flyouts" => prefs.replace_flyouts = v.trim() != "0",
+                "edge" => prefs.edge = Edge::from_key(v).unwrap_or_default(),
                 _ => {}
             }
         }
         // Keep the order valid: no repeats, and any page missing from it goes at the end.
         let mut order: Vec<Page> = Vec::new();
-        for p in prefs.order.into_iter().chain(ALL) {
+        for p in prefs.order.into_iter().chain(ALL.iter().copied()) {
             if !order.contains(&p) {
                 order.push(p);
             }
@@ -166,7 +180,7 @@ impl Prefs {
     fn text(&self) -> String {
         let list = |pages: &[Page]| pages.iter().map(|p| key(*p)).collect::<Vec<_>>().join(",");
         format!(
-            "order={}\nhidden={}\nlast={}\nalways_show={}\nspeed={}\nhover_ms={}\nopen={}\npaused_hide={}\n",
+            "order={}\nhidden={}\nlast={}\nalways_show={}\nspeed={}\nhover_ms={}\nopen={}\npaused_hide={}\nedge={}\nflyouts={}\n",
             list(&self.order),
             list(&self.hidden),
             key(self.last),
@@ -174,7 +188,9 @@ impl Prefs {
             self.speed,
             self.hover_ms,
             self.open_mode,
-            self.paused_hide
+            self.paused_hide,
+            self.edge.key(),
+            self.replace_flyouts as u8
         )
     }
 

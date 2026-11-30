@@ -1,5 +1,5 @@
 //! The system tray icon (the "show hidden icons" area by the clock).
-//! Click it (left or right) for a menu with "Quit OpenNotch".
+//! Click it (left or right) for a menu: Position (which screen edge) and Quit OpenNotch.
 
 use std::cell::Cell;
 
@@ -9,15 +9,23 @@ use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::edge::EDGES;
+
 /// Message the tray icon sends us when it's clicked.
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const ICON_ID: u32 = 1;
 const MENU_QUIT: usize = 100;
+/// Position submenu items: MENU_EDGE + index into EDGES.
+const MENU_EDGE: usize = 200;
+/// Sent to the notch window to move it to another edge (wparam: index into EDGES).
+pub const WM_SET_EDGE: u32 = WM_APP + 14;
 
 thread_local! {
     static ICON: Cell<HICON> = const { Cell::new(HICON(std::ptr::null_mut())) };
     /// Sent by Windows when Explorer (and the taskbar) restarts; we re-add our icon then.
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    /// The notch window, which the Position menu tells to move.
+    static NOTCH: Cell<isize> = const { Cell::new(0) };
 }
 
 pub struct Tray {
@@ -25,7 +33,8 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub unsafe fn create(instance: HINSTANCE) -> Result<Tray> {
+    pub unsafe fn create(instance: HINSTANCE, notch: HWND) -> Result<Tray> {
+        NOTCH.with(|n| n.set(notch.0 as isize));
         let class_name = w!("OpenNotchTray");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(tray_wnd_proc),
@@ -96,6 +105,16 @@ unsafe fn show_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
     let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("OpenNotch"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    // Position: the four edges, the current one ticked (as saved in Settings).
+    let current = crate::settings::Prefs::load().edge;
+    if let Ok(edges) = CreatePopupMenu() {
+        for (k, (label, edge, _)) in EDGES.iter().enumerate() {
+            let label: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+            let check = if *edge == current { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(edges, MF_STRING | check, MENU_EDGE + k, PCWSTR(label.as_ptr()));
+        }
+        let _ = AppendMenuW(menu, MF_POPUP, edges.0 as usize, w!("Position"));
+    }
     let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit OpenNotch"));
 
     let mut cursor = POINT::default();
@@ -114,8 +133,12 @@ unsafe fn show_menu(hwnd: HWND) {
     let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
 
-    if choice.0 as usize == MENU_QUIT {
+    let choice = choice.0 as usize;
+    if choice == MENU_QUIT {
         PostQuitMessage(0);
+    } else if (MENU_EDGE..MENU_EDGE + EDGES.len()).contains(&choice) {
+        let notch = HWND(NOTCH.with(|n| n.get()) as *mut _);
+        let _ = PostMessageW(Some(notch), WM_SET_EDGE, WPARAM(choice - MENU_EDGE), LPARAM(0));
     }
 }
 

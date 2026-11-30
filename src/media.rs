@@ -171,34 +171,27 @@ impl Media {
     }
 }
 
-/// A song's decoded cover, the size of the picture it came from, and when it was read.
+/// A song's decoded cover and the size of the picture it came from.
 struct Cached {
     art: Arc<Art>,
     size: u64,
-    at: Instant,
-    /// Play state when the watch (re)started: see `rewatch`.
-    status: Status,
     /// The app it belongs to (its AppUserModelID).
     app: String,
 }
 
-/// A play/pause change starts the cover watch again: Apple Music can open with a song loaded
-/// and a placeholder cover, and only fetch the real one when play is pressed.
-fn rewatch(c: &mut Cached, status: Status) {
-    if c.status != status {
-        c.status = status;
-        c.at = Instant::now();
-    }
+/// Apple Music gives each new song a small placeholder cover first and swaps in the real one
+/// later without signalling anything: seconds later usually, but as long as the artwork takes
+/// to download. So every read compares the cover's size; a different size means it was
+/// swapped and is decoded again (reading the size is cheap, decoding only happens on a swap).
+fn cover_swapped(cached_size: u64, now_size: Option<u64>) -> bool {
+    now_size.is_some_and(|n| n != cached_size)
 }
 
-/// How long after loading a cover it is still checked for a silent swap (see `cover_swapped`).
-const COVER_WATCH: Duration = Duration::from_secs(30);
-
-/// Just after Apple Music opens, its first song gets a placeholder cover that the app later
-/// replaces with the real one without signalling anything. While a cover is young, a
-/// different picture size means it was swapped and should be loaded again.
-fn cover_swapped(cached_size: u64, now_size: Option<u64>, age: Duration) -> bool {
-    age < COVER_WATCH && now_size.is_some_and(|n| n != cached_size)
+/// The key the notch's image cache uses for one cover picture: the song plus the picture's
+/// size. The song alone isn't enough: the placeholder and the real cover belong to the same
+/// song, and the notch would keep drawing the placeholder it already had.
+fn art_key(song: u64, size: u64) -> u64 {
+    song ^ size.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 /// The song's cover picture, opened for reading, and its size in bytes.
@@ -438,32 +431,20 @@ impl Reader {
             }
         }
 
-        // Album art: cached per song, but re-checked while young (see cover_swapped).
+        // Album art: cached per song, re-checked on every read (see cover_swapped).
         let key = hash(&[&id, &title, &artist, &album]);
-        if let Some(c) = self.art_cache.get_mut(&key) {
-            rewatch(c, status);
-        }
-        let cached = self.art_cache.get(&key).map(|c| (c.art.clone(), c.size, c.at));
+        let cached = self.art_cache.get(&key).map(|c| (c.art.clone(), c.size));
+        let thumb = open_thumb(&props);
+        let now_size = thumb.as_ref().map(|(_, n)| *n);
         let art = match cached {
-            Some((art, _, at)) if at.elapsed() >= COVER_WATCH => Some(art),
-            cached => {
-                let thumb = open_thumb(&props);
-                let now_size = thumb.as_ref().map(|(_, n)| *n);
-                match cached {
-                    Some((art, size, at)) if !cover_swapped(size, now_size, at.elapsed()) => Some(art),
-                    cached => {
-                        let fresh = thumb.and_then(|(stream, size)| Some((Arc::new(self.decode_art(&stream, key)?), size)));
-                        match fresh {
-                            Some((art, size)) => {
-                                let at = cached.map(|(_, _, at)| at).unwrap_or_else(Instant::now);
-                                self.art_cache.insert(key, Cached { art: art.clone(), size, at, status, app: id.clone() });
-                                Some(art)
-                            }
-                            None => cached.map(|(art, _, _)| art), // keep what we had
-                        }
-                    }
+            Some((art, size)) if !cover_swapped(size, now_size) => Some(art),
+            cached => match thumb.and_then(|(stream, size)| Some((Arc::new(self.decode_art(&stream, art_key(key, size))?), size))) {
+                Some((art, size)) => {
+                    self.art_cache.insert(key, Cached { art: art.clone(), size, app: id.clone() });
+                    Some(art)
                 }
-            }
+                None => cached.map(|(art, _)| art), // keep what we had
+            },
         };
 
         Some(Session {

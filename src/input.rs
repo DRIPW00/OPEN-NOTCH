@@ -1,0 +1,543 @@
+//! Mouse input: hover, clicks and actions, presses and drags (sliders, Settings rows), opening and closing the card, bar mode and the pointer checks, changing edge.
+
+use super::*;
+
+impl App {
+    pub(crate) fn action_at(&self, x: f32, y: f32) -> Option<Action> {
+        self.hits.iter().find(|(r, _)| contains(r, x, y)).map(|(_, a)| a.clone())
+    }
+
+    pub(crate) unsafe fn on_mouse_move(&mut self, x: f32, y: f32) {
+        let action = self.action_at(x, y);
+        if action != self.hover_action {
+            self.set_hover_action(action);
+            if !self.animating {
+                let _ = self.render();
+            }
+        }
+    }
+
+    pub(crate) unsafe fn on_click(&mut self, x: f32, y: f32) {
+        let Some(action) = self.action_at(x, y).filter(Action::clickable) else { return };
+        match action {
+            Action::PagePrev => return self.step_page(-1),
+            Action::PageNext => return self.step_page(1),
+            Action::Mute => {
+                self.audio.toggle_mute();
+                self.sound.muted = !self.sound.muted;
+                return self.redraw();
+            }
+            Action::Picker { input } => {
+                self.sound = self.audio.state(); // freshest device list
+                self.picker = if self.picker == Some(input) { None } else { Some(input) };
+                return self.set_expanded(true); // the card grows/shrinks to fit the list
+            }
+            Action::Device { id, input } => {
+                self.audio.set_default(&id, input);
+                self.sound = self.audio.state();
+                self.picker = None;
+                return self.set_expanded(true);
+            }
+            Action::NetList { bt } => {
+                self.close_password();
+                self.net_list = if self.net_list == Some(bt) { None } else { Some(bt) };
+                if bt {
+                    self.bt.refresh();
+                } else {
+                    self.wifi.refresh_list();
+                }
+                return self.set_expanded(true);
+            }
+            Action::Pin => {
+                self.pinned = !self.pinned;
+                return self.redraw();
+            }
+            Action::OpenSettings => {
+                self.close_password();
+                self.picker = None;
+                self.net_list = None;
+                self.in_settings = true;
+                self.settings_tab = TAB_GENERAL;
+                self.startup = startup::enabled();
+                self.update_stats_wanted();
+                self.sync_rows(true);
+                self.set_hover_action(None);
+                return self.set_expanded(true);
+            }
+            Action::CloseSettings => {
+                self.in_settings = false;
+                self.page = 0;
+                self.page_pos = Ease::new(0.0);
+                self.update_stats_wanted();
+                self.set_hover_action(None);
+                return self.set_expanded(true);
+            }
+            Action::TabToggle(page) => {
+                self.prefs.toggle(page);
+                self.prefs.save();
+                return self.redraw();
+            }
+            Action::TabGrip(_) => return, // dragged, not clicked
+            Action::SettingsTab(i) => {
+                self.settings_tab = i;
+                self.reorder = None;
+                self.sync_rows(true);
+                self.set_hover_action(None);
+                return self.set_expanded(true);
+            }
+            Action::Startup => {
+                self.startup = startup::set(!self.startup);
+                return self.redraw();
+            }
+            Action::ReplaceFlyouts => {
+                self.prefs.replace_flyouts = !self.prefs.replace_flyouts;
+                self.prefs.save();
+                self.update_key_catcher();
+                return self.redraw();
+            }
+            Action::AlwaysShow => {
+                self.prefs.always_show = !self.prefs.always_show;
+                self.prefs.save();
+                self.set_bar_mode(self.covered && !self.hovered);
+                self.check_covered();
+                return self.redraw();
+            }
+            Action::Speed(k) => {
+                self.prefs.speed = k;
+                self.prefs.save();
+                return self.redraw();
+            }
+            Action::PausedHide(k) => {
+                self.prefs.paused_hide = k;
+                self.prefs.save();
+                self.update_ticker();
+                return self.redraw();
+            }
+            Action::Edge(k) => {
+                return self.set_edge(EDGES[k.min(EDGES.len() - 1)].1);
+            }
+            Action::OpenMode(k) => {
+                self.prefs.open_mode = k;
+                self.prefs.save();
+                self.set_bar_mode(self.covered && !self.hovered);
+                return self.redraw();
+            }
+            Action::DelayBox => {
+                if self.delay_edit.is_none() {
+                    self.delay_edit = Some(String::new()); // type a fresh value
+                    self.take_keyboard();
+                }
+                return self.redraw();
+            }
+            Action::Radio { bt } => {
+                let on = if bt { self.radio_state.bluetooth } else { self.radio_state.wifi };
+                if let Some(on) = on {
+                    self.radios.set(bt, !on);
+                    self.radio_state = self.radios.state();
+                }
+                return self.set_expanded(true); // an open list may change size
+            }
+            Action::WifiRefresh => {
+                if self.net_list == Some(true) {
+                    self.bt.refresh();
+                } else if !self.wifi_state.scanning {
+                    self.wifi.scan();
+                    self.wifi_state = self.wifi.state();
+                }
+                return self.redraw();
+            }
+            Action::Wifi(ssid) => {
+                let Some(network) = self.wifi_state.networks.iter().find(|n| n.ssid == ssid).cloned() else { return };
+                if network.connected || self.wifi_state.joining.is_some() {
+                    return;
+                }
+                if network.profile.is_some() {
+                    self.close_password();
+                    self.wifi.connect(&network);
+                    self.wifi_state = self.wifi.state();
+                    return self.set_expanded(true);
+                }
+                match network.security {
+                    wifi::Security::Open => {
+                        self.close_password();
+                        self.wifi.join(&network, "");
+                        self.wifi_state = self.wifi.state();
+                        return self.set_expanded(true);
+                    }
+                    wifi::Security::Password { .. } => {
+                        // New network: type its password right here.
+                        if self.pw_ssid.as_deref() == Some(ssid.as_str()) {
+                            self.close_password();
+                        } else {
+                            self.open_password(&ssid);
+                        }
+                        return self.set_expanded(true);
+                    }
+                    wifi::Security::Unsupported => return, // the row explains on hover
+                }
+            }
+            Action::PwField => return self.focus_password(),
+            Action::PwShow => {
+                self.pw_show = !self.pw_show;
+                return self.redraw();
+            }
+            Action::PwJoin => return self.submit_password(),
+            Action::ShelfClear => {
+                self.shelf.clear();
+                self.shelf_art.clear();
+                self.shelf_scroll = 0;
+                self.switch_page(0);
+                return self.set_expanded(self.hovered);
+            }
+            Action::ShelfRemove(i) => {
+                let before = self.page_kind();
+                if i < self.shelf.len() {
+                    let path = self.shelf.remove(i);
+                    self.shelf_art.remove(&path);
+                }
+                self.after_shelf_change(before);
+                return;
+            }
+            // Tiles are dragged (see on_press / WM_MOUSEMOVE), not clicked.
+            Action::ShelfItem(_) => return,
+            Action::Bt(name) => {
+                let Some(device) = self.bt_state.devices.iter().find(|d| d.name == name).cloned() else { return };
+                if self.bt_state.busy.is_some() {
+                    return;
+                }
+                if device.kind == bluetooth::Kind::Audio {
+                    self.bt.toggle(&device);
+                    self.bt_state = self.bt.state();
+                    return self.redraw();
+                }
+                // Mice, keyboards, phones… reconnect on their own (the row says so on hover).
+                return;
+            }
+            // Sliders act on press (see on_press), not on release.
+            Action::Volume { .. } | Action::Brightness { .. } => return,
+            _ => {}
+        }
+        let Some(id) = self.selected.clone() else { return };
+        match action {
+            Action::Tab(tab) => {
+                self.selected = Some(tab);
+                // Re-run selection + art upload with the sessions we already have. A copy, not
+                // take(): with the list emptied the Music page would vanish for a moment and
+                // the notch would jump to the next page.
+                let sessions = self.sessions.clone();
+                self.apply_snapshot(MediaSnapshot { sessions, system_current: None, notice: None });
+                return;
+            }
+            Action::PlayPause => {
+                // Flip the icon straight away; the app confirms a moment later.
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+                    s.position = s.position_now();
+                    s.sampled_at = Instant::now();
+                    s.status = if s.status == Status::Playing { Status::Paused } else { Status::Playing };
+                }
+                self.media.send(Command::TogglePlayPause(id));
+            }
+            Action::Next => self.media.send(Command::Next(id)),
+            Action::Previous => self.media.send(Command::Previous(id)),
+            Action::Shuffle => self.media.send(Command::ToggleShuffle(id)),
+            Action::Repeat => self.media.send(Command::CycleRepeat(id)),
+            Action::Privacy(_)
+            | Action::PagePrev
+            | Action::PageNext
+            | Action::Mute
+            | Action::Picker { .. }
+            | Action::Device { .. }
+            | Action::Volume { .. }
+            | Action::Brightness { .. }
+            | Action::NetList { .. }
+            | Action::WifiRefresh
+            | Action::Wifi(_)
+            | Action::Bt(_)
+            | Action::Radio { .. }
+            | Action::Pin
+            | Action::ShelfItem(_)
+            | Action::ShelfRemove(_)
+            | Action::ShelfClear
+            | Action::PwField
+            | Action::PwShow
+            | Action::PwJoin
+            | Action::OpenSettings
+            | Action::CloseSettings
+            | Action::TabToggle(_)
+            | Action::TabGrip(_)
+            | Action::SettingsTab(_)
+            | Action::Startup
+            | Action::AlwaysShow
+            | Action::ReplaceFlyouts
+            | Action::Speed(_)
+            | Action::PausedHide(_)
+            | Action::OpenMode(_)
+            | Action::Edge(_)
+            | Action::DelayBox => {}
+            Action::Seek { x0, x1 } => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+                    let target = (((x - x0) / (x1 - x0)).clamp(0.0, 1.0) as f64) * s.duration;
+                    s.position = target;
+                    s.sampled_at = Instant::now();
+                    self.media.send(Command::Seek(id, target));
+                }
+            }
+        }
+        self.update_ticker();
+        let _ = self.render();
+    }
+
+    pub(crate) unsafe fn redraw(&mut self) {
+        if !self.animating {
+            let _ = self.render();
+        }
+    }
+
+    /// Mouse button down: start dragging a slider.
+    pub(crate) unsafe fn on_press(&mut self, x: f32, y: f32) {
+        let action = self.action_at(x, y);
+        if self.delay_edit.is_some() && action != Some(Action::DelayBox) {
+            self.end_delay_edit(true); // clicked elsewhere: keep what was typed
+        }
+        let Some(action) = action else { return };
+        if let Action::ShelfItem(i) = action {
+            self.shelf_press = Some((i, x, y));
+            return;
+        }
+        if let Action::TabGrip(i) = action {
+            let page = self.prefs.order.get(i).copied();
+            let top = self.row_y.iter().find(|(p, _)| Some(*p) == page).map_or(0.0, |(_, sp)| sp.value);
+            self.grab_offset = y / self.dpi_scale - top;
+            self.reorder = Some(i);
+            SetCapture(self.hwnd);
+            return self.redraw();
+        }
+        if matches!(action, Action::Volume { .. } | Action::Brightness { .. }) {
+            self.dragging = Some(action);
+            SetCapture(self.hwnd);
+            self.drag_to(x, y);
+        }
+    }
+
+    pub(crate) unsafe fn drag_to(&mut self, x: f32, y: f32) {
+        let along = |vertical: bool| if vertical { y } else { x };
+        match self.dragging {
+            Some(Action::Volume { x0, x1, vertical }) => {
+                let v = ((along(vertical) - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                self.audio.set_volume(v);
+                self.sound.volume = v;
+                if v > 0.0 {
+                    self.sound.muted = false;
+                }
+            }
+            Some(Action::Brightness { x0, x1, vertical }) => {
+                let level = (((along(vertical) - x0) / (x1 - x0)).clamp(0.0, 1.0) * 100.0).round() as u8;
+                self.brightness.set(level);
+                self.bright = Some(level);
+            }
+            _ => return,
+        }
+        self.redraw();
+    }
+
+    /// Point every Settings row's animation at its slot (`snap` = jump there now).
+    /// The grabbed row is left alone: it follows the pointer.
+    pub(crate) fn sync_rows(&mut self, snap: bool) {
+        let grabbed = self.reorder.and_then(|i| self.prefs.order.get(i).copied());
+        let order = self.prefs.order.clone();
+        self.row_y.retain(|(p, _)| order.contains(p));
+        for (k, page) in order.iter().enumerate() {
+            let slot = SETTINGS_TOP + (k + 1) as f32 * SETTINGS_ROW;
+            match self.row_y.iter_mut().find(|(p, _)| p == page) {
+                Some((_, spring)) if snap => *spring = Spring::new(slot),
+                Some((_, spring)) => {
+                    if Some(*page) != grabbed {
+                        spring.set_target(slot, ROW);
+                    }
+                }
+                None => self.row_y.push((*page, Spring::new(slot))),
+            }
+        }
+    }
+
+    /// Reordering pages in Settings: the grabbed row follows the pointer; the others make
+    /// room for it, gliding into their new places.
+    pub(crate) unsafe fn reorder_to(&mut self, y: f32) {
+        let Some(from) = self.reorder else { return };
+        let Some(page) = self.prefs.order.get(from).copied() else { return };
+        let n = self.prefs.order.len();
+        let first = SETTINGS_TOP + SETTINGS_ROW;
+        let last = SETTINGS_TOP + n as f32 * SETTINGS_ROW;
+        let top = (y / self.dpi_scale - self.grab_offset).clamp(first - 8.0, last + 8.0);
+        if let Some((_, spring)) = self.row_y.iter_mut().find(|(p, _)| *p == page) {
+            *spring = Spring::new(top);
+        }
+        // Its new slot: wherever its middle is.
+        let middle = top + SETTINGS_ROW / 2.0;
+        let to = (((middle - first) / SETTINGS_ROW).floor().max(0.0) as usize).min(n.saturating_sub(1));
+        if to != from {
+            self.prefs.reorder(from, to);
+            self.reorder = Some(to);
+            self.sync_rows(false);
+        }
+        self.start_animation();
+        self.redraw();
+    }
+
+    /// Mouse button up: finish a drag. Returns true if a drag was in progress.
+    pub(crate) unsafe fn end_drag(&mut self) -> bool {
+        if self.reorder.take().is_some() {
+            self.sync_rows(false); // the dropped row settles into its slot
+            self.start_animation();
+            self.prefs.save();
+            let _ = ReleaseCapture();
+            self.tracking = false;
+            self.track_leave();
+            self.redraw();
+            return true;
+        }
+        if self.dragging.take().is_none() {
+            return false;
+        }
+        let _ = ReleaseCapture();
+        // If the pointer ended up outside the notch, Windows now tells us so it can close.
+        self.tracking = false;
+        self.track_leave();
+        true
+    }
+
+    /// Ask Windows to tell us when the pointer leaves (once per entry).
+    pub(crate) unsafe fn track_leave(&mut self) {
+        if self.tracking {
+            return;
+        }
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: self.hwnd,
+            dwHoverTime: 0,
+        };
+        let _ = TrackMouseEvent(&mut tme);
+        self.tracking = true;
+    }
+
+    /// The pointer arrived: open the card on the page you were on last (Home if it's gone).
+    pub(crate) unsafe fn open_card(&mut self) {
+        self.set_bar_mode(false);
+        self.hovered = true;
+        self.hide_hud();
+        self.page = self.pages().iter().position(|p| *p == self.prefs.last).unwrap_or(0);
+        self.page_pos = Ease::new(self.page as f32);
+        if self.page_kind() == Page::Network {
+            self.wifi.refresh_list();
+            self.bt.refresh();
+        }
+        self.wheel = 0;
+        self.set_expanded(true);
+        self.update_stats_wanted();
+    }
+
+    /// Close the card (pointer gone, or unpinned with the pointer away).
+    pub(crate) unsafe fn close_card(&mut self) {
+        self.close_password();
+        self.end_delay_edit(true);
+        self.in_settings = false;
+        self.leaving = false;
+        self.hovered = false;
+        self.picker = None;
+        self.net_list = None;
+        self.update_stats_wanted();
+        self.set_hover_action(None);
+        self.set_expanded(false);
+        self.set_bar_mode(self.covered);
+    }
+
+    /// Bar mode: the window lets every click through to the app underneath, and we watch
+    /// the pointer with a timer instead.
+    pub(crate) unsafe fn set_bar_mode(&mut self, on: bool) {
+        // Always show: never the thin bar. Click to open: the bar takes clicks (and hovers,
+        // through the normal mouse path), so it isn't see-through to the mouse.
+        let on = on && !self.prefs.always_show && !self.prefs.click_opens() && !self.fullscreen && !self.music && !self.claude_shown();
+        self.dwell_since = None;
+        if on == self.click_through {
+            return;
+        }
+        self.click_through = on;
+        let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+        let style = if on { style | WS_EX_TRANSPARENT.0 as isize } else { style & !(WS_EX_TRANSPARENT.0 as isize) };
+        SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style);
+        if on {
+            SetTimer(Some(self.hwnd), BAR_POLL_TIMER, BAR_POLL_MS, None);
+        } else {
+            let _ = KillTimer(Some(self.hwnd), BAR_POLL_TIMER);
+        }
+    }
+
+    /// Is the pointer inside the notch's (target) shape right now?
+    pub(crate) unsafe fn pointer_over_notch(&self) -> bool {
+        let mut p = POINT::default();
+        let mut win = RECT::default();
+        if GetCursorPos(&mut p).is_err() || GetWindowRect(self.hwnd, &mut win).is_err() {
+            return false;
+        }
+        let (canvas_w, canvas_h) = (self.px_w as f32, self.px_h as f32);
+        let (a, d) = self.prefs.edge.to_edge((p.x - win.left) as f32, (p.y - win.top) as f32, canvas_w, canvas_h);
+        let middle = self.prefs.edge.along_depth(canvas_w, canvas_h).0 / 2.0;
+        let (along, depth) = self.shape_size(self.width.target.max(self.width.value), self.height.target.max(self.height.value));
+        (a - middle).abs() <= along / 2.0 && d >= 0.0 && d <= depth
+    }
+
+    /// A point in the window → where it falls on the content as drawn (edge.rs).
+    pub(crate) fn content_point(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let m = self.view_for((self.width.value.max(1.0), self.height.value.max(1.0)));
+        (x - m.M31, y - m.M32)
+    }
+
+    /// Settings > General > Position (or the tray menu): move the notch to another edge.
+    pub(crate) unsafe fn set_edge(&mut self, edge: Edge) {
+        if edge == self.prefs.edge {
+            return;
+        }
+        self.prefs.edge = edge;
+        self.prefs.save();
+        // The pointer is no longer on the notch: close the card, and start the new edge at its
+        // closed size instead of morphing the old card into it (a card bigger than the new
+        // window showed as a hard-edged box until it shrank).
+        self.pinned = false;
+        self.close_card();
+        let (w, h) = self.closed_size();
+        self.width = Spring::new(w);
+        self.height = Spring::new(h);
+        if self.fullscreen {
+            return; // surfaces are freed while hidden; leaving full screen rebuilds and places them
+        }
+        let _ = self.resize_surface(); // fails only if Windows is out of memory
+        self.position_window();
+        self.set_bar_mode(self.covered);
+        let _ = self.render();
+    }
+
+    /// Bar mode: is the pointer on the bar? Open the notch once it has rested there long enough.
+    pub(crate) unsafe fn poll_bar(&mut self) {
+        let mut p = POINT::default();
+        let mut win = RECT::default();
+        if GetCursorPos(&mut p).is_err() || GetWindowRect(self.hwnd, &mut win).is_err() {
+            return;
+        }
+        let s = self.dpi_scale;
+        let (canvas_w, canvas_h) = (self.px_w as f32, self.px_h as f32);
+        let (a, d) = self.prefs.edge.to_edge((p.x - win.left) as f32, (p.y - win.top) as f32, canvas_w, canvas_h);
+        let middle = self.prefs.edge.along_depth(canvas_w, canvas_h).0 / 2.0;
+        // A little deeper than the bar, so flicking the pointer to the screen edge finds it.
+        let on_bar = (a - middle).abs() <= BAR.0 / 2.0 * s && d >= 0.0 && d <= (BAR.1 + 4.0) * s;
+        match (on_bar, self.dwell_since) {
+            (false, _) => self.dwell_since = None,
+            (true, None) => self.dwell_since = Some(Instant::now()),
+            (true, Some(since)) if since.elapsed() >= Duration::from_millis(self.prefs.hover_ms as u64) => {
+                self.open_card();
+                self.track_leave();
+            }
+            _ => {}
+        }
+    }
+}

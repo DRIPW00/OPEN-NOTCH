@@ -79,10 +79,11 @@ impl ShadowLook {
 /// shader for every pixel in the thin band around the outline; the notch window covers
 /// the rest. Each pixel gets a fixed random offset under one 8-bit step before rounding
 /// (dithering), so the fade has no visible bands.
-pub(crate) fn paint_shadow(pixels: &mut [u32], width: usize, height: usize, notch: &Outline, look: &ShadowLook) {
+/// Returns how many rows (from the edge) it painted; the rest are clear.
+pub(crate) fn paint_shadow(pixels: &mut [u32], width: usize, height: usize, notch: &Outline, look: &ShadowLook) -> usize {
     pixels.fill(0);
     if look.peak <= 0.0 || notch.w <= 0.0 {
-        return;
+        return 0;
     }
     const INSIDE: f32 = 2.0; // a little under the notch's anti-aliased rim, so no gap shows
     let reach = look.reach();
@@ -117,6 +118,7 @@ pub(crate) fn paint_shadow(pixels: &mut [u32], width: usize, height: usize, notc
             x += 1;
         }
     }
+    y1
 }
 
 /// A fixed pseudo-random value in [0, 1) for each pixel (a hash, so it doesn't flicker).
@@ -144,26 +146,50 @@ impl App {
             return;
         }
         let s = self.dpi_scale;
-        let (width, height) = (self.px_w as usize, self.px_h as usize);
+        let (win_w, win_h) = (self.px_w as usize, self.px_h as usize);
         let _ = GdiFlush(); // GDI may still be using the bitmap
-        let pixels = std::slice::from_raw_parts_mut(self.shadow_bits, width * height);
+        let window = std::slice::from_raw_parts_mut(self.shadow_bits, win_w * win_h);
+        // Painted hanging from the top of an (along × depth) canvas, then turned for the edge.
+        let edge = self.prefs.edge;
+        let (along, depth) = edge.along_depth(win_w as f32, win_h as f32);
+        let (width, height) = (along as usize, depth as usize);
+        let mut canvas = std::mem::take(&mut self.shadow_canvas);
+        let pixels: &mut [u32] = if edge == Edge::Top {
+            window
+        } else {
+            canvas.resize(width * height, 0);
+            &mut canvas
+        };
         // No shadow on the thin bar; full shadow once the notch is its normal size. A little
         // deeper and softer when open.
-        let strength = ((self.height.value - BAR.1) / (CLOSED.1 - BAR.1)).clamp(0.0, 1.0);
+        let strength = self.off_bar();
         let open = self.openness().clamp(0.0, 1.0);
+        let (w, h) = self.shape_size(self.width.value, self.height.value);
         let notch = Outline {
             cx: width as f32 / 2.0,
-            w: self.width.value * s,
-            h: self.height.value * s,
+            w,
+            h,
             r: self.corner_radius(),
-            shoulder: (SHOULDER * s).min(self.height.value * s / 2.0),
+            shoulder: (self.shoulder() * s).min(h / 2.0),
         };
         let look = ShadowLook {
             sigma: (3.0 + 1.5 * open) * s,
             peak: (0.62 + 0.08 * open) * strength,
             drop: (1.0 + 1.5 * open) * s,
         };
-        paint_shadow(pixels, width, height, &notch, &look);
+        let rows = paint_shadow(pixels, width, height, &notch, &look);
+        if edge != Edge::Top {
+            // Turn just the painted band (the rest of the canvas is clear).
+            let window = std::slice::from_raw_parts_mut(self.shadow_bits, win_w * win_h);
+            window.fill(0);
+            for (i, &p) in canvas[..rows * width].iter().enumerate() {
+                if p != 0 {
+                    let (x, y) = edge.pixel(i % width, i / width, win_w, win_h);
+                    window[y * win_w + x] = p;
+                }
+            }
+        }
+        self.shadow_canvas = canvas;
         let size = SIZE { cx: self.px_w, cy: self.px_h };
         let src = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };

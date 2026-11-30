@@ -1,8 +1,9 @@
 // OpenNotch for Windows.
 //
 // How it works:
-// - One borderless, always-on-top "layered" window sits at the top centre of the screen,
-//   drawn as a MacBook-style notch flush with the top edge.
+// - One borderless, always-on-top "layered" window sits at the centre of a screen edge (top by
+//   default; Settings > General > Position), drawn as a MacBook-style notch flush with it.
+//   Content is always upright; edge.rs places it and turns the shape for the chosen edge.
 // - We draw with Direct2D (anti-aliased) into an off-screen bitmap, then hand that bitmap to
 //   Windows with UpdateLayeredWindow. Fully transparent pixels let mouse clicks pass straight
 //   through to whatever is underneath.
@@ -28,15 +29,22 @@
 // No console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod animation;
 mod audio;
 mod bluetooth;
 mod brightness;
+mod edge;
+mod claude;
+mod claude_view;
 mod gfx;
+mod keys;
 mod media;
 mod music;
+mod network_page;
 mod privacy;
 mod radios;
 mod shelf;
+mod strip;
 mod spring;
 mod startup;
 mod stats;
@@ -47,6 +55,11 @@ mod pages;
 mod waveform;
 mod window;
 mod home;
+mod input;
+mod render;
+mod screen;
+mod shelf_ui;
+mod sizes;
 mod sysinfo;
 mod tray;
 mod typing;
@@ -56,6 +69,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use edge::{Edge, EDGES};
 use gfx::{rect, rgb, Gfx, Icon};
 use media::{Command, Media, MediaSnapshot, Repeat, Session, Status, WM_MEDIA_UPDATE};
 use music::{format_time, time_left};
@@ -95,10 +109,28 @@ const HUD: (f32, f32) = (290.0, 36.0);
 const TRACK_HUD: (f32, f32) = (340.0, 56.0);
 /// The thin bar the notch shrinks to while an app is full screen or maximised.
 const BAR: (f32, f32) = (180.0, 6.0);
+/// On a left or right edge: the closed notch and the volume/brightness slider are a tall
+/// pill (content box, design pixels: across × down).
+const SIDE_CLOSED: (f32, f32) = (44.0, 170.0);
+/// On a left or right edge the open card is narrow and tall: every page has a tall layout.
+const SIDE_CARD_W: f32 = 216.0;
+/// The side card while a Wi-Fi / Bluetooth or device list is open: wider, so names are readable.
+const SIDE_LIST_W: f32 = 300.0;
+/// Side card: margin from the card edge to its content (no side strips there).
+const SIDE_PAD: f32 = 16.0;
+const SIDE_HOME_H: f32 = 236.0;
+const SIDE_MUSIC_H: f32 = 344.0;
+const SIDE_CONTROLS_H: f32 = 276.0; // a device list adds more
+const SIDE_NET_H: f32 = 172.0; // a list adds more
+const SIDE_SYSTEM_H: f32 = 268.0;
+const SIDE_SHELF_H: f32 = 356.0;
+/// Side edges: the new-song pop-up is a small tall card (art on top).
+const SIDE_TRACK_HUD: (f32, f32) = (150.0, 222.0);
 /// Most devices listed in a picker (keeps the card on screen).
 const MAX_DEVICES: usize = 6;
 const NET_H: f32 = 100.0; // Network page incl. the page dots (a list adds more)
 const SYSTEM_H: f32 = 128.0; // System page incl. the page dots
+const CLAUDE_H: f32 = 196.0; // Claude page incl. the page dots
 const SHELF_H: f32 = 136.0; // Shelf page incl. the page dots
 /// Settings: header, one row per page, then About.
 const SETTINGS_ROW: f32 = 36.0;
@@ -110,7 +142,7 @@ const TAB_GENERAL: usize = 0;
 const TAB_MOTION: usize = 1;
 const TAB_PAGES: usize = 2;
 /// Shown under About in Settings.
-const ABOUT_VERSION: &str = "V-R1.04";
+const ABOUT_VERSION: &str = "V-R1.05";
 const ABOUT_AUTHOR: &str = "DRIPWOO";
 /// The notch while files are dragged over it (the drop zone).
 const DROP: (f32, f32) = (CARD_W, 140.0);
@@ -133,6 +165,7 @@ const OPEN_IDLE: (f32, f32) = (580.0, 104.0);
 /// Click strips at the card's left/right edges that switch pages.
 const SIDE: f32 = 24.0;
 const SHOULDER: f32 = 8.0; // outward curve where the notch meets the top edge
+const SIDE_SHOULDER: f32 = 22.0; // bigger on a left/right edge, so the strip flows out of it
 const MIN_CORNER: f32 = 10.0; // bottom corner radius when closed...
 const MAX_CORNER: f32 = 26.0; // ...and when open
 const BEZIER_CIRCLE: f32 = 0.552_284_8; // makes cubic curves trace a true quarter-circle
@@ -180,6 +213,7 @@ const CARET_TIMER: usize = 9;
 const WIFI_BLUE: u32 = 0x0A84FF;
 // System page ring colours
 const CPU_PINK: u32 = 0xFF375F;
+const CLAUDE_ORANGE: u32 = 0xD97757;
 const RAM_LIME: u32 = 0xA3E635;
 const GPU_PURPLE: u32 = 0xBF5AF2;
 const SSD_CYAN: u32 = 0x32ADE6;
@@ -208,8 +242,9 @@ enum Action {
     PagePrev,
     PageNext,
     /// Controls page: the sliders (press and drag), mute, the device pickers and their rows.
-    Volume { x0: f32, x1: f32 },
-    Brightness { x0: f32, x1: f32 },
+    /// A slider from x0 to x1 (left → right; bottom → top when `vertical`).
+    Volume { x0: f32, x1: f32, vertical: bool },
+    Brightness { x0: f32, x1: f32, vertical: bool },
     Mute,
     Picker { input: bool },
     Device { id: String, input: bool },
@@ -236,6 +271,8 @@ enum Action {
     SettingsTab(usize),
     Startup,
     AlwaysShow,
+    /// Settings > General > Replace Windows pop-ups.
+    ReplaceFlyouts,
     /// Settings > Motion > Animation speed option.
     Speed(usize),
     /// Settings > General > Paused music option (index into PAUSED_HIDE).
@@ -244,6 +281,8 @@ enum Action {
     DelayBox,
     /// Settings > Motion > Open on: Hover / Click / Both.
     OpenMode(usize),
+    /// Settings > General > Position: index into EDGES.
+    Edge(usize),
     /// Settings: a page's show/hide switch, and its drag handle (press and drag to reorder).
     TabToggle(Page),
     TabGrip(usize),
@@ -258,6 +297,7 @@ pub enum Page {
     Controls,
     Network,
     System,
+    Claude,
 }
 
 /// What the closed notch's slider shows after a key press.
@@ -267,6 +307,8 @@ enum Hud {
     Brightness,
     /// A new song started: art, title, artist and time left for a moment.
     Track,
+    /// A Claude limit passed 90%.
+    Claude,
 }
 
 impl Action {
@@ -288,6 +330,12 @@ struct App {
     bitmap: HBITMAP,
     px_w: i32,
     px_h: i32,
+    /// Where the content goes for the notch's edge in the frame being drawn (edge.rs), so
+    /// page slides and the privacy bubble can add their own transforms on top.
+    view: Matrix3x2,
+    /// The content box (design pixels) the frame lays its content out for: the notch's
+    /// current (animated) size, so the content rides with the shape like a drawer.
+    layout: (f32, f32),
     // Frame timing for the monitor the notch is on
     refresh_hz: f32,
     /// That monitor's DXGI output, used to wait for its vertical blank (its exact refresh).
@@ -388,6 +436,14 @@ struct App {
     // System page
     stats: stats::Monitor,
     sys: stats::Stats,
+    claude: claude::Monitor,
+    claude_usage: claude::Usage,
+    /// Claude Code is signed in on this PC (checked at start).
+    claude_present: bool,
+    /// The Claude app is the focused window: the closed notch shows Claude usage, not the bar.
+    claude_focus: bool,
+    /// Reset times the 90% pop-up already showed for (session, weekly).
+    claude_warned: (i64, i64),
     // File shelf
     shelf: Vec<String>,
     shelf_art: HashMap<String, ID2D1Bitmap>,
@@ -432,6 +488,8 @@ struct App {
     shadow_bits: *mut u32,
     /// Notch size the shadow was last drawn for (redrawn only when it changes).
     shadow_key: (i32, i32),
+    /// The shadow laid out on the shape's canvas, before it's turned for the edge.
+    shadow_canvas: Vec<u32>,
 }
 
 /// What the window in front does to the notch's screen.
@@ -480,6 +538,8 @@ impl App {
             bitmap: HBITMAP::default(),
             px_w: 0,
             px_h: 0,
+            view: Matrix3x2::identity(),
+            layout: (1.0, 1.0),
             refresh_hz: 60.0,
             vblank_output: None,
             width: Spring::new(CLOSED.0),
@@ -541,6 +601,11 @@ impl App {
             radio_state: radios::State::default(),
             stats: stats::Monitor::start(hwnd),
             sys: stats::Stats::default(),
+            claude: claude::Monitor::start(hwnd),
+            claude_usage: claude::Usage::default(),
+            claude_present: claude::present(),
+            claude_warned: (0, 0),
+            claude_focus: false,
             shelf: Vec::new(),
             shelf_art: HashMap::new(),
             thumbs: shelf::Thumbs::start(hwnd),
@@ -566,6 +631,7 @@ impl App {
             shadow_bitmap: HBITMAP::default(),
             shadow_bits: std::ptr::null_mut(),
             shadow_key: (-1, -1),
+            shadow_canvas: Vec::new(),
         };
         app.resize_surface()?;
         Ok(app)
@@ -573,8 +639,9 @@ impl App {
 
     /// (Re)create the off-screen bitmap at the current DPI.
     unsafe fn resize_surface(&mut self) -> Result<()> {
-        self.px_w = (CANVAS_W * self.dpi_scale).round() as i32;
-        self.px_h = (CANVAS_H * self.dpi_scale).round() as i32;
+        let (w, h) = if self.prefs.edge.sideways() { (CANVAS_H, CANVAS_W) } else { (CANVAS_W, CANVAS_H) };
+        self.px_w = (w * self.dpi_scale).round() as i32;
+        self.px_h = (h * self.dpi_scale).round() as i32;
 
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -608,7 +675,7 @@ impl App {
         Ok(())
     }
 
-    /// Put the window at the top centre of the monitor it's on.
+    /// Put the window at the centre of its edge of the monitor it's on.
     unsafe fn position_window(&mut self) {
         let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
@@ -616,9 +683,7 @@ impl App {
             ..Default::default()
         };
         let _ = GetMonitorInfoW(monitor, &mut info);
-        let screen = info.rcMonitor;
-        let x = screen.left + (screen.right - screen.left - self.px_w) / 2;
-        let y = screen.top;
+        let (x, y) = self.prefs.edge.place(info.rcMonitor, info.rcWork, self.px_w, self.px_h);
         let _ = SetWindowPos(
             self.hwnd,
             Some(HWND_TOPMOST),
@@ -643,1107 +708,6 @@ impl App {
     }
 
     // ---------------------------------------------------------------- drawing
-
-    fn closed_size(&self) -> (f32, f32) {
-        if self.hud == Some(Hud::Track) {
-            TRACK_HUD
-        } else if self.hud.is_some() {
-            HUD
-        } else if self.covered && !self.prefs.always_show && !self.music {
-            BAR
-        } else if !self.shelf.is_empty() {
-            (CLOSED.0 + SHELF_CLOSED_EXTRA, CLOSED.1)
-        } else {
-            CLOSED
-        }
-    }
-
-    fn open_size(&self) -> (f32, f32) {
-        if self.in_settings {
-            return (CARD_W, self.settings_height());
-        }
-        let h = match self.page_kind() {
-            Page::Home => HOME_H,
-            Page::Music => MUSIC_H,
-            Page::Shelf => SHELF_H,
-            Page::Controls => CONTROLS_H + self.device_list_height().map_or(0.0, |h| h + 8.0),
-            Page::Network => NET_H + self.net_list_height().map_or(0.0, |h| h + 8.0),
-            Page::System => SYSTEM_H,
-        };
-        (CARD_W, h)
-    }
-
-    /// Home, Music while an app has something loaded, then Controls.
-    fn pages(&self) -> Vec<Page> {
-        // Home first, then the rest in your order (Settings), skipping hidden ones and
-        // Music / Shelf while they have nothing to show.
-        let mut pages = vec![Page::Home];
-        for &page in &self.prefs.order {
-            let has_content = match page {
-                Page::Music => self.has_media(),
-                Page::Shelf => !self.shelf.is_empty(),
-                _ => true,
-            };
-            if has_content && !self.prefs.hidden.contains(&page) {
-                pages.push(page);
-            }
-        }
-        pages
-    }
-
-    /// Rows in the open Wi-Fi / Bluetooth list (capped), and the list's height.
-    fn net_rows(&self) -> Option<usize> {
-        let bt = self.net_list?;
-        let on = if bt { self.radio_state.bluetooth } else { self.radio_state.wifi }.unwrap_or(true);
-        let n = match (on, bt) {
-            (false, _) => 1, // just "… is off"
-            (true, true) => self.bt_state.devices.len(),
-            (true, false) => self.wifi_state.networks.len(),
-        };
-        Some(n.clamp(1, MAX_DEVICES))
-    }
-
-    fn net_list_height(&self) -> Option<f32> {
-        Some(LIST_HEADER + self.net_rows()? as f32 * 34.0 + 8.0 + if self.password_row_shown() { PASSWORD_ROW } else { 0.0 })
-    }
-
-    /// Is the password row showing (its network is in the visible part of the list)?
-    fn password_row_shown(&self) -> bool {
-        self.net_list == Some(false)
-            && self.radio_state.wifi != Some(false)
-            && self.pw_ssid.as_ref().is_some_and(|ssid| self.wifi_state.networks.iter().take(MAX_DEVICES).any(|n| &n.ssid == ssid))
-    }
-
-    /// The System page samples CPU/GPU only while it's on screen.
-    fn update_stats_wanted(&self) {
-        self.stats.set_wanted(self.hovered && self.page_kind() == Page::System);
-    }
-
-    fn page_count(&self) -> usize {
-        self.pages().len()
-    }
-
-    fn page_kind(&self) -> Page {
-        let pages = self.pages();
-        pages[self.page.min(pages.len() - 1)]
-    }
-
-    /// The open device list: which devices, and which one is the default.
-    fn picker_devices(&self) -> Option<(bool, Vec<audio::Device>, Option<String>)> {
-        let input = self.picker?;
-        let (list, default) = if input {
-            (&self.sound.inputs, &self.sound.default_input)
-        } else {
-            (&self.sound.outputs, &self.sound.default_output)
-        };
-        Some((input, list.iter().take(MAX_DEVICES).cloned().collect(), default.clone()))
-    }
-
-    /// Height of the open device list, if one is open.
-    fn device_list_height(&self) -> Option<f32> {
-        let (_, devices, _) = self.picker_devices()?;
-        Some(12.0 + devices.len().max(1) as f32 * 34.0)
-    }
-
-    /// How open the notch is: 0 = closed, 1 = open. Measured against the shortest page, so
-    /// sliding to a taller page never fades the content.
-    fn openness(&self) -> f32 {
-        let closed = self.closed_size().1;
-        (self.height.value - closed) / (SHORTEST_PAGE_H - closed).max(1.0)
-    }
-
-    /// Draw the notch and push the pixels to the screen.
-    unsafe fn render(&mut self) -> Result<()> {
-        if self.fullscreen {
-            return Ok(()); // hidden behind a full-screen app, nothing to draw into
-        }
-        self.render_shadow();
-        let rect_px = RECT { left: 0, top: 0, right: self.px_w, bottom: self.px_h };
-        self.target.BindDC(self.mem_dc, &rect_px)?;
-
-        let notch = self.notch_geometry()?;
-        let t: ID2D1RenderTarget = self.target.clone().into();
-        let brush: ID2D1Brush = self.brush.clone().into();
-
-        t.BeginDraw();
-        t.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-        self.brush.SetColor(&rgb(0x000000, 1.0));
-        self.brush.SetOpacity(1.0);
-        t.FillGeometry(&notch, &brush, None);
-
-        // Content, clipped to the notch so it's revealed as the notch grows.
-        let s = self.dpi_scale;
-        let w = self.width.value.max(1.0) * s;
-        let h = self.height.value.max(1.0) * s;
-        let cx = self.px_w as f32 / 2.0;
-        t.PushAxisAlignedClip(&rect(cx - w / 2.0, 0.0, cx + w / 2.0, h), D2D1_ANTIALIAS_MODE_ALIASED);
-        let open = self.openness().clamp(0.0, 1.0);
-        // The closed content fades out as the notch shrinks to the thin bar.
-        let shown = ((self.height.value - BAR.1) / (CLOSED.1 - BAR.1)).clamp(0.0, 1.0);
-        let closed_alpha = (1.0 - open / 0.35).clamp(0.0, 1.0) * shown;
-        let open_alpha = ((open - 0.55) / 0.45).clamp(0.0, 1.0);
-        self.hits.clear();
-        let drop = self.drop_mix.value.clamp(0.0, 1.0);
-        let (closed_alpha, open_alpha) = (closed_alpha * (1.0 - drop), open_alpha * (1.0 - drop));
-        if closed_alpha > 0.0 {
-            self.draw_closed(&t, &brush, closed_alpha);
-        }
-        if open_alpha > 0.0 {
-            self.draw_pages(&t, &brush, open_alpha);
-        }
-        if drop > 0.01 {
-            self.draw_drop_zone(&t, &brush, drop);
-        }
-        t.PopAxisAlignedClip();
-
-        // Camera/mic bubble (below the card), animated by its own spring.
-        let pop = self.bubble.value;
-        if pop > 0.01 && open_alpha > 0.0 {
-            if let Some(flag) = self.bubble_flag {
-                let anchor = self.bubble_anchor;
-                self.draw_privacy_bubble(&t, &brush, flag, &anchor, pop, open_alpha);
-            }
-        }
-
-        if let Err(error) = t.EndDraw(None, None) {
-            // Rare, but if the drawing surface is lost, rebuild it and draw next frame.
-            if error.code() == D2DERR_RECREATE_TARGET {
-                (self.target, self.brush) = create_render_target(&self.factory)?;
-                self.art.clear();
-            }
-            return Err(error);
-        }
-
-        // Hand the finished bitmap to Windows.
-        let size = SIZE { cx: self.px_w, cy: self.px_h };
-        let src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        UpdateLayeredWindow(
-            self.hwnd,
-            None,
-            None,
-            Some(&size),
-            Some(self.mem_dc),
-            Some(&src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        )
-    }
-
-    /// Build the notch outline at its current size:
-    ///
-    ///  ‾‾\              /‾‾   <- shoulders curve out into the top edge of the screen
-    ///     |            |
-    ///      \__________/       <- rounded bottom corners
-    /// The notch's bottom corner radius in pixels: grows as the notch opens.
-    fn corner_radius(&self) -> f32 {
-        let s = self.dpi_scale;
-        let (w, h) = (self.width.value.max(1.0) * s, self.height.value.max(1.0) * s);
-        let shoulder = (SHOULDER * s).min(h / 2.0);
-        let t = self.openness().clamp(0.0, 1.0);
-        ((MIN_CORNER + (MAX_CORNER - MIN_CORNER) * t) * s).min((h - shoulder).max(0.0)).min(w / 2.0)
-    }
-
-    unsafe fn notch_geometry(&self) -> Result<ID2D1PathGeometry> {
-        let s = self.dpi_scale;
-        let w = self.width.value.max(1.0) * s;
-        let h = self.height.value.max(1.0) * s;
-        let cx = self.px_w as f32 / 2.0;
-        let (left, right) = (cx - w / 2.0, cx + w / 2.0);
-
-        let shoulder = (SHOULDER * s).min(h / 2.0); // smaller on the thin bar
-        let r = self.corner_radius();
-        let (ks, kr) = (BEZIER_CIRCLE * shoulder, BEZIER_CIRCLE * r);
-
-        let pt = |x: f32, y: f32| Vector2 { X: x, Y: y };
-        let curve = |p1, p2, p3| D2D1_BEZIER_SEGMENT { point1: p1, point2: p2, point3: p3 };
-
-        let geometry = self.factory.CreatePathGeometry()?;
-        let sink = geometry.Open()?;
-        sink.BeginFigure(pt(left - shoulder, 0.0), D2D1_FIGURE_BEGIN_FILLED);
-        // Left shoulder
-        sink.AddBezier(&curve(
-            pt(left - shoulder + ks, 0.0),
-            pt(left, shoulder - ks),
-            pt(left, shoulder),
-        ));
-        // Left side, bottom-left corner
-        sink.AddLine(pt(left, h - r));
-        sink.AddBezier(&curve(pt(left, h - r + kr), pt(left + r - kr, h), pt(left + r, h)));
-        // Bottom, bottom-right corner
-        sink.AddLine(pt(right - r, h));
-        sink.AddBezier(&curve(pt(right - r + kr, h), pt(right, h - r + kr), pt(right, h - r)));
-        // Right side, right shoulder
-        sink.AddLine(pt(right, shoulder));
-        sink.AddBezier(&curve(
-            pt(right, shoulder - ks),
-            pt(right + shoulder - ks, 0.0),
-            pt(right + shoulder, 0.0),
-        ));
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED); // closes along the top edge
-        sink.Close()?;
-        Ok(geometry)
-    }
-
-    // ---------------------------------------------------------------- animation
-
-    unsafe fn set_expanded(&mut self, expanded: bool) {
-        let ((w, h), config) = if self.dropping {
-            (DROP, EXPAND)
-        } else if expanded {
-            (self.open_size(), EXPAND)
-        } else {
-            (self.closed_size(), COLLAPSE)
-        };
-        self.width.set_target(w, config);
-        self.height.set_target(h, config);
-        self.start_animation();
-        self.update_ticker();
-    }
-
-    /// The message loop sees this and draws one frame per refresh until everything settles.
-    fn start_animation(&mut self) {
-        if !self.animating {
-            self.animating = true;
-            self.last_frame = None;
-        }
-    }
-
-    /// Mouse wheel / touchpad on the open notch: one page per step.
-    unsafe fn on_scroll(&mut self, delta: i32) {
-        if !self.hovered || self.in_settings || self.page_count() < 2 {
-            return;
-        }
-        // Ignore the tail of a fling right after a switch.
-        if self.last_page_switch.elapsed() < Duration::from_millis(350) {
-            self.wheel = 0;
-            return;
-        }
-        self.wheel += delta;
-        if self.wheel.abs() >= SCROLL_STEP {
-            let dir = if self.wheel > 0 { 1 } else { -1 };
-            self.wheel = 0;
-            self.step_page(dir);
-        }
-    }
-
-    /// Hover target changed: handles the camera/mic bubble's delay and animation.
-    unsafe fn set_hover_action(&mut self, action: Option<Action>) {
-        if action == self.hover_action {
-            return;
-        }
-        self.hover_action = action.clone();
-        match action {
-            Some(Action::Privacy(flag)) => {
-                if let Some(r) = self.hits.iter().find(|(_, a)| a == &Action::Privacy(flag)).map(|(r, _)| *r) {
-                    self.bubble_anchor = r;
-                }
-                if self.bubble.target > 0.5 {
-                    self.bubble_flag = Some(flag); // already showing: just switch
-                } else {
-                    self.bubble_pending = Some(flag);
-                    SetTimer(Some(self.hwnd), BUBBLE_TIMER, BUBBLE_DELAY_MS, None);
-                }
-            }
-            _ => {
-                let _ = KillTimer(Some(self.hwnd), BUBBLE_TIMER);
-                self.bubble_pending = None;
-                if self.bubble.target > 0.0 {
-                    self.bubble.set_target(0.0, POP_OUT);
-                    self.start_animation();
-                }
-            }
-        }
-    }
-
-    /// The hover delay passed while still on the indicator: pop the bubble.
-    unsafe fn show_bubble(&mut self) {
-        let _ = KillTimer(Some(self.hwnd), BUBBLE_TIMER);
-        if let Some(flag) = self.bubble_pending.take() {
-            if self.hover_action == Some(Action::Privacy(flag)) {
-                self.bubble_flag = Some(flag);
-                self.bubble.set_target(1.0, POP_IN);
-                self.start_animation();
-            }
-        }
-    }
-
-    /// Draw one animation frame. Called once per screen refresh while animating.
-    unsafe fn tick(&mut self) {
-        let now = Instant::now();
-        // First frame of an animation: assume one refresh has passed, so it starts moving
-        // straight away. Cap long gaps (e.g. after a hitch) so nothing jumps.
-        let dt = match self.last_frame {
-            Some(previous) => (now - previous).as_secs_f32().min(0.05),
-            None => 1.0 / self.refresh_hz,
-        };
-        self.last_frame = Some(now);
-        let dt = dt * settings::SPEEDS[self.prefs.speed].1; // Settings > Motion > Animation speed
-
-        self.width.step(dt);
-        self.height.step(dt);
-        self.page_pos.step(dt);
-        self.bubble.step(dt);
-        self.hud_mix.step(dt);
-        self.music_mix.step(dt);
-        self.drop_mix.step(dt);
-        for (_, row) in self.row_y.iter_mut() {
-            row.step(dt);
-        }
-        let _ = self.render();
-
-        if self.width.is_settled()
-            && self.height.is_settled()
-            && self.page_pos.is_settled()
-            && self.bubble.is_settled()
-            && self.hud_mix.is_settled()
-            && self.music_mix.is_settled()
-            && self.drop_mix.is_settled()
-            && self.row_y.iter().all(|(_, r)| r.is_settled())
-        {
-            if self.bubble.target == 0.0 {
-                self.bubble_flag = None;
-            }
-            // Slid round the ring past the end: same place, back in 0..count.
-            if self.page_pos.value != self.page as f32 {
-                self.page_pos = Ease::new(self.page as f32);
-            }
-            self.animating = false;
-        }
-    }
-
-    unsafe fn on_dpi_changed(&mut self, dpi: u32) {
-        self.dpi_scale = dpi as f32 / 96.0;
-        let _ = self.gfx.set_scale(self.dpi_scale);
-        let _ = self.resize_surface();
-        self.position_window();
-        self.refresh_display_info();
-        let _ = self.render();
-    }
-
-    // ---------------------------------------------------------------- mouse
-
-    fn action_at(&self, x: f32, y: f32) -> Option<Action> {
-        self.hits.iter().find(|(r, _)| contains(r, x, y)).map(|(_, a)| a.clone())
-    }
-
-    unsafe fn on_mouse_move(&mut self, x: f32, y: f32) {
-        let action = self.action_at(x, y);
-        if action != self.hover_action {
-            self.set_hover_action(action);
-            if !self.animating {
-                let _ = self.render();
-            }
-        }
-    }
-
-    unsafe fn on_click(&mut self, x: f32, y: f32) {
-        let Some(action) = self.action_at(x, y).filter(Action::clickable) else { return };
-        match action {
-            Action::PagePrev => return self.step_page(-1),
-            Action::PageNext => return self.step_page(1),
-            Action::Mute => {
-                self.audio.toggle_mute();
-                self.sound.muted = !self.sound.muted;
-                return self.redraw();
-            }
-            Action::Picker { input } => {
-                self.sound = self.audio.state(); // freshest device list
-                self.picker = if self.picker == Some(input) { None } else { Some(input) };
-                return self.set_expanded(true); // the card grows/shrinks to fit the list
-            }
-            Action::Device { id, input } => {
-                self.audio.set_default(&id, input);
-                self.sound = self.audio.state();
-                self.picker = None;
-                return self.set_expanded(true);
-            }
-            Action::NetList { bt } => {
-                self.close_password();
-                self.net_list = if self.net_list == Some(bt) { None } else { Some(bt) };
-                if bt {
-                    self.bt.refresh();
-                } else {
-                    self.wifi.refresh_list();
-                }
-                return self.set_expanded(true);
-            }
-            Action::Pin => {
-                self.pinned = !self.pinned;
-                return self.redraw();
-            }
-            Action::OpenSettings => {
-                self.close_password();
-                self.picker = None;
-                self.net_list = None;
-                self.in_settings = true;
-                self.settings_tab = TAB_GENERAL;
-                self.startup = startup::enabled();
-                self.update_stats_wanted();
-                self.sync_rows(true);
-                self.set_hover_action(None);
-                return self.set_expanded(true);
-            }
-            Action::CloseSettings => {
-                self.in_settings = false;
-                self.page = 0;
-                self.page_pos = Ease::new(0.0);
-                self.update_stats_wanted();
-                self.set_hover_action(None);
-                return self.set_expanded(true);
-            }
-            Action::TabToggle(page) => {
-                self.prefs.toggle(page);
-                self.prefs.save();
-                return self.redraw();
-            }
-            Action::TabGrip(_) => return, // dragged, not clicked
-            Action::SettingsTab(i) => {
-                self.settings_tab = i;
-                self.reorder = None;
-                self.sync_rows(true);
-                self.set_hover_action(None);
-                return self.set_expanded(true);
-            }
-            Action::Startup => {
-                self.startup = startup::set(!self.startup);
-                return self.redraw();
-            }
-            Action::AlwaysShow => {
-                self.prefs.always_show = !self.prefs.always_show;
-                self.prefs.save();
-                self.set_bar_mode(self.covered && !self.hovered);
-                self.check_covered();
-                return self.redraw();
-            }
-            Action::Speed(k) => {
-                self.prefs.speed = k;
-                self.prefs.save();
-                return self.redraw();
-            }
-            Action::PausedHide(k) => {
-                self.prefs.paused_hide = k;
-                self.prefs.save();
-                self.update_ticker();
-                return self.redraw();
-            }
-            Action::OpenMode(k) => {
-                self.prefs.open_mode = k;
-                self.prefs.save();
-                self.set_bar_mode(self.covered && !self.hovered);
-                return self.redraw();
-            }
-            Action::DelayBox => {
-                if self.delay_edit.is_none() {
-                    self.delay_edit = Some(String::new()); // type a fresh value
-                    self.take_keyboard();
-                }
-                return self.redraw();
-            }
-            Action::Radio { bt } => {
-                let on = if bt { self.radio_state.bluetooth } else { self.radio_state.wifi };
-                if let Some(on) = on {
-                    self.radios.set(bt, !on);
-                    self.radio_state = self.radios.state();
-                }
-                return self.set_expanded(true); // an open list may change size
-            }
-            Action::WifiRefresh => {
-                if self.net_list == Some(true) {
-                    self.bt.refresh();
-                } else if !self.wifi_state.scanning {
-                    self.wifi.scan();
-                    self.wifi_state = self.wifi.state();
-                }
-                return self.redraw();
-            }
-            Action::Wifi(ssid) => {
-                let Some(network) = self.wifi_state.networks.iter().find(|n| n.ssid == ssid).cloned() else { return };
-                if network.connected || self.wifi_state.joining.is_some() {
-                    return;
-                }
-                if network.profile.is_some() {
-                    self.close_password();
-                    self.wifi.connect(&network);
-                    self.wifi_state = self.wifi.state();
-                    return self.set_expanded(true);
-                }
-                match network.security {
-                    wifi::Security::Open => {
-                        self.close_password();
-                        self.wifi.join(&network, "");
-                        self.wifi_state = self.wifi.state();
-                        return self.set_expanded(true);
-                    }
-                    wifi::Security::Password { .. } => {
-                        // New network: type its password right here.
-                        if self.pw_ssid.as_deref() == Some(ssid.as_str()) {
-                            self.close_password();
-                        } else {
-                            self.open_password(&ssid);
-                        }
-                        return self.set_expanded(true);
-                    }
-                    wifi::Security::Unsupported => return, // the row explains on hover
-                }
-            }
-            Action::PwField => return self.focus_password(),
-            Action::PwShow => {
-                self.pw_show = !self.pw_show;
-                return self.redraw();
-            }
-            Action::PwJoin => return self.submit_password(),
-            Action::ShelfClear => {
-                self.shelf.clear();
-                self.shelf_art.clear();
-                self.shelf_scroll = 0;
-                self.switch_page(0);
-                return self.set_expanded(self.hovered);
-            }
-            Action::ShelfRemove(i) => {
-                let before = self.page_kind();
-                if i < self.shelf.len() {
-                    let path = self.shelf.remove(i);
-                    self.shelf_art.remove(&path);
-                }
-                self.after_shelf_change(before);
-                return;
-            }
-            // Tiles are dragged (see on_press / WM_MOUSEMOVE), not clicked.
-            Action::ShelfItem(_) => return,
-            Action::Bt(name) => {
-                let Some(device) = self.bt_state.devices.iter().find(|d| d.name == name).cloned() else { return };
-                if self.bt_state.busy.is_some() {
-                    return;
-                }
-                if device.kind == bluetooth::Kind::Audio {
-                    self.bt.toggle(&device);
-                    self.bt_state = self.bt.state();
-                    return self.redraw();
-                }
-                // Mice, keyboards, phones… reconnect on their own (the row says so on hover).
-                return;
-            }
-            // Sliders act on press (see on_press), not on release.
-            Action::Volume { .. } | Action::Brightness { .. } => return,
-            _ => {}
-        }
-        let Some(id) = self.selected.clone() else { return };
-        match action {
-            Action::Tab(tab) => {
-                self.selected = Some(tab);
-                // Re-run selection + art upload with the sessions we already have. A copy, not
-                // take(): with the list emptied the Music page would vanish for a moment and
-                // the notch would jump to the next page.
-                let sessions = self.sessions.clone();
-                self.apply_snapshot(MediaSnapshot { sessions, system_current: None, notice: None });
-                return;
-            }
-            Action::PlayPause => {
-                // Flip the icon straight away; the app confirms a moment later.
-                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
-                    s.position = s.position_now();
-                    s.sampled_at = Instant::now();
-                    s.status = if s.status == Status::Playing { Status::Paused } else { Status::Playing };
-                }
-                self.media.send(Command::TogglePlayPause(id));
-            }
-            Action::Next => self.media.send(Command::Next(id)),
-            Action::Previous => self.media.send(Command::Previous(id)),
-            Action::Shuffle => self.media.send(Command::ToggleShuffle(id)),
-            Action::Repeat => self.media.send(Command::CycleRepeat(id)),
-            Action::Privacy(_)
-            | Action::PagePrev
-            | Action::PageNext
-            | Action::Mute
-            | Action::Picker { .. }
-            | Action::Device { .. }
-            | Action::Volume { .. }
-            | Action::Brightness { .. }
-            | Action::NetList { .. }
-            | Action::WifiRefresh
-            | Action::Wifi(_)
-            | Action::Bt(_)
-            | Action::Radio { .. }
-            | Action::Pin
-            | Action::ShelfItem(_)
-            | Action::ShelfRemove(_)
-            | Action::ShelfClear
-            | Action::PwField
-            | Action::PwShow
-            | Action::PwJoin
-            | Action::OpenSettings
-            | Action::CloseSettings
-            | Action::TabToggle(_)
-            | Action::TabGrip(_)
-            | Action::SettingsTab(_)
-            | Action::Startup
-            | Action::AlwaysShow
-            | Action::Speed(_)
-            | Action::PausedHide(_)
-            | Action::OpenMode(_)
-            | Action::DelayBox => {}
-            Action::Seek { x0, x1 } => {
-                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
-                    let target = (((x - x0) / (x1 - x0)).clamp(0.0, 1.0) as f64) * s.duration;
-                    s.position = target;
-                    s.sampled_at = Instant::now();
-                    self.media.send(Command::Seek(id, target));
-                }
-            }
-        }
-        self.update_ticker();
-        let _ = self.render();
-    }
-
-    unsafe fn redraw(&mut self) {
-        if !self.animating {
-            let _ = self.render();
-        }
-    }
-
-    /// Mouse button down: start dragging a slider.
-    unsafe fn on_press(&mut self, x: f32, y: f32) {
-        let action = self.action_at(x, y);
-        if self.delay_edit.is_some() && action != Some(Action::DelayBox) {
-            self.end_delay_edit(true); // clicked elsewhere: keep what was typed
-        }
-        let Some(action) = action else { return };
-        if let Action::ShelfItem(i) = action {
-            self.shelf_press = Some((i, x, y));
-            return;
-        }
-        if let Action::TabGrip(i) = action {
-            let page = self.prefs.order.get(i).copied();
-            let top = self.row_y.iter().find(|(p, _)| Some(*p) == page).map_or(0.0, |(_, sp)| sp.value);
-            self.grab_offset = y / self.dpi_scale - top;
-            self.reorder = Some(i);
-            SetCapture(self.hwnd);
-            return self.redraw();
-        }
-        if matches!(action, Action::Volume { .. } | Action::Brightness { .. }) {
-            self.dragging = Some(action);
-            SetCapture(self.hwnd);
-            self.drag_to(x);
-        }
-    }
-
-    unsafe fn drag_to(&mut self, x: f32) {
-        match self.dragging {
-            Some(Action::Volume { x0, x1 }) => {
-                let v = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-                self.audio.set_volume(v);
-                self.sound.volume = v;
-                if v > 0.0 {
-                    self.sound.muted = false;
-                }
-            }
-            Some(Action::Brightness { x0, x1 }) => {
-                let level = (((x - x0) / (x1 - x0)).clamp(0.0, 1.0) * 100.0).round() as u8;
-                self.brightness.set(level);
-                self.bright = Some(level);
-            }
-            _ => return,
-        }
-        self.redraw();
-    }
-
-    /// Point every Settings row's animation at its slot (`snap` = jump there now).
-    /// The grabbed row is left alone: it follows the pointer.
-    fn sync_rows(&mut self, snap: bool) {
-        let grabbed = self.reorder.and_then(|i| self.prefs.order.get(i).copied());
-        let order = self.prefs.order.clone();
-        self.row_y.retain(|(p, _)| order.contains(p));
-        for (k, page) in order.iter().enumerate() {
-            let slot = SETTINGS_TOP + (k + 1) as f32 * SETTINGS_ROW;
-            match self.row_y.iter_mut().find(|(p, _)| p == page) {
-                Some((_, spring)) if snap => *spring = Spring::new(slot),
-                Some((_, spring)) => {
-                    if Some(*page) != grabbed {
-                        spring.set_target(slot, ROW);
-                    }
-                }
-                None => self.row_y.push((*page, Spring::new(slot))),
-            }
-        }
-    }
-
-    /// Reordering pages in Settings: the grabbed row follows the pointer; the others make
-    /// room for it, gliding into their new places.
-    unsafe fn reorder_to(&mut self, y: f32) {
-        let Some(from) = self.reorder else { return };
-        let Some(page) = self.prefs.order.get(from).copied() else { return };
-        let n = self.prefs.order.len();
-        let first = SETTINGS_TOP + SETTINGS_ROW;
-        let last = SETTINGS_TOP + n as f32 * SETTINGS_ROW;
-        let top = (y / self.dpi_scale - self.grab_offset).clamp(first - 8.0, last + 8.0);
-        if let Some((_, spring)) = self.row_y.iter_mut().find(|(p, _)| *p == page) {
-            *spring = Spring::new(top);
-        }
-        // Its new slot: wherever its middle is.
-        let middle = top + SETTINGS_ROW / 2.0;
-        let to = (((middle - first) / SETTINGS_ROW).floor().max(0.0) as usize).min(n.saturating_sub(1));
-        if to != from {
-            self.prefs.reorder(from, to);
-            self.reorder = Some(to);
-            self.sync_rows(false);
-        }
-        self.start_animation();
-        self.redraw();
-    }
-
-    /// Mouse button up: finish a drag. Returns true if a drag was in progress.
-    unsafe fn end_drag(&mut self) -> bool {
-        if self.reorder.take().is_some() {
-            self.sync_rows(false); // the dropped row settles into its slot
-            self.start_animation();
-            self.prefs.save();
-            let _ = ReleaseCapture();
-            self.tracking = false;
-            self.track_leave();
-            self.redraw();
-            return true;
-        }
-        if self.dragging.take().is_none() {
-            return false;
-        }
-        let _ = ReleaseCapture();
-        // If the pointer ended up outside the notch, Windows now tells us so it can close.
-        self.tracking = false;
-        self.track_leave();
-        true
-    }
-
-    /// Ask Windows to tell us when the pointer leaves (once per entry).
-    unsafe fn track_leave(&mut self) {
-        if self.tracking {
-            return;
-        }
-        let mut tme = TRACKMOUSEEVENT {
-            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: TME_LEAVE,
-            hwndTrack: self.hwnd,
-            dwHoverTime: 0,
-        };
-        let _ = TrackMouseEvent(&mut tme);
-        self.tracking = true;
-    }
-
-    /// The pointer arrived: open the card on the page you were on last (Home if it's gone).
-    unsafe fn open_card(&mut self) {
-        self.set_bar_mode(false);
-        self.hovered = true;
-        self.hide_hud();
-        self.page = self.pages().iter().position(|p| *p == self.prefs.last).unwrap_or(0);
-        self.page_pos = Ease::new(self.page as f32);
-        if self.page_kind() == Page::Network {
-            self.wifi.refresh_list();
-            self.bt.refresh();
-        }
-        self.wheel = 0;
-        self.set_expanded(true);
-        self.update_stats_wanted();
-    }
-
-    /// Close the card (pointer gone, or unpinned with the pointer away).
-    unsafe fn close_card(&mut self) {
-        self.close_password();
-        self.end_delay_edit(true);
-        self.in_settings = false;
-        self.leaving = false;
-        self.hovered = false;
-        self.picker = None;
-        self.net_list = None;
-        self.update_stats_wanted();
-        self.set_hover_action(None);
-        self.set_expanded(false);
-        self.set_bar_mode(self.covered);
-    }
-
-    /// Bar mode: the window lets every click through to the app underneath, and we watch
-    /// the pointer with a timer instead.
-    unsafe fn set_bar_mode(&mut self, on: bool) {
-        // Always show: never the thin bar. Click to open: the bar takes clicks (and hovers,
-        // through the normal mouse path), so it isn't see-through to the mouse.
-        let on = on && !self.prefs.always_show && !self.prefs.click_opens() && !self.fullscreen && !self.music;
-        self.dwell_since = None;
-        if on == self.click_through {
-            return;
-        }
-        self.click_through = on;
-        let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-        let style = if on { style | WS_EX_TRANSPARENT.0 as isize } else { style & !(WS_EX_TRANSPARENT.0 as isize) };
-        SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style);
-        if on {
-            SetTimer(Some(self.hwnd), BAR_POLL_TIMER, BAR_POLL_MS, None);
-        } else {
-            let _ = KillTimer(Some(self.hwnd), BAR_POLL_TIMER);
-        }
-    }
-
-    /// Is the pointer inside the notch's (target) shape right now?
-    unsafe fn pointer_over_notch(&self) -> bool {
-        let mut p = POINT::default();
-        let mut win = RECT::default();
-        if GetCursorPos(&mut p).is_err() || GetWindowRect(self.hwnd, &mut win).is_err() {
-            return false;
-        }
-        let s = self.dpi_scale;
-        let cx = win.left as f32 + self.px_w as f32 / 2.0;
-        let (w, h) = (self.width.target.max(self.width.value) * s, self.height.target.max(self.height.value) * s);
-        (p.x as f32) >= cx - w / 2.0 && (p.x as f32) <= cx + w / 2.0 && p.y >= win.top && (p.y as f32) <= win.top as f32 + h
-    }
-
-    /// Bar mode: is the pointer on the bar? Open the notch once it has rested there long enough.
-    unsafe fn poll_bar(&mut self) {
-        let mut p = POINT::default();
-        let mut win = RECT::default();
-        if GetCursorPos(&mut p).is_err() || GetWindowRect(self.hwnd, &mut win).is_err() {
-            return;
-        }
-        let s = self.dpi_scale;
-        let cx = win.left as f32 + self.px_w as f32 / 2.0;
-        let half = BAR.0 / 2.0 * s;
-        // A little taller than the bar, so flicking the pointer to the top edge finds it.
-        let on_bar = (p.x as f32) >= cx - half && (p.x as f32) <= cx + half && p.y >= win.top && (p.y as f32) <= win.top as f32 + (BAR.1 + 4.0) * s;
-        match (on_bar, self.dwell_since) {
-            (false, _) => self.dwell_since = None,
-            (true, None) => self.dwell_since = Some(Instant::now()),
-            (true, Some(since)) if since.elapsed() >= Duration::from_millis(self.prefs.hover_ms as u64) => {
-                self.open_card();
-                self.track_leave();
-            }
-            _ => {}
-        }
-    }
-
-    // ------------------------------------------------------------ file shelf
-
-    /// Files were dragged onto the notch (true = we'd accept them).
-    unsafe fn on_drop_event(&mut self, event: shelf::DropEvent) -> bool {
-        match event {
-            shelf::DropEvent::Enter => {
-                if self.dragging_out || self.click_through {
-                    return false; // our own drag, or the click-through bar
-                }
-                self.dropping = true;
-                self.drop_mix.set_target(1.0, EXPAND);
-                self.set_expanded(self.hovered);
-                true
-            }
-            shelf::DropEvent::Leave => {
-                self.dropping = false;
-                self.drop_mix.set_target(0.0, COLLAPSE);
-                self.set_expanded(self.hovered);
-                false
-            }
-            shelf::DropEvent::Drop(files) => {
-                self.dropping = false;
-                self.drop_mix.set_target(0.0, COLLAPSE);
-                let before = self.page_kind();
-                for path in files {
-                    if !self.shelf.contains(&path) {
-                        self.thumbs.request(&path);
-                        self.shelf.push(path);
-                    }
-                }
-                self.after_shelf_change(before);
-                // Show what was dropped: open on the Shelf page (closes when the pointer leaves).
-                if let Some(i) = self.pages().iter().position(|p| *p == Page::Shelf) {
-                    self.hovered = true;
-                    self.hide_hud();
-                    self.page = i;
-                    self.page_pos = Ease::new(i as f32);
-                    self.shelf_scroll = self.shelf.len().saturating_sub(SHELF_TILES);
-                }
-                self.set_expanded(true);
-                self.update_stats_wanted();
-                self.tracking = false;
-                self.track_leave(); // if the pointer is already elsewhere, this closes it
-                true
-            }
-        }
-    }
-
-    /// Files added/removed: keep showing the same page (indexes shift as Shelf comes and goes).
-    unsafe fn after_shelf_change(&mut self, before: Page) {
-        self.shelf_scroll = self.shelf_scroll.min(self.shelf.len().saturating_sub(SHELF_TILES));
-        match self.pages().iter().position(|p| *p == before) {
-            Some(i) => {
-                if i != self.page {
-                    self.page = i;
-                    self.page_pos = Ease::new(i as f32);
-                }
-                self.set_expanded(self.hovered);
-            }
-            None => self.switch_page(0),
-        }
-        self.redraw();
-    }
-
-    /// Upload finished thumbnails to Direct2D.
-    unsafe fn take_thumbnails(&mut self) {
-        let t: ID2D1RenderTarget = self.target.clone().into();
-        for (path, pixels) in self.thumbs.take() {
-            if pixels.len() == (shelf::THUMB * shelf::THUMB * 4) as usize {
-                if let Ok(image) = gfx::bitmap(&t, &pixels, shelf::THUMB) {
-                    self.shelf_art.insert(path, image);
-                }
-            }
-        }
-        self.redraw();
-    }
-
-    /// Pointer moved while pressing a shelf tile: far enough means "drag it out".
-    /// Returns the files to drag (the caller starts the drag outside the app borrow).
-    fn shelf_drag_start(&mut self, x: f32, y: f32) -> Option<Vec<String>> {
-        let (i, x0, y0) = self.shelf_press?;
-        if (x - x0).abs() + (y - y0).abs() < 6.0 * self.dpi_scale {
-            return None;
-        }
-        self.shelf_press = None;
-        let path = self.shelf.get(i)?.clone();
-        self.dragging_out = true;
-        Some(vec![path])
-    }
-
-    /// After a drag out: forget files that no longer exist (e.g. moved), watch for leaving.
-    unsafe fn shelf_drag_done(&mut self) {
-        self.dragging_out = false;
-        let before = self.page_kind();
-        let had = self.shelf.len();
-        self.shelf.retain(|p| std::path::Path::new(p).exists());
-        let art = &mut self.shelf_art;
-        art.retain(|p, _| std::path::Path::new(p).exists());
-        if self.shelf.len() != had {
-            self.after_shelf_change(before);
-        }
-        self.tracking = false;
-        self.track_leave();
-    }
-
-    /// Is a full-screen or maximised app in front, on the notch's monitor? If that changed,
-    /// shrink to the thin bar (or grow back).
-    /// A full-screen app came to the front (or left): hide the notch and its shadow, and
-    /// free their screen-sized pixel buffers while hidden; bring them back after.
-    unsafe fn set_fullscreen(&mut self, full: bool) {
-        self.fullscreen = full;
-        if full {
-            self.pinned = false;
-            self.close_card();
-            self.hide_hud();
-            self.set_bar_mode(false);
-            let _ = ShowWindow(self.shadow_hwnd, SW_HIDE);
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-            self.free_surfaces();
-        } else {
-            let _ = self.resize_surface(); // fails only if Windows is out of memory
-            let _ = ShowWindow(self.shadow_hwnd, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            stay_on_top(self.hwnd);
-            self.redraw();
-        }
-    }
-
-    /// Swap both big pixel buffers for 1×1 ones (a DC must always hold a bitmap).
-    unsafe fn free_surfaces(&mut self) {
-        for (dc, bitmap) in [(self.mem_dc, &mut self.bitmap), (self.shadow_dc, &mut self.shadow_bitmap)] {
-            let tiny = CreateCompatibleBitmap(dc, 1, 1);
-            SelectObject(dc, tiny.into());
-            if !bitmap.is_invalid() {
-                let _ = DeleteObject((*bitmap).into());
-            }
-            *bitmap = tiny;
-        }
-        self.shadow_bits = std::ptr::null_mut();
-        self.shadow_key = (-1, -1);
-    }
-
-    unsafe fn check_covered(&mut self) {
-        let cover = app_covers_screen(self.hwnd);
-        let full = cover == Cover::FullScreen && !self.prefs.always_show;
-        if full != self.fullscreen {
-            self.set_fullscreen(full);
-        }
-        let covered = cover != Cover::None;
-        if covered != self.covered {
-            self.covered = covered;
-            if !self.hovered {
-                self.set_bar_mode(covered);
-                self.set_expanded(false);
-            }
-        }
-    }
-
-    /// Wheel over the shelf tiles scrolls them (when there are more than fit).
-    unsafe fn wheel_shelf(&mut self, x: f32, y: f32, delta: i32) -> bool {
-        if !matches!(self.action_at(x, y), Some(Action::ShelfItem(_) | Action::ShelfRemove(_))) || self.shelf.len() <= SHELF_TILES {
-            return false;
-        }
-        let max = self.shelf.len() - SHELF_TILES;
-        self.shelf_scroll = if delta > 0 { self.shelf_scroll.saturating_sub(1) } else { (self.shelf_scroll + 1).min(max) };
-        self.redraw();
-        true
-    }
-
-    /// Mouse wheel over a slider nudges it (2% per notch). Returns true if it did.
-    unsafe fn wheel_slider(&mut self, x: f32, y: f32, delta: i32) -> bool {
-        let step = delta as f32 / 120.0 * 0.02;
-        match self.action_at(x, y) {
-            Some(Action::Volume { .. }) => {
-                let v = (self.sound.volume + step).clamp(0.0, 1.0);
-                self.audio.set_volume(v);
-                self.sound.volume = v;
-            }
-            Some(Action::Brightness { .. }) if self.bright.is_some() => {
-                let level = (self.bright.unwrap_or(0) as f32 / 100.0 + step).clamp(0.0, 1.0);
-                let level = (level * 100.0).round() as u8;
-                self.brightness.set(level);
-                self.bright = Some(level);
-            }
-            _ => return false,
-        }
-        self.redraw();
-        true
-    }
-
-    /// Volume or brightness changed from outside the notch (keys, taskbar…): show the
-    /// slider in the closed notch for a moment.
-    unsafe fn show_hud(&mut self, kind: Hud) {
-        if self.hovered {
-            return; // the open card already shows it
-        }
-        self.hud = Some(kind);
-        self.hud_kind = kind;
-        self.hud_mix.set_target(1.0, EXPAND);
-        let ms = if kind == Hud::Track { TRACK_HUD_MS } else { HUD_MS };
-        SetTimer(Some(self.hwnd), HUD_TIMER, ms, None);
-        self.set_expanded(false);
-    }
-
-    unsafe fn hide_hud(&mut self) {
-        let _ = KillTimer(Some(self.hwnd), HUD_TIMER);
-        if self.hud.take().is_some() {
-            self.hud_mix.set_target(0.0, COLLAPSE);
-            self.set_expanded(self.hovered);
-        }
-    }
-
-    /// A brightness level arrived from Windows (key press, Action Center, our own slider).
-    unsafe fn on_brightness(&mut self, level: u8) {
-        let changed = self.bright.is_some_and(|old| old != level);
-        self.bright = Some(level);
-        if changed && self.dragging.is_none() {
-            self.show_hud(Hud::Brightness);
-        }
-        self.redraw();
-    }
 }
 
 /// Headphones icon for headphones/headsets/earbuds, a speaker for everything else.

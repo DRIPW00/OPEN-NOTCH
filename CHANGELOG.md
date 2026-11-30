@@ -1,5 +1,17 @@
 # Changelog
 
+## R1.05
+
+### New
+- **Position: any screen edge.** Settings > General > Position (or Position in the tray icon's menu) puts the notch on the top, bottom, left or right edge, beside a taskbar on that edge rather than over it. Text always stays upright. At the bottom the notch opens upward. On the left and right it's a slim strip down the edge: closed, a tall pill (time over the day, battery, camera/mic; album art and waveform while music plays); open, a column of rings and round buttons for every page (big time and battery on Home; art, title, seek bar and controls on Music; tall volume and brightness sliders you drag up and down on Controls; file thumbnails on Shelf; Wi-Fi and Bluetooth switches on Network; CPU, RAM, GPU and SSD rings on System). Pages slide up and down along the edge. Settings and the Wi-Fi, Bluetooth and device lists open in a wider card. The volume/brightness pop-up and the new-song pop-up are tall too.
+- **Claude page.** Shows your Claude plan (Pro, Max 5x…) and how much of your session (5-hour) and weekly limits you've used, as two large rings, with when each resets ("22:10 · in 4 h 25 min"). A white tick on each ring marks how much of the window has passed, and a line underneath says how your use keeps pace: Plenty left, On pace, how full it will be at reset when you're running ahead ("~85% by 22:10"), or when you'd run out at this rate. The top right shows when it last updated. It uses Claude Code's sign-in, renews it by itself when it expires (saving it back so Claude Code stays signed in), and only shows when Claude Code is signed in with a Claude account (not an API key); plans without limits say so instead of showing empty rings. It checks every 3 minutes while the page is open or the Claude app is in front, every 10 minutes otherwise; if Anthropic says it's asking too often, the last numbers stay up and it waits 15 minutes (up to an hour) before asking again.
+- **Claude status while Claude is in front.** While the Claude app is the active window, the closed notch shows your session and weekly use (two small orange rings) instead of the clock, and it stays at full size instead of shrinking to the thin bar over a maximised Claude window.
+- **Claude limit warning.** When either limit reaches 90%, the closed notch shows an orange bar for 3 seconds, once per limit until it resets.
+- **Replace Windows' volume pop-up.** The volume up, down and mute keys now show only the notch's slider: OpenNotch catches them before Windows does, changes the volume itself (Windows' own 2% steps) and Windows' pop-up no longer appears. Settings > General > Replace Windows pop-ups, on by default; while a full-screen app hides the notch, the keys go to Windows as before. (Brightness keys are handled by the laptop itself on most PCs, so Windows still shows its brightness pop-up.)
+
+### Fixed
+- Album art could stay a placeholder all song in Apple Music. Apple Music shows a small placeholder cover first and swaps in the real one once it's downloaded; OpenNotch only looked for that swap in the first 30 seconds, and even when it saw the new cover it kept drawing the placeholder it already had. It now notices the real cover whenever it arrives and shows it.
+
 ## R1.04
 
 ### New

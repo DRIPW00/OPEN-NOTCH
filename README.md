@@ -33,12 +33,22 @@ edge; the pages go round in a loop, and it opens on the page you used last.
 - **Network**: turn Wi-Fi and Bluetooth on or off, join a Wi-Fi network (type the password right
   in the notch) or connect headphones and speakers.
 - **System**: CPU, RAM, GPU and disk usage.
+- **Claude**: your Claude plan, and how much of your session (5-hour) and weekly limits you've
+  used, and when each resets. A white tick on each ring shows how much of the window has passed,
+  and the line under it says whether you're on pace, how full it'll be at reset if you're running
+  ahead, or when you'd run out at this rate. Shows when Claude Code is signed in with a Claude
+  account (Pro or Max) on this PC. At 90% the closed notch shows a short warning, once per limit.
+  While the Claude app is the active window, the closed notch (and the thin bar over a maximised
+  Claude) shows both limits instead of the clock.
 - **Pin** (top right of the open notch): keeps it open.
 
 **Settings** (the gear on Home):
 
-- **General**: launch at startup, and Always show, which keeps the notch full size even over
-  full-screen and maximised apps.
+- **General**: launch at startup; Always show, which keeps the notch full size even over
+  full-screen and maximised apps; Replace Windows pop-ups, which shows the notch's slider
+  instead of Windows' volume pop-up when you press the volume keys; and Position, which puts the notch on the top, bottom, left or
+  right edge of the screen (also in the tray icon's menu). On the left and right the closed
+  notch is a tall pill and every page has a narrow, tall layout.
 - **Motion**: animation speed, how long the pointer rests on the notch before it opens (0.15 to
   1.5 seconds), and whether it opens on hover, click or both.
 - **Pages**: turn pages on or off and drag them into your own order.
@@ -48,7 +58,11 @@ leave full screen. **Maximised apps**: it shrinks to a thin bar that opens like 
 
 ## Privacy
 
-- Everything stays on your PC. The app makes no internet connections and collects nothing.
+- Everything stays on your PC and nothing is collected. The only internet connection is the
+  Claude page: it uses Claude Code's sign-in (`%USERPROFILE%\.claude\.credentials.json`) to ask
+  Anthropic for your usage, the same way Claude Code does, every few minutes. When that sign-in
+  expires it renews it and saves the new one back to that file, so Claude Code stays signed in.
+  Without Claude Code, the page is hidden and nothing is sent.
 - It saves only one file, `%APPDATA%\OpenNotch\settings.ini`, with your settings and the last
   page you were on. "Launch at startup" adds one entry to Windows' startup apps, removed when
   you turn it off.

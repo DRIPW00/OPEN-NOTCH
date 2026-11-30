@@ -149,6 +149,8 @@ pub struct Fonts {
     pub kind: IDWriteTextFormat,
     /// System page
     pub ring_value: IDWriteTextFormat,
+    /// Claude page
+    pub ring_big: IDWriteTextFormat,
     pub label_center: IDWriteTextFormat,
     pub small_center: IDWriteTextFormat,
 }
@@ -381,6 +383,7 @@ unsafe fn make_fonts(dwrite: &IDWriteFactory, family: &HSTRING, s: f32) -> Resul
         percent: make(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
         kind: make(9.0, DWRITE_FONT_WEIGHT_BOLD, leading)?,
         ring_value: make(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+        ring_big: make(19.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         label_center: make(11.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         small_center: make(11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)?,
     })

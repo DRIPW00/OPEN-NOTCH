@@ -1,6 +1,7 @@
 //! The closed notch and the Home view: clock, now playing, privacy dots and bubble, and the volume/brightness pill.
 
 use super::*;
+use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
 impl App {
     /// Battery ring colour: green charging, red low, yellow battery saver, else white.
@@ -43,27 +44,32 @@ impl App {
         let max_w = self.px_w as f32 - 16.0 * s;
         let width = (pad_x * 2.0 + title_w + names_w + 1.0).min(max_w);
 
-        // Below the card, centred under the indicator, kept inside the window.
+        // Below the card (above it at the bottom edge, where the card opens upward), centred
+        // on the indicator, kept inside the window.
+        let up = self.prefs.edge == Edge::Bottom;
         let anchor_x = (anchor.left + anchor.right) / 2.0;
-        let top = self.height.value * s + 8.0 * s + arrow;
-        let left = (anchor_x - width / 2.0).clamp(8.0 * s, self.px_w as f32 - 8.0 * s - width);
+        let top = if up { -(8.0 * s + arrow + height) } else { self.layout.1 * s + 8.0 * s + arrow };
+        let dx = self.view.M31; // where the content sits across the window (side edges)
+        let left = (anchor_x - width / 2.0).clamp(8.0 * s - dx, self.px_w as f32 - 8.0 * s - width - dx);
         let body = D2D1_ROUNDED_RECT { rect: rect(left, top, left + width, top + height), radiusX: 9.0 * s, radiusY: 9.0 * s };
+        // The arrow's tip (at the card) and its base (on the bubble).
+        let (tip, base) = if up { (top + height + arrow, top + height - 0.5) } else { (top - arrow, top + 0.5) };
 
-        // Pop: grow from 85% and slide down from under the notch, fading in.
+        // Pop: grow from 85% and slide out from under the notch, fading in.
         let k = 0.85 + 0.15 * pop;
-        let (ax, ay) = (anchor_x, top - arrow);
-        let dy = (1.0 - pop) * -10.0 * s;
-        t.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: ax - k * ax, M32: ay - k * ay + dy });
+        let (ax, ay) = (anchor_x, tip);
+        let dy = (1.0 - pop) * if up { 10.0 } else { -10.0 } * s;
+        t.SetTransform(&(Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: ax - k * ax, M32: ay - k * ay + dy } * self.view));
         let alpha = pop.clamp(0.0, 1.0) * fade;
         self.brush.SetOpacity(alpha);
         self.brush.SetColor(&rgb(0x1C1C1E, 1.0));
         t.FillRoundedRectangle(&body, brush);
-        // Little arrow pointing up at the indicator.
+        // Little arrow pointing at the indicator.
         if let Ok(geometry) = self.factory.CreatePathGeometry() {
             if let Ok(sink) = geometry.Open() {
-                sink.BeginFigure(Vector2 { X: anchor_x - arrow, Y: top + 0.5 }, D2D1_FIGURE_BEGIN_FILLED);
-                sink.AddLine(Vector2 { X: anchor_x, Y: top - arrow });
-                sink.AddLine(Vector2 { X: anchor_x + arrow, Y: top + 0.5 });
+                sink.BeginFigure(Vector2 { X: anchor_x - arrow, Y: base }, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(Vector2 { X: anchor_x, Y: tip });
+                sink.AddLine(Vector2 { X: anchor_x + arrow, Y: base });
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 if sink.Close().is_ok() {
                     t.FillGeometry(&geometry, brush, None);
@@ -77,7 +83,7 @@ impl App {
         self.gfx.text(t, &title_text, &fonts.bubble_title, rect(left + pad_x, top, left + pad_x + title_w + 1.0, top + height), brush);
         self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
         self.gfx.text(t, &names, &fonts.bubble_text, rect(left + pad_x + title_w, top, left + width - pad_x, top + height), brush);
-        t.SetTransform(&Matrix3x2::identity());
+        t.SetTransform(&self.view);
     }
 
     /// Small coloured dots for camera/mic, ending at `right_x` (right to left).
@@ -96,13 +102,194 @@ impl App {
     /// the battery ring on the right.
     /// Closed, no slider showing: the clock, or (while music plays) now playing, cross-faded.
     pub(crate) unsafe fn draw_idle_closed(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+        let side = self.prefs.edge.sideways();
+        if self.claude_shown() && !side {
+            return self.draw_claude_closed(t, brush, alpha);
+        }
         let mix = self.music_mix.value.clamp(0.0, 1.0);
         if mix < 0.999 {
-            self.draw_clock_closed(t, brush, alpha * (1.0 - mix));
+            let a = alpha * (1.0 - mix);
+            if side { self.draw_clock_closed_side(t, brush, a) } else { self.draw_clock_closed(t, brush, a) }
         }
         if mix > 0.001 {
-            self.draw_now_playing_closed(t, brush, alpha * mix);
+            let a = alpha * mix;
+            if side { self.draw_now_playing_closed_side(t, brush, a) } else { self.draw_now_playing_closed(t, brush, a) }
         }
+    }
+
+    /// Closed on a left/right edge (a tall pill): hours over minutes, the day, camera/mic
+    /// dots, the battery ring at the bottom.
+    pub(crate) unsafe fn draw_clock_closed_side(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+        let s = self.dpi_scale;
+        let cx = self.px_w as f32 / 2.0;
+        let h = self.layout.1 * s;
+        let col = |top: f32, bottom: f32| rect(cx - 22.0 * s, top * s, cx + 22.0 * s, bottom * s);
+        let fonts = &self.gfx.fonts;
+        self.brush.SetOpacity(alpha);
+        self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+        let (hours, minutes) = self.clock.short.split_once(':').unwrap_or((self.clock.short.as_str(), ""));
+        self.gfx.text(t, hours, &fonts.ring_big, col(10.0, 34.0), brush);
+        self.gfx.text(t, minutes, &fonts.ring_big, col(32.0, 56.0), brush);
+        self.brush.SetColor(&rgb(DAY_RED, 1.0));
+        self.gfx.text(t, &self.clock.weekday_short, &fonts.caption, col(62.0, 75.0), brush);
+        self.gfx.text(t, &self.clock.day, &fonts.label_center, col(75.0, 90.0), brush);
+        let ring_cy = h - 21.0 * s;
+        if let Some(b) = &self.battery {
+            let (r, width) = (8.5 * s, 2.75 * s);
+            self.brush.SetColor(&rgb(0x3A3A3C, 1.0));
+            t.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: ring_cy }, radiusX: r, radiusY: r }, brush, width, None);
+            self.brush.SetColor(&rgb(Self::battery_colour(b), 1.0));
+            self.gfx.arc(t, cx, ring_cy, r, width, b.percent as f32 / 100.0, brush);
+        }
+        self.draw_privacy_dots_centred(t, brush, cx, ring_cy - 24.0 * s, alpha);
+    }
+
+    /// Closed on a left/right edge while music plays: album art on top, camera/mic dots,
+    /// the waveform at the bottom.
+    pub(crate) unsafe fn draw_now_playing_closed_side(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+        let Some(session) = self.current() else { return };
+        let s = self.dpi_scale;
+        let cx = self.px_w as f32 / 2.0;
+        let h = self.layout.1 * s;
+        let size = 28.0 * s;
+        self.draw_art(t, brush, session, cx - size / 2.0, 8.0 * s, size, 7.0 * s, alpha, false);
+        self.draw_privacy_dots_centred(t, brush, cx, h / 2.0 + 8.0 * s, alpha);
+        let wave_w = WAVE_BARS as f32 * 4.5 * s;
+        self.draw_waveform(t, brush, cx + wave_w / 2.0, h - 24.0 * s, 2.5 * s, 2.0 * s, 16.0 * s, alpha);
+    }
+
+    /// The new-song pop-up on a left/right edge: a small tall card, art on top, the song
+    /// centred under it, time left and the waveform at the bottom.
+    unsafe fn draw_track_hud_side(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+        let Some(session) = self.current() else { return };
+        let s = self.dpi_scale;
+        let cx = self.px_w as f32 / 2.0;
+        let (w, h) = (self.layout.0 * s, self.layout.1 * s);
+        let (left, right) = (cx - w / 2.0, cx + w / 2.0);
+        let size = (w - 32.0 * s).max(0.0);
+        self.draw_art(t, brush, session, cx - size / 2.0, 14.0 * s, size, 12.0 * s, alpha, true);
+        let fonts = &self.gfx.fonts;
+        let text_top = 14.0 * s + size + 8.0 * s;
+        self.brush.SetOpacity(alpha);
+        self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+        self.centred_text(&session.title, &fonts.pill, left + 12.0 * s, right - 12.0 * s, text_top, text_top + 18.0 * s, t, brush);
+        self.brush.SetColor(&rgb(0xA1A1AA, 1.0));
+        self.centred_text(&session.artist, &fonts.artist, left + 12.0 * s, right - 12.0 * s, text_top + 18.0 * s, text_top + 36.0 * s, t, brush);
+        if session.duration > 0.0 {
+            self.gfx.text(t, &time_left(session.position_now(), session.duration), &fonts.time, rect(left + 16.0 * s, h - 32.0 * s, cx, h - 12.0 * s), brush);
+        }
+        self.draw_waveform(t, brush, right - 16.0 * s, h - 22.0 * s, 2.5 * s, 2.0 * s, 14.0 * s, alpha);
+    }
+
+    /// `text` centred between `x0` and `x1` (left-aligned fonts, so measured first).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn centred_text(&self, text: &str, font: &IDWriteTextFormat, x0: f32, x1: f32, top: f32, bottom: f32, t: &ID2D1RenderTarget, brush: &ID2D1Brush) {
+        let w = (self.gfx.measure(text, font) + 1.0).min(x1 - x0);
+        let x = (x0 + x1 - w) / 2.0;
+        self.gfx.text(t, text, font, rect(x, top, x + w, bottom), brush);
+    }
+
+    /// Home, open on a left/right edge (the narrow card): the time big and centred, the
+    /// date under it, camera/mic in use, then the battery ring with its % and status.
+    unsafe fn draw_idle_open_side(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+        let mut hits = Vec::new();
+        let s = self.dpi_scale;
+        let cx = self.px_w as f32 / 2.0;
+        let w_box = self.w_box();
+        let ox = cx - w_box / 2.0 * s;
+        let at = |x: f32| ox + x * s;
+        let y = |v: f32| v * s;
+        let fonts = &self.gfx.fonts;
+        let set = |hex: u32, a: f32| {
+            self.brush.SetColor(&rgb(hex, 1.0));
+            self.brush.SetOpacity(a * alpha);
+        };
+
+        // Time with its small AM/PM, centred as one.
+        let time_w = self.gfx.measure(&self.clock.short, &fonts.clock_big) / s;
+        let marker_w = if self.clock.marker.is_empty() { 0.0 } else { 5.0 + self.gfx.measure(&self.clock.marker, &fonts.marker) / s };
+        let x = (w_box - time_w - marker_w) / 2.0;
+        set(0xFFFFFF, 1.0);
+        self.gfx.text(t, &self.clock.short, &fonts.clock_big, rect(at(x), y(16.0), at(x + time_w + 1.0), y(56.0)), brush);
+        if !self.clock.marker.is_empty() {
+            set(0x98989F, 1.0);
+            self.gfx.text(t, &self.clock.marker, &fonts.marker, rect(at(x + time_w + 5.0), y(32.0), at(x + time_w + marker_w + 1.0), y(50.0)), brush);
+        }
+        // "Thursday, November": red day, grey month, centred as one.
+        let day = format!("{}, ", self.clock.weekday);
+        let (day_w, month_w) = (self.gfx.measure(&day, &fonts.date_day) / s, self.gfx.measure(&self.clock.month, &fonts.date) / s);
+        let x = (w_box - day_w - month_w) / 2.0;
+        set(DAY_RED, 1.0);
+        self.gfx.text(t, &day, &fonts.date_day, rect(at(x), y(56.0), at(x + day_w + 1.0), y(74.0)), brush);
+        set(0x98989F, 1.0);
+        self.gfx.text(t, &self.clock.month, &fonts.date, rect(at(x + day_w), y(56.0), at(x + day_w + month_w + 1.0), y(74.0)), brush);
+
+        // Camera / mic in use: centred circles with an "IN USE" caption.
+        let items = self.privacy_colours();
+        if !items.is_empty() {
+            let (size, gap, cy) = (32.0, 8.0, 104.0);
+            let total = items.len() as f32 * size + (items.len() - 1) as f32 * gap;
+            let mut x = w_box / 2.0 - total / 2.0 + size / 2.0;
+            for (colour, icon, flag) in items {
+                let action = Action::Privacy(flag);
+                let hovered = self.hover_action.as_ref() == Some(&action);
+                set(colour, if hovered { 0.28 } else { 0.16 });
+                t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(x), Y: y(cy) }, radiusX: y(size / 2.0), radiusY: y(size / 2.0) }, brush);
+                hits.push((rect(at(x - size / 2.0), y(cy - size / 2.0), at(x + size / 2.0), y(cy + size / 2.0)), action));
+                set(colour, 1.0);
+                self.gfx.icon(t, icon, at(x), y(cy), y(16.0), brush);
+                x += size + gap;
+            }
+            set(0x6E6E73, 1.0);
+            self.gfx.text(t, "IN USE", &fonts.caption, rect(at(w_box / 2.0 - 40.0), y(cy + 20.0), at(w_box / 2.0 + 40.0), y(cy + 34.0)), brush);
+        }
+
+        // Battery: ring, then "84%" over its status, centred as a group. No battery (a
+        // desktop): the waveform there instead.
+        let mid = 176.0;
+        if let Some(b) = &self.battery {
+            let colour = Self::battery_colour(b);
+            let (r, width) = (22.0, 4.5);
+            let status = if b.charging {
+                "Charging".to_string()
+            } else if b.saver {
+                "Battery saver".to_string()
+            } else if let Some(secs) = b.seconds_left {
+                let (h, m) = (secs / 3600, (secs / 60) % 60);
+                if h > 0 { format!("{h}h {m}m left") } else { format!("{m}m left") }
+            } else {
+                "On battery".to_string()
+            };
+            let percent = format!("{}%", b.percent);
+            let text_w = (self.gfx.measure(&percent, &fonts.battery_big).max(self.gfx.measure(&status, &fonts.battery_status))) / s;
+            let group = 2.0 * r + 14.0 + text_w;
+            let ring_x = w_box / 2.0 - group / 2.0 + r;
+            set(0x3A3A3C, 1.0);
+            t.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(ring_x), Y: y(mid) }, radiusX: y(r), radiusY: y(r) }, brush, y(width), None);
+            set(colour, 1.0);
+            self.gfx.arc(t, at(ring_x), y(mid), y(r), y(width), b.percent as f32 / 100.0, brush);
+            if b.charging {
+                self.gfx.icon(t, Icon::Bolt, at(ring_x), y(mid), y(16.0), brush);
+            }
+            // battery_big / battery_status are right-aligned: give them a box that ends at the group's end.
+            let text_right = ring_x + r + 14.0 + text_w;
+            self.gfx.text(t, &percent, &fonts.battery_big, rect(at(text_right - text_w - 2.0), y(mid - 17.0), at(text_right), y(mid + 5.0)), brush);
+            set(0x98989F, 1.0);
+            self.gfx.text(t, &status, &fonts.battery_status, rect(at(text_right - text_w - 2.0), y(mid + 4.0), at(text_right), y(mid + 18.0)), brush);
+            self.draw_open_waveform(t, brush, at(w_box), y(mid), alpha);
+        } else {
+            let wave_w = WAVE_BARS as f32 * 5.5;
+            self.draw_open_waveform(t, brush, at(w_box / 2.0 + wave_w / 2.0), y(mid), alpha);
+        }
+        hits
+    }
+
+    /// The camera/mic dots, centred on `cx`.
+    pub(crate) unsafe fn draw_privacy_dots_centred(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, cx: f32, cy: f32, alpha: f32) {
+        let n = self.privacy_colours().len() as f32;
+        // Dots are 7 px wide, 11 px apart: the row is (n - 1) * 11 + 7 wide.
+        let row = ((n - 1.0).max(0.0) * 11.0 + 7.0) * self.dpi_scale;
+        self.draw_privacy_dots(t, brush, cx + row / 2.0, cy, alpha);
     }
 
     /// Closed while music plays, as the iPhone: album art on the left, a waveform in the
@@ -110,7 +297,7 @@ impl App {
     pub(crate) unsafe fn draw_now_playing_closed(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
         let Some(session) = self.current() else { return };
         let s = self.dpi_scale;
-        let w = self.width.value * s;
+        let w = self.layout.0 * s;
         let cx = self.px_w as f32 / 2.0;
         let (left, right) = (cx - w / 2.0, cx + w / 2.0);
         let h = 32.0 * s;
@@ -140,10 +327,13 @@ impl App {
 
     /// The new-song pop-up: [art] title / artist … time left, waveform.
     pub(crate) unsafe fn draw_track_hud(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+        if self.prefs.edge.sideways() {
+            return self.draw_track_hud_side(t, brush, alpha);
+        }
         let Some(session) = self.current() else { return };
         let s = self.dpi_scale;
-        let w = self.width.value * s;
-        let h = self.height.value * s;
+        let w = self.layout.0 * s;
+        let h = self.layout.1 * s;
         let cx = self.px_w as f32 / 2.0;
         let (left, right) = (cx - w / 2.0, cx + w / 2.0);
         let size = (h - 16.0 * s).max(0.0);
@@ -165,7 +355,7 @@ impl App {
     /// Closed, nothing loaded: [time] [day] [shelf files] … [dots][battery].
     pub(crate) unsafe fn draw_clock_closed(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
         let s = self.dpi_scale;
-        let w = self.width.value * s;
+        let w = self.layout.0 * s;
         let cx = self.px_w as f32 / 2.0;
         let (left, right) = (cx - w / 2.0, cx + w / 2.0);
         let h = 32.0 * s;
@@ -212,6 +402,9 @@ impl App {
     /// [red bar][calendar tile: THU / 26][9:41 AM / Thursday, November] … [camera/mic, centred]
     /// … [84% / Charging][battery ring with bolt].
     pub(crate) unsafe fn draw_idle_open(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+        if self.prefs.edge.sideways() {
+            return self.draw_idle_open_side(t, brush, alpha);
+        }
         let mut hits = Vec::new();
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
@@ -337,6 +530,7 @@ impl App {
             Hud::Volume => self.sound.volume,
             Hud::Brightness => self.bright.unwrap_or(0) as f32 / 100.0,
             Hud::Track => 0.0,
+            Hud::Claude => self.claude_peak(),
         }
     }
 
@@ -376,17 +570,16 @@ impl App {
     /// The closed notch's slider: [pill with icon] 62%
     pub(crate) unsafe fn draw_hud(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
         let s = self.dpi_scale;
-        let w = self.width.value * s;
-        let h = self.height.value.min(HUD.1) * s;
+        let w = self.layout.0 * s;
+        let h = self.layout.1.min(HUD.1) * s;
         let cx = self.px_w as f32 / 2.0;
         let (left, right) = (cx - w / 2.0, cx + w / 2.0);
         let kind = self.hud_kind;
         let level = self.level(kind);
-        let (fill, icon) = match kind {
-            Hud::Volume if self.sound.muted => (0x8E8E93, Icon::Mute),
-            Hud::Volume => (0xFFFFFF, Icon::Speaker),
-            Hud::Brightness | Hud::Track => (BRIGHT_YELLOW, Icon::Sun),
-        };
+        let (fill, icon) = self.hud_look(kind);
+        if self.prefs.edge.sideways() {
+            return self.draw_hud_side(t, brush, level, fill, icon, alpha);
+        }
         let pill_h = 22.0 * s;
         let pill = rect(left + 10.0 * s, (h - pill_h) / 2.0, right - 50.0 * s, (h + pill_h) / 2.0);
         self.draw_pill(t, brush, pill, level, fill, icon, "", alpha);
@@ -394,5 +587,39 @@ impl App {
         self.brush.SetOpacity(alpha);
         let text = format!("{}%", (level * 100.0).round() as u32);
         self.gfx.text(t, &text, &self.gfx.fonts.percent, rect(right - 48.0 * s, 0.0, right - 12.0 * s, h), brush);
+    }
+
+    /// The slider's colour and icon.
+    fn hud_look(&self, kind: Hud) -> (u32, Icon) {
+        match kind {
+            Hud::Volume if self.sound.muted => (0x8E8E93, Icon::Mute),
+            Hud::Volume => (0xFFFFFF, Icon::Speaker),
+            Hud::Brightness | Hud::Track => (BRIGHT_YELLOW, Icon::Sun),
+            Hud::Claude => (CLAUDE_ORANGE, Icon::Bolt),
+        }
+    }
+
+    /// The slider on a left/right edge: icon on top, a tall pill filling from the bottom,
+    /// the percentage underneath.
+    unsafe fn draw_hud_side(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, level: f32, fill: u32, icon: Icon, alpha: f32) {
+        let s = self.dpi_scale;
+        let cx = self.px_w as f32 / 2.0;
+        let h = self.layout.1 * s;
+        self.brush.SetOpacity(alpha);
+        self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+        self.gfx.icon(t, icon, cx, 17.0 * s, 14.0 * s, brush);
+        let (half, r) = (9.0 * s, 9.0 * s);
+        let (top, bottom) = (32.0 * s, (h - 32.0 * s).max(32.0 * s));
+        self.brush.SetColor(&rgb(0x3A3A3C, 1.0));
+        t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - half, top, cx + half, bottom), radiusX: r, radiusY: r }, brush);
+        let filled = (bottom - top) * level.clamp(0.0, 1.0);
+        if filled > 0.5 {
+            let r = r.min(filled / 2.0);
+            self.brush.SetColor(&rgb(fill, 1.0));
+            t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - half, bottom - filled, cx + half, bottom), radiusX: r, radiusY: r }, brush);
+        }
+        self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+        let text = format!("{}%", (level * 100.0).round() as u32);
+        self.gfx.text(t, &text, &self.gfx.fonts.ring_value, rect(cx - 22.0 * s, h - 28.0 * s, cx + 22.0 * s, h - 10.0 * s), brush);
     }
 }
