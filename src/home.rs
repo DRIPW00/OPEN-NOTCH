@@ -103,8 +103,8 @@ impl App {
     /// Closed, no slider showing: the clock, or (while music plays) now playing, cross-faded.
     pub(crate) unsafe fn draw_idle_closed(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
         let side = self.prefs.edge.sideways();
-        if self.claude_shown() && !side {
-            return self.draw_claude_closed(t, brush, alpha);
+        if self.claude_shown() {
+            return if side { self.draw_claude_closed_side(t, brush, alpha) } else { self.draw_claude_closed(t, brush, alpha) };
         }
         let mix = self.music_mix.value.clamp(0.0, 1.0);
         if mix < 0.999 {
@@ -133,6 +133,22 @@ impl App {
         self.brush.SetColor(&rgb(DAY_RED, 1.0));
         self.gfx.text(t, &self.clock.weekday_short, &fonts.caption, col(62.0, 75.0), brush);
         self.gfx.text(t, &self.clock.day, &fonts.label_center, col(75.0, 90.0), brush);
+        // Files on the shelf: up to three overlapping mini thumbnails under the day.
+        if !self.shelf.is_empty() {
+            let size = 14.0 * s;
+            let shown = self.shelf.len().min(3) as f32;
+            let mut tx = cx - (size + (shown - 1.0) * 9.0 * s) / 2.0;
+            let ty = 96.0 * s;
+            for path in self.shelf.iter().rev().take(3) {
+                let border = 1.5 * s;
+                self.brush.SetColor(&rgb(0x000000, 1.0));
+                self.brush.SetOpacity(alpha);
+                let outer = rect(tx - border, ty - border, tx + size + border, ty + size + border);
+                t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: outer, radiusX: 5.0 * s, radiusY: 5.0 * s }, brush);
+                self.draw_file_thumb(t, brush, path, tx, ty, size, 3.5 * s, alpha);
+                tx += 9.0 * s;
+            }
+        }
         let ring_cy = h - 21.0 * s;
         if let Some(b) = &self.battery {
             let (r, width) = (8.5 * s, 2.75 * s);
@@ -144,8 +160,8 @@ impl App {
         self.draw_privacy_dots_centred(t, brush, cx, ring_cy - 24.0 * s, alpha);
     }
 
-    /// Closed on a left/right edge while music plays: album art on top, camera/mic dots,
-    /// the waveform at the bottom.
+    /// Closed on a left/right edge while music plays: album art on top, the song's title
+    /// running down the pill, camera/mic dots, the waveform at the bottom.
     pub(crate) unsafe fn draw_now_playing_closed_side(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
         let Some(session) = self.current() else { return };
         let s = self.dpi_scale;
@@ -153,7 +169,22 @@ impl App {
         let h = self.layout.1 * s;
         let size = 28.0 * s;
         self.draw_art(t, brush, session, cx - size / 2.0, 8.0 * s, size, 7.0 * s, alpha, false);
-        self.draw_privacy_dots_centred(t, brush, cx, h / 2.0 + 8.0 * s, alpha);
+        // The title, turned to read top to bottom between the art and the dots (down to the
+        // waveform when no camera/mic dots need the room).
+        let dots = !self.privacy_colours().is_empty();
+        let (top, bottom) = (42.0 * s, h - if dots { 50.0 } else { 36.0 } * s);
+        if bottom - top > 20.0 * s {
+            let mid = (top + bottom) / 2.0;
+            let half = (bottom - top) / 2.0;
+            let mut outer = Matrix3x2::identity();
+            t.GetTransform(&mut outer);
+            t.SetTransform(&(Matrix3x2::rotation_around(90.0, Vector2 { X: cx, Y: mid }) * outer));
+            self.brush.SetOpacity(alpha);
+            self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+            self.gfx.text(t, &session.title, &self.gfx.fonts.time, rect(cx - half, mid - 8.0 * s, cx + half, mid + 8.0 * s), brush);
+            t.SetTransform(&outer);
+        }
+        self.draw_privacy_dots_centred(t, brush, cx, h - 42.0 * s, alpha);
         let wave_w = WAVE_BARS as f32 * 4.5 * s;
         self.draw_waveform(t, brush, cx + wave_w / 2.0, h - 24.0 * s, 2.5 * s, 2.0 * s, 16.0 * s, alpha);
     }
@@ -518,6 +549,8 @@ impl App {
         if mix > 0.001 {
             if self.hud_kind == Hud::Track {
                 self.draw_track_hud(t, brush, alpha * mix);
+            } else if self.hud_kind == Hud::Note {
+                self.draw_note(t, brush, alpha * mix);
             } else {
                 self.draw_hud(t, brush, alpha * mix);
             }
@@ -529,7 +562,7 @@ impl App {
         match hud {
             Hud::Volume => self.sound.volume,
             Hud::Brightness => self.bright.unwrap_or(0) as f32 / 100.0,
-            Hud::Track => 0.0,
+            Hud::Track | Hud::Note => 0.0,
             Hud::Claude => self.claude_peak(),
         }
     }
@@ -596,7 +629,28 @@ impl App {
             Hud::Volume => (0xFFFFFF, Icon::Speaker),
             Hud::Brightness | Hud::Track => (BRIGHT_YELLOW, Icon::Sun),
             Hud::Claude => (CLAUDE_ORANGE, Icon::Bolt),
+            Hud::Note => (self.note.colour, self.note.icon),
         }
+    }
+
+    /// A note pop-up: [icon] text. On a side edge: the icon over a short word.
+    unsafe fn draw_note(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+        let s = self.dpi_scale;
+        let cx = self.px_w as f32 / 2.0;
+        let (w, h) = (self.layout.0 * s, self.layout.1 * s);
+        let note = &self.note;
+        self.brush.SetOpacity(alpha);
+        self.brush.SetColor(&rgb(note.colour, 1.0));
+        if self.prefs.edge.sideways() {
+            self.gfx.icon(t, note.icon, cx, h / 2.0 - 12.0 * s, 16.0 * s, brush);
+            self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+            self.centred_text(&note.short, &self.gfx.fonts.ring_value, cx - w / 2.0, cx + w / 2.0, h / 2.0 + 2.0 * s, h / 2.0 + 20.0 * s, t, brush);
+            return;
+        }
+        let left = cx - w / 2.0;
+        self.gfx.icon(t, note.icon, left + 26.0 * s, h / 2.0, 16.0 * s, brush);
+        self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+        self.gfx.text(t, &note.text, &self.gfx.fonts.pill, rect(left + 44.0 * s, 0.0, cx + w / 2.0 - 14.0 * s, h), brush);
     }
 
     /// The slider on a left/right edge: icon on top, a tall pill filling from the bottom,

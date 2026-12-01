@@ -45,6 +45,31 @@ impl App {
         self.draw_privacy_dots(t, brush, x + 6.0 * s, h / 2.0, alpha);
     }
 
+    /// The same on a left/right edge (a tall pill): "5h", a ring, "42%", then the same for 7d,
+    /// camera/mic dots at the bottom.
+    pub(crate) unsafe fn draw_claude_closed_side(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+        let s = self.dpi_scale;
+        let cx = self.px_w as f32 / 2.0;
+        let h = self.layout.1 * s;
+        let col = |top: f32, bottom: f32| rect(cx - 22.0 * s, top * s, cx + 22.0 * s, bottom * s);
+        let fonts = &self.gfx.fonts;
+        let (r, width) = (9.0 * s, 3.0 * s);
+        self.brush.SetOpacity(alpha);
+        for (top, label, window) in [(8.0, "5h", self.claude_usage.session), (78.0, "7d", self.claude_usage.weekly)] {
+            self.brush.SetColor(&rgb(0x8E8E93, 1.0));
+            self.gfx.text(t, label, &fonts.caption, col(top, top + 13.0), brush);
+            let ring_cy = (top + 29.0) * s;
+            self.brush.SetColor(&rgb(0x3A3A3C, 1.0));
+            t.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: ring_cy }, radiusX: r, radiusY: r }, brush, width, None);
+            self.brush.SetColor(&rgb(CLAUDE_ORANGE, 1.0));
+            self.gfx.arc(t, cx, ring_cy, r, width, window.map_or(0.0, |w| w.0), brush);
+            let pct = window.map_or("–".to_string(), |w| format!("{}%", (w.0 * 100.0).round() as u32));
+            self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+            self.gfx.text(t, &pct, &fonts.label_center, col(top + 42.0, top + 58.0), brush);
+        }
+        self.draw_privacy_dots_centred(t, brush, cx, h - 12.0 * s, alpha);
+    }
+
     /// The fuller of the two Claude limits (0–1), for the 90% pop-up.
     pub(crate) fn claude_peak(&self) -> f32 {
         let u = &self.claude_usage;

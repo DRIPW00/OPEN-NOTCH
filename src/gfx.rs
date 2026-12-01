@@ -51,11 +51,12 @@ pub enum Icon {
     Close,
     Gear,
     Grip,
+    CapsLock,
 }
 
 /// Icons as 24×24 SVG-style paths (same shapes as the design).
 /// `true` = filled, `false` = drawn as a 2px line.
-const ICONS: [(Icon, bool, &str); 28] = [
+const ICONS: [(Icon, bool, &str); 29] = [
     (Icon::Previous, true, "M19 20 L9 12 L19 4 Z M4 4 H6.5 V20 H4 Z"),
     (Icon::Next, true, "M5 4 L15 12 L5 20 Z M17.5 4 H20 V20 H17.5 Z"),
     (Icon::Play, true, "M7 4 L20 12 L7 20 Z"),
@@ -118,6 +119,8 @@ const ICONS: [(Icon, bool, &str); 28] = [
     ),
     // Drag handle (two columns of three dots, as short strokes)
     (Icon::Grip, false, "M9 6 L9 6.1 M15 6 L15 6.1 M9 12 L9 12.1 M15 12 L15 12.1 M9 18 L9 18.1 M15 18 L15 18.1"),
+    // Caps Lock: an outlined up arrow over a bar.
+    (Icon::CapsLock, false, "M12 3.5 L20 12 H15.5 V16 H8.5 V12 H4 Z M8.5 20 H15.5"),
 ];
 
 pub struct Fonts {
@@ -145,6 +148,8 @@ pub struct Fonts {
     pub bubble_text: IDWriteTextFormat,
     /// Controls page / volume HUD
     pub pill: IDWriteTextFormat,
+    /// The lyric line being sung.
+    pub lyric: IDWriteTextFormat,
     pub percent: IDWriteTextFormat,
     pub kind: IDWriteTextFormat,
     /// System page
@@ -272,6 +277,12 @@ impl Gfx {
         target.DrawText(&wide, format, &r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     }
 
+    /// One line of text laid out once, to draw and measure many times (no wrapping).
+    pub unsafe fn layout(&self, text: &str, format: &IDWriteTextFormat, height: f32) -> Option<IDWriteTextLayout> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        self.dwrite.CreateTextLayout(&wide, format, 10_000.0, height).ok()
+    }
+
     /// Width a piece of text needs, in px.
     pub unsafe fn measure(&self, text: &str, format: &IDWriteTextFormat) -> f32 {
         let wide: Vec<u16> = text.encode_utf16().collect();
@@ -380,6 +391,7 @@ unsafe fn make_fonts(dwrite: &IDWriteFactory, family: &HSTRING, s: f32) -> Resul
         bubble_title: make(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, leading)?,
         bubble_text: make(12.0, DWRITE_FONT_WEIGHT_NORMAL, leading)?,
         pill: make(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, leading)?,
+        lyric: make(19.0, DWRITE_FONT_WEIGHT_BOLD, leading)?,
         percent: make(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
         kind: make(9.0, DWRITE_FONT_WEIGHT_BOLD, leading)?,
         ring_value: make(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,

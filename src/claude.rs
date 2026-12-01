@@ -353,7 +353,7 @@ pub fn local_offset() -> i64 {
 }
 
 /// A small HTTPS request; (status, body) or None when the network fails.
-fn https(method: &str, host: &str, path: &str, headers: &str, body: &str) -> Option<(u32, String)> {
+pub(crate) fn https(method: &str, host: &str, path: &str, headers: &str, body: &str) -> Option<(u32, String)> {
     unsafe {
         let session = WinHttpOpen(w!("OpenNotch"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
         if session.is_null() {

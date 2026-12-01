@@ -22,6 +22,8 @@ impl App {
             (Action::Startup, "Launch at startup", "Start with Windows", self.startup),
             (Action::AlwaysShow, "Always show", "Stay full size over full-screen and maximised apps", self.prefs.always_show),
             (Action::ReplaceFlyouts, "Replace Windows pop-ups", "The notch's slider instead of Windows' volume pop-up", self.prefs.replace_flyouts),
+            (Action::MusicFull, "Full size with music", "Stay full size over maximised apps while music plays", self.prefs.music_full),
+            (Action::Lyrics, "Synced lyrics", "Looks up the playing song on lrclib.net", self.prefs.lyrics),
         ]
     }
 

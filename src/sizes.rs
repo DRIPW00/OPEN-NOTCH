@@ -31,6 +31,11 @@ impl App {
         }
     }
 
+    /// Room for the lyric lines on the Music page, while the song has them.
+    pub(crate) fn lyrics_h(&self) -> f32 {
+        if self.lyric_lines().is_some() { LYRICS_H } else { 0.0 }
+    }
+
     /// The closed notch's content box (across × down). On a side edge it's a tall pill, and
     /// the thin bar runs along the edge; the new-song pop-up slides out sideways as is.
     pub(crate) fn closed_size(&self) -> (f32, f32) {
@@ -39,7 +44,7 @@ impl App {
             if side { SIDE_TRACK_HUD } else { TRACK_HUD }
         } else if self.hud.is_some() {
             if side { SIDE_CLOSED } else { HUD }
-        } else if self.covered && !self.prefs.always_show && !self.music && !self.claude_shown() {
+        } else if self.covered && !self.prefs.always_show && !self.music_holds() && !self.claude_shown() {
             if side { (BAR.1, BAR.0) } else { BAR }
         } else if side {
             SIDE_CLOSED
@@ -60,7 +65,7 @@ impl App {
         if self.prefs.edge.sideways() {
             let h = match self.page_kind() {
                 Page::Home => SIDE_HOME_H,
-                Page::Music => SIDE_MUSIC_H,
+                Page::Music => SIDE_MUSIC_H + self.lyrics_h(),
                 Page::Shelf => SIDE_SHELF_H,
                 Page::Controls => SIDE_CONTROLS_H + self.device_list_height().map_or(0.0, |h| h + 8.0),
                 Page::Network => SIDE_NET_H + self.net_list_height().map_or(0.0, |h| h + 8.0),
@@ -71,7 +76,7 @@ impl App {
         }
         let h = match self.page_kind() {
             Page::Home => HOME_H,
-            Page::Music => MUSIC_H,
+            Page::Music => MUSIC_H + self.lyrics_h(),
             Page::Shelf => SHELF_H,
             Page::Controls => CONTROLS_H + self.device_list_height().map_or(0.0, |h| h + 8.0),
             Page::Network => NET_H + self.net_list_height().map_or(0.0, |h| h + 8.0),

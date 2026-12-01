@@ -73,15 +73,35 @@ pub struct Session {
     pub position: f64,
     pub duration: f64,
     pub sampled_at: Instant,
+    /// The app reports whole seconds only (Apple Music): `position` may be up to 1 s behind.
+    pub coarse: bool,
+    /// A correction still being blended in: `position_now` starts this far from `position` and
+    /// eases onto it over BLEND_S, so a corrected clock glides instead of jumping.
+    pub blend: f64,
     pub art: Option<Arc<Art>>,
+}
+
+/// How long a position correction takes to blend in.
+const BLEND_S: f64 = 0.6;
+
+/// What's left of a correction `blend` after `since` seconds: all of it at first, none after
+/// BLEND_S, shrinking evenly in between.
+pub(crate) fn fade(blend: f64, since: f64) -> f64 {
+    blend * (1.0 - since / BLEND_S).clamp(0.0, 1.0)
 }
 
 impl Session {
     /// Position right now, moving forward on its own while playing.
     pub fn position_now(&self) -> f64 {
-        let mut p = self.position;
+        self.position_at(Instant::now())
+    }
+
+    /// Position at the moment `at` (not before this was sampled).
+    pub fn position_at(&self, at: Instant) -> f64 {
+        let since = at.saturating_duration_since(self.sampled_at).as_secs_f64();
+        let mut p = self.position + fade(self.blend, since);
         if self.status == Status::Playing {
-            p += self.sampled_at.elapsed().as_secs_f64();
+            p += since;
         }
         if self.duration > 0.0 {
             p = p.min(self.duration);
@@ -90,7 +110,6 @@ impl Session {
     }
 }
 
-#[derive(Default)]
 pub struct MediaSnapshot {
     pub sessions: Vec<Session>,
     /// The session Windows itself considers current (what media keys control).
@@ -408,7 +427,7 @@ impl Reader {
         };
 
         // Timeline: work out where playback is right now.
-        let (mut position, mut duration) = (0.0, 0.0);
+        let (mut position, mut duration, mut coarse) = (0.0, 0.0, false);
         if let Ok(timeline) = session.GetTimelineProperties() {
             let ticks = |t: windows::core::Result<windows::Foundation::TimeSpan>| {
                 t.map(|t| t.Duration as f64 / 1e7).unwrap_or(0.0)
@@ -416,6 +435,7 @@ impl Reader {
             let start = ticks(timeline.StartTime());
             duration = (ticks(timeline.EndTime()) - start).max(0.0);
             position = ticks(timeline.Position()) - start;
+            coarse = position > 0.0 && position.fract() == 0.0;
             if status == Status::Playing {
                 if let Ok(updated) = timeline.LastUpdatedTime() {
                     let now = GetSystemTimeAsFileTime();
@@ -462,6 +482,8 @@ impl Reader {
             position,
             duration,
             sampled_at: Instant::now(),
+            coarse,
+            blend: 0.0,
             art,
         })
     }

@@ -32,6 +32,11 @@ pub struct Prefs {
     pub paused_hide: usize,
     /// Settings > General > Replace Windows pop-ups: the notch's slider instead of Windows'.
     pub replace_flyouts: bool,
+    /// Settings > General > Synced lyrics (asks lrclib.net; off until you turn it on).
+    pub lyrics: bool,
+    /// Settings > General > Full size with music: music keeps the notch out of the thin bar
+    /// over maximised apps (on by default).
+    pub music_full: bool,
     /// The screen edge the notch sits on.
     pub edge: Edge,
 }
@@ -82,7 +87,7 @@ fn choice(v: &str, count: usize, default: usize) -> usize {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true }
+        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, lyrics: false, music_full: true }
     }
 }
 
@@ -154,6 +159,8 @@ impl Prefs {
                 "open" => prefs.open_mode = choice(v, OPEN_MODES.len(), OPEN_HOVER),
                 "paused_hide" => prefs.paused_hide = choice(v, PAUSED_HIDE.len(), PAUSED_HIDE_DEFAULT),
                 "flyouts" => prefs.replace_flyouts = v.trim() != "0",
+                "lyrics" => prefs.lyrics = v.trim() == "1",
+                "music_full" => prefs.music_full = v.trim() != "0",
                 "edge" => prefs.edge = Edge::from_key(v).unwrap_or_default(),
                 _ => {}
             }
@@ -180,7 +187,7 @@ impl Prefs {
     fn text(&self) -> String {
         let list = |pages: &[Page]| pages.iter().map(|p| key(*p)).collect::<Vec<_>>().join(",");
         format!(
-            "order={}\nhidden={}\nlast={}\nalways_show={}\nspeed={}\nhover_ms={}\nopen={}\npaused_hide={}\nedge={}\nflyouts={}\n",
+            "order={}\nhidden={}\nlast={}\nalways_show={}\nspeed={}\nhover_ms={}\nopen={}\npaused_hide={}\nedge={}\nflyouts={}\nlyrics={}\nmusic_full={}\n",
             list(&self.order),
             list(&self.hidden),
             key(self.last),
@@ -190,7 +197,9 @@ impl Prefs {
             self.open_mode,
             self.paused_hide,
             self.edge.key(),
-            self.replace_flyouts as u8
+            self.replace_flyouts as u8,
+            self.lyrics as u8,
+            self.music_full as u8
         )
     }
 

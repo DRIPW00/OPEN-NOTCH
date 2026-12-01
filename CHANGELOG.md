@@ -1,5 +1,24 @@
 # Changelog
 
+## R1.06
+
+### New
+- **Synced lyrics.** The Music page shows the line being sung in large type, with the line before and the next one dimmed around it. For songs LRCLIB has word timing for, the words fill in white one by one as they're sung; other songs light up a line at a time. Lines that don't fit wrap onto two rows. Turn it on in Settings > General > Synced lyrics (off by default). Lyrics come from LRCLIB (lrclib.net), a free community library: when a song starts, OpenNotch sends it the song's title, artist and length (once per song, or twice if the player was slow to report the new length). They're kept only while the song plays and never saved. Songs LRCLIB doesn't have just show no lyrics. Timing is exact with players that report their exact position (Spotify, browsers); Apple Music only reports whole seconds, so for the first seconds of a song its lyrics can be slightly off.
+- **Settings > General > Full size with music.** While music plays the notch stays full size over maximised apps, as before; turn this off and it shrinks to the thin bar there like it does without music. On by default.
+- **Left and right edges catch up with the top:** lyrics show on the Music page (it opens in the wider side card while a song has lyrics), the closed notch shows your Claude limits while the Claude app is in front, the song's title runs down the closed notch while music plays, and files on the shelf show as mini thumbnails under the date.
+- **Caps Lock pop-up.** Pressing Caps Lock shows "Caps Lock On" or "Caps Lock Off" in the closed notch for a moment. Like the charger and download pop-ups below, if it happens while the notch is open it shows as soon as the notch closes.
+- **Charger pop-up.** Plugging the charger in or pulling it out shows "Charging" or "On battery" with the battery level.
+- **Download finished pop-up.** When a download lands in your Downloads folder, the closed notch shows "Downloaded" with the file's name. Half-finished browser downloads (.crdownload, .part and the like) are ignored until they're done.
+
+### Fixed
+- Apple Music's song position (and so its seek bar) moves smoothly. Apple Music only reports whole seconds; OpenNotch now keeps its own clock between reports instead of jumping to each one.
+
+### Under the hood
+- The keyboard hook (volume keys, Caps Lock) runs on its own thread, so a busy notch never slows typing anywhere, and it's removed completely while a full-screen app such as a game is in front.
+- A watchdog notices if the notch's window stops responding for a second or more and reports it to Windows' debug output (nothing is written to disk).
+- Each release lists the exe's SHA-256 in its notes, so you can check your download.
+- The window code was split into smaller files (no behaviour change).
+
 ## R1.05
 
 ### New

@@ -39,6 +39,7 @@ impl App {
             && !self.in_settings
             && match self.page_kind() {
                 Page::Controls => self.picker.is_none(),
+                Page::Music => self.lyric_lines().is_none(), // lyrics need the wider side card
                 Page::Network => self.net_list.is_none(),
                 Page::Claude => false,
                 _ => true,

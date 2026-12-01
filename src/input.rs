@@ -95,6 +95,19 @@ impl App {
                 self.update_key_catcher();
                 return self.redraw();
             }
+            Action::Lyrics => {
+                self.prefs.lyrics = !self.prefs.lyrics;
+                self.prefs.save();
+                self.update_lyrics();
+                return self.redraw();
+            }
+            Action::MusicFull => {
+                self.prefs.music_full = !self.prefs.music_full;
+                self.prefs.save();
+                self.set_bar_mode(self.covered && !self.hovered);
+                self.check_covered();
+                return self.redraw();
+            }
             Action::AlwaysShow => {
                 self.prefs.always_show = !self.prefs.always_show;
                 self.prefs.save();
@@ -268,7 +281,9 @@ impl App {
             | Action::SettingsTab(_)
             | Action::Startup
             | Action::AlwaysShow
+            | Action::MusicFull
             | Action::ReplaceFlyouts
+            | Action::Lyrics
             | Action::Speed(_)
             | Action::PausedHide(_)
             | Action::OpenMode(_)
@@ -450,6 +465,7 @@ impl App {
         self.set_hover_action(None);
         self.set_expanded(false);
         self.set_bar_mode(self.covered);
+        self.show_held_note();
     }
 
     /// Bar mode: the window lets every click through to the app underneath, and we watch
@@ -457,7 +473,7 @@ impl App {
     pub(crate) unsafe fn set_bar_mode(&mut self, on: bool) {
         // Always show: never the thin bar. Click to open: the bar takes clicks (and hovers,
         // through the normal mouse path), so it isn't see-through to the mouse.
-        let on = on && !self.prefs.always_show && !self.prefs.click_opens() && !self.fullscreen && !self.music && !self.claude_shown();
+        let on = on && !self.prefs.always_show && !self.prefs.click_opens() && !self.fullscreen && !self.music_holds() && !self.claude_shown();
         self.dwell_since = None;
         if on == self.click_through {
             return;

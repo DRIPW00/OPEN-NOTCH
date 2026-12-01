@@ -98,6 +98,7 @@ impl App {
 
     /// Catch the volume keys while Replace Windows pop-ups is on and the notch is showing.
     pub(crate) fn update_key_catcher(&self) {
+        keys::attach(!self.fullscreen); // no keyboard hook at all while a game or video is full screen
         keys::set_active(self.prefs.replace_flyouts && !self.fullscreen);
     }
 
@@ -142,6 +143,54 @@ impl App {
             self.hud_mix.set_target(0.0, COLLAPSE);
             self.set_expanded(self.hovered);
         }
+    }
+
+    /// A short pop-up on the closed notch: icon, text, and a short word for a side edge.
+    pub(crate) unsafe fn show_note(&mut self, icon: Icon, colour: u32, text: String, short: &str) {
+        if self.fullscreen {
+            return; // the notch is hidden
+        }
+        self.note = Note { icon, colour, text, short: short.to_string() };
+        if self.hovered {
+            // The open card has no room for it: show it when the notch closes.
+            self.note_held = Some(Instant::now());
+            return;
+        }
+        self.show_hud(Hud::Note);
+        self.redraw();
+    }
+
+    /// The notch just closed: show a pop-up that came while it was open, if it's still recent.
+    pub(crate) unsafe fn show_held_note(&mut self) {
+        if self.note_held.take().is_some_and(|at| at.elapsed() < HELD_NOTE_FOR) && !self.fullscreen {
+            self.show_hud(Hud::Note);
+        }
+    }
+
+    /// Caps Lock was released: show whether it's now on or off.
+    pub(crate) unsafe fn caps_changed(&mut self) {
+        let on = GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0;
+        let (colour, word) = if on { (CAMERA_GREEN, "On") } else { (0x8E8E93, "Off") };
+        self.show_note(Icon::CapsLock, colour, format!("Caps Lock {word}"), word);
+    }
+
+    /// Battery or charger changed: pop up when the charger is plugged in or pulled out.
+    pub(crate) unsafe fn battery_changed(&mut self) {
+        let was = self.battery.as_ref().map(|b| b.charging);
+        self.battery = sysinfo::battery();
+        match (&self.battery, was) {
+            (Some(b), Some(was)) if b.charging != was => {
+                let (colour, state) = if b.charging { (CAMERA_GREEN, "Charging") } else { (0x8E8E93, "On battery") };
+                let percent = format!("{}%", b.percent);
+                self.show_note(Icon::Bolt, colour, format!("{state} · {percent}"), &percent);
+            }
+            _ => self.redraw(),
+        }
+    }
+
+    /// A download finished in the Downloads folder.
+    pub(crate) unsafe fn download_done(&mut self, name: &str) {
+        self.show_note(Icon::ArrowDown, WIFI_BLUE, format!("Downloaded · {name}"), "Done");
     }
 
     /// A brightness level arrived from Windows (key press, Action Center, our own slider).

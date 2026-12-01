@@ -482,6 +482,11 @@ impl App {
         if session.can_play_pause {
             hits.push((rect(at(x_play - play_r), y(cy - play_r), at(x_play + play_r), y(cy + play_r)), pp));
         }
+
+        // ---- Synced lyrics under the controls (lyrics_view.rs).
+        if let Some(lines) = self.lyric_lines() {
+            self.draw_lyrics(t, brush, lines, session.position_now(), cy + 28.0, at(0.0), w_box, alpha);
+        }
         hits
     }
 

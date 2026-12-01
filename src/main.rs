@@ -34,10 +34,14 @@ mod audio;
 mod bluetooth;
 mod brightness;
 mod edge;
+mod frame;
 mod claude;
 mod claude_view;
+mod downloads;
 mod gfx;
 mod keys;
+mod lyrics;
+mod lyrics_view;
 mod media;
 mod music;
 mod network_page;
@@ -52,6 +56,7 @@ mod settings;
 mod settings_card;
 mod shadow;
 mod pages;
+mod watchdog;
 mod waveform;
 mod window;
 mod home;
@@ -74,7 +79,8 @@ use gfx::{rect, rgb, Gfx, Icon};
 use media::{Command, Media, MediaSnapshot, Repeat, Session, Status, WM_MEDIA_UPDATE};
 use music::{format_time, time_left};
 use waveform::WAVE_BARS;
-use window::{app_covers_screen, create_render_target, find_dxgi_output, monitor_refresh_hz, stay_on_top};
+use frame::{create_render_target, find_dxgi_output, monitor_refresh_hz, run_message_loop};
+use window::{app_covers_screen, stay_on_top};
 use spring::{Ease, Spring, COLLAPSE, EXPAND, POP_IN, POP_OUT, ROW};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -142,7 +148,7 @@ const TAB_GENERAL: usize = 0;
 const TAB_MOTION: usize = 1;
 const TAB_PAGES: usize = 2;
 /// Shown under About in Settings.
-const ABOUT_VERSION: &str = "V-R1.05";
+const ABOUT_VERSION: &str = "V-R1.06";
 const ABOUT_AUTHOR: &str = "DRIPWOO";
 /// The notch while files are dragged over it (the drop zone).
 const DROP: (f32, f32) = (CARD_W, 140.0);
@@ -196,6 +202,12 @@ const HUD_MS: u32 = 1600;
 const TRACK_HUD_MS: u32 = 3000;
 /// Re-checks paused music when Settings > Paused music's time is up.
 const PAUSED_TIMER: usize = 11;
+/// A pop-up that came while the notch was open still shows when it closes within this.
+const HELD_NOTE_FOR: Duration = Duration::from_secs(10);
+/// The music timer while lyrics move on screen (see update_ticker).
+const LYRICS_TICK_MS: u32 = 15;
+/// Extra Music page height for the lyrics block (line before, line sung, next line).
+const LYRICS_H: f32 = 96.0; // room for a two-row middle line between its neighbours
 /// When the pointer leaves the open notch, wait this long before closing (it may come back).
 const LEAVE_TIMER: usize = 7;
 const LEAVE_MS: u32 = 450;
@@ -273,6 +285,8 @@ enum Action {
     AlwaysShow,
     /// Settings > General > Replace Windows pop-ups.
     ReplaceFlyouts,
+    Lyrics,
+    MusicFull,
     /// Settings > Motion > Animation speed option.
     Speed(usize),
     /// Settings > General > Paused music option (index into PAUSED_HIDE).
@@ -309,6 +323,18 @@ enum Hud {
     Track,
     /// A Claude limit passed 90%.
     Claude,
+    /// A short message with an icon: Caps Lock, charger, download finished (see `Note`).
+    Note,
+}
+
+/// What a `Hud::Note` pop-up shows: icon, its colour, the text, and a short word for the
+/// narrow side-edge notch.
+#[derive(Clone, PartialEq)]
+struct Note {
+    icon: Icon,
+    colour: u32,
+    text: String,
+    short: String,
 }
 
 impl Action {
@@ -394,12 +420,22 @@ struct App {
     // Volume / brightness slider in the closed notch
     hud: Option<Hud>,
     hud_kind: Hud,
+    /// What a `Hud::Note` pop-up shows.
+    note: Note,
+    /// A note came while the notch was open (when): shown when it closes (show_held_note).
+    note_held: Option<Instant>,
     /// 0 = clock, 1 = slider (crossfade).
     hud_mix: Spring,
     /// Closed notch: 0 = clock, 1 = now playing (album art + waveform), while music plays.
     music_mix: Spring,
     /// Music is playing or paused (keeps the notch out of the thin bar).
     music: bool,
+    /// Synced lyrics: (song key, lines) for the song playing; empty lines = none found.
+    lyrics: Option<(String, lyrics::Lines)>,
+    /// The song lyrics were last asked for (asked the moment it starts).
+    lyrics_asked: Option<String>,
+    /// Lyric lines laid out once (lyrics_view.rs): key "height|text" -> (layout, width px).
+    lyric_layouts: RefCell<HashMap<String, (windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, f32)>>,
     /// The song the new-song pop-up last announced (see `announce`).
     last_song: Option<String>,
     /// The first media snapshot sets `last_song` without a pop-up (no pop-up at launch).
@@ -577,9 +613,14 @@ impl App {
             dragging: None,
             hud: None,
             hud_kind: Hud::Volume,
+            note: Note { icon: Icon::Check, colour: 0xFFFFFF, text: String::new(), short: String::new() },
+            note_held: None,
             hud_mix: Spring::new(0.0),
             music_mix: Spring::new(0.0),
             music: false,
+            lyrics: None,
+            lyrics_asked: None,
+            lyric_layouts: RefCell::new(HashMap::new()),
             last_song: None,
             media_seen: false,
             paused_since: None,
