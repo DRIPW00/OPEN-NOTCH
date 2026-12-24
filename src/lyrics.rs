@@ -1,6 +1,6 @@
 //! Synced lyrics from LRCLIB (lrclib.net), a free community library. Off by default
-//! (Settings > General > Synced lyrics). One request per song, a moment after it starts,
-//! with its title, artist and length. Kept in memory for the song playing only; nothing is
+//! (Settings > General > Synced lyrics). One to five requests per song (request), a moment after it starts,
+//! with its title, artist, album and length. Kept in memory for the song playing only; nothing is
 //! written to disk. No retries: a song LRCLIB doesn't know (or a refused request) just has
 //! no lyrics until it plays again.
 //!
@@ -24,6 +24,35 @@ pub struct Line {
     pub words: Vec<(f64, String)>,
 }
 
+impl Line {
+    /// No words: an intro or an instrumental break.
+    pub fn is_break(&self) -> bool {
+        self.text.chars().all(|c| c.is_whitespace() || "♪♫♬♩*".contains(c))
+    }
+}
+
+/// A silence this long between lines is a break of its own, s.
+const BREAK_S: f64 = 4.0;
+
+/// `lines` with a wordless line in every long gap: the intro, and wherever a line is known to
+/// end well before the next one starts.
+pub(crate) fn with_breaks(lines: Lines) -> Lines {
+    let gap = |start: f64, end: f64| (end - start >= BREAK_S).then(|| Line { start, end: Some(end), text: String::new(), words: Vec::new() });
+    let mut out: Lines = lines.first().filter(|l| !l.is_break()).and_then(|l| gap(0.0, l.start)).into_iter().collect();
+    for (i, line) in lines.iter().enumerate() {
+        out.push(line.clone());
+        if let (Some(end), Some(next)) = (line.end.filter(|_| !line.is_break()), lines.get(i + 1).filter(|n| !n.is_break())) {
+            out.extend(gap(end, next.start));
+        }
+    }
+    out
+}
+
+/// `lines` as they came, without the breaks `with_breaks` put in (Classic).
+pub(crate) fn without_breaks(lines: &Lines) -> Lines {
+    lines.iter().filter(|l| !(l.text.is_empty() && l.words.is_empty() && l.end.is_some())).cloned().collect()
+}
+
 /// Sorted by start. Empty = no synced lyrics.
 pub type Lines = Vec<Line>;
 
@@ -36,33 +65,274 @@ pub struct Reply {
 }
 
 /// Ask LRCLIB for a song's lyrics on a background thread; the answer is posted to `notify`.
-pub fn fetch(notify: HWND, key: String, title: String, artist: String, duration: f64) {
+pub fn fetch(notify: HWND, key: String, title: String, artist: String, album: String, duration: f64) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static LATEST: AtomicU32 = AtomicU32::new(0);
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(()); // LRCLIB wants one request at a time
     let notify = notify.0 as isize;
+    let mine = LATEST.fetch_add(1, Relaxed) + 1;
     std::thread::spawn(move || {
-        let lines = request(&title, &artist, duration).unwrap_or_default();
-        let boxed = Box::into_raw(Box::new(Reply { key, lines, duration }));
-        // SAFETY: the box goes to the UI thread, or comes back here if the post fails.
-        unsafe {
-            if PostMessageW(Some(HWND(notify as *mut _)), WM_LYRICS, WPARAM(0), LPARAM(boxed as isize)).is_err() {
-                drop(Box::from_raw(boxed));
-            }
+        // Skipping through songs, or a length that comes just after the title: only ask for the last.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let _turn = TURN.lock();
+        if LATEST.load(Relaxed) != mine {
+            return;
         }
+        let post = |lines: Lines| {
+            let boxed = Box::into_raw(Box::new(Reply { key: key.clone(), lines, duration }));
+            // SAFETY: the box goes to the UI thread, or comes back here if the post fails.
+            unsafe {
+                if PostMessageW(Some(HWND(notify as *mut _)), WM_LYRICS, WPARAM(0), LPARAM(boxed as isize)).is_err() {
+                    drop(Box::from_raw(boxed));
+                }
+            }
+        };
+        post(request(&title, &artist, &album, duration, &post).unwrap_or_default());
     });
 }
 
-fn request(title: &str, artist: &str, duration: f64) -> Option<Lines> {
+/// The song's lines: from its own album, then by its exact names, then plainer ones, then from
+/// LRCLIB's search. Lines that will do go to `early` while it looks for better ones: by names
+/// alone LRCLIB gives its oldest record within 2 s, whatever its length or timing. None if it
+/// can't be reached or refuses, and then it isn't asked again.
+fn request(title: &str, artist: &str, album: &str, duration: f64, early: &dyn Fn(Lines)) -> Option<Lines> {
+    // LRCLIB asks for a pause between requests.
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(300));
+    let (plain, by) = plain_names(title, artist);
+    let mut found = (Vec::new(), 0.0);
+    if !album.trim().is_empty() {
+        found = ask(title, artist, album, duration)?;
+        pause();
+    }
+    let release = !found.0.is_empty();
+    if !release {
+        found = ask(title, artist, "", duration)?;
+    }
+    if found.0.is_empty() && (plain != title || by != artist) {
+        pause();
+        found = ask(plain, by, "", duration)?;
+    }
+    let (lines, length) = found;
+    // Another pressing of a song can start up to a second sooner: look for one of this length.
+    let near = release || (length - duration).abs() <= NEAR_S;
+    if duration < 1.0 || (near && by_word(&lines)) {
+        return Some(lines); // without its length there's no telling the versions apart
+    }
+    if !lines.is_empty() {
+        early(lines.clone());
+    }
+    // The right release without word timing: only change it for the same thing with.
+    let better = |new: &Lines| lines.is_empty() || !near || (by_word(new) && agree(&lines, new));
+    // Names alone also find odd uploads, so only for a song that isn't found otherwise.
+    let named = format!("track_name={}&artist_name={}", encode(plain), encode(by));
+    let alone = format!("q={}", encode(&search_words(title)));
+    for (q, fits) in [(named, !plain.is_empty() && !by.is_empty()), (alone, lines.is_empty())] {
+        if !fits {
+            continue;
+        }
+        pause();
+        let answer = get(&format!("/api/search?{q}"));
+        let Some((200, body)) = answer else { return (!lines.is_empty()).then_some(lines) };
+        let found = closest(&body, title, artist, duration, if lines.is_empty() { SAME_VERSION_S } else { NEAR_S }, !near && !lines.is_empty(), &better);
+        if !found.is_empty() {
+            return Some(found);
+        }
+    }
+    Some(lines)
+}
+
+fn by_word(lines: &Lines) -> bool {
+    lines.iter().any(|l| !l.words.is_empty())
+}
+
+/// Two files time a song alike: they share half of the lines `a` has once, and 2 in 3 of those
+/// start within half a second. (Files often split their lines differently.)
+pub(crate) fn agree(a: &Lines, b: &Lines) -> bool {
+    let once = |lines: &Lines| {
+        let mut starts: std::collections::HashMap<String, Option<f64>> = std::collections::HashMap::new();
+        for l in lines.iter().filter(|l| !l.is_break()) {
+            starts.entry(words(&l.text).concat()).and_modify(|s| *s = None).or_insert(Some(l.start));
+        }
+        starts.into_iter().filter_map(|(text, s)| Some((text, s?))).collect::<std::collections::HashMap<_, _>>()
+    };
+    let (a, b) = (once(a), once(b));
+    let apart: Vec<f64> = a.iter().filter_map(|(text, s)| Some((b.get(text)? - s).abs())).collect();
+    let same = apart.iter().filter(|d| **d <= 0.5).count();
+    same > 0 && apart.len() * 2 >= a.len() && same * 3 >= apart.len() * 2
+}
+
+/// A search result this much longer or shorter is another version, timed differently, s.
+const SAME_VERSION_S: f64 = 3.0;
+/// LRCLIB's lengths are mostly whole seconds: within this it's the same one.
+const NEAR_S: f64 = 0.75;
+
+/// The lines of the search result that is this song in this version, or none: wrong lyrics are
+/// worse than no lyrics. `within`: how far its length may be off, s; `full_name`: extras like
+/// "(feat. ...)" have to be the same too; `good` has the last word.
+pub(crate) fn closest(json: &str, title: &str, artist: &str, duration: f64, within: f64, full_name: bool, good: &dyn Fn(&Lines) -> bool) -> Lines {
+    let mut fits: Vec<(bool, bool, bool, f64, &str)> = json
+        .split("{\"id\":") // the quotes inside a string are escaped, so this only starts a result
+        .skip(1)
+        .filter_map(|song| {
+            let (name, by) = (string_field(song, "trackName")?, string_field(song, "artistName")?);
+            let off = (super::claude::field(song, "duration")?.parse::<f64>().ok()? - duration).abs();
+            let other_name = words(&name) != words(title);
+            let fits = off <= within && !(full_name && other_name);
+            let album = string_field(song, "albumName").unwrap_or_default();
+            (fits && same_song(title, artist, &name, &by, &album)).then(|| (other_name, off > NEAR_S, super::claude::field(song, "hasWordSync") != Some("true"), off, song))
+        })
+        .collect();
+    // Its full name first, then its very length, then word timing.
+    fits.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then(a.3.total_cmp(&b.3)));
+    fits.iter().map(|f| from_reply(f.4)).find(|lines| !lines.is_empty() && good(lines)).unwrap_or_default()
+}
+
+/// Words that make another version of a song.
+const VERSIONS: [&str; 14] = ["remix", "live", "sped", "slowed", "reverb", "nightcore", "karaoke", "instrumental", "acoustic", "cover", "demo", "unplugged", "lofi", "8d"];
+
+/// Is a result (`name`, `by`, `album`) the song a player calls `title` by `artist`? The title
+/// has to be the same and one of its artists, or its album, named by the player too. A video's
+/// title often has more in it ("Kesariya - Brahmastra | Ranbir Kapoor | Arijit Singh"): there
+/// the rest of it has to name them.
+pub(crate) fn same_song(title: &str, artist: &str, name: &str, by: &str, album: &str) -> bool {
+    let (shown, all) = (words(title), words(name));
+    if VERSIONS.iter().any(|v| shown.iter().any(|w| w == v) != all.iter().any(|w| w == v)) {
+        return false;
+    }
+    let (plain, who) = plain_names(title, artist);
+    let song = words(plain_names(name, by).0);
+    if song.is_empty() {
+        return false;
+    }
+    let same = song.concat() == words(plain).concat();
+    let mut rest = shown.clone();
+    match find(&shown, &song) {
+        Some(at) => drop(rest.drain(at..at + song.len())),
+        None if !same => return false,
+        None => {}
+    }
+    if !same && find(&shown, &words(who)).is_some() {
+        return false; // the player names both, and it's another title
+    }
+    let from = name.split_once("From ").map_or("", |(_, film)| film);
+    let named = |s: &str| {
+        let w = words(s);
+        w.concat().chars().count() >= 2 && (find(&rest, &w).is_some() || (same && find(&words(artist), &w).is_some()))
+    };
+    let film = |s: &str| words(s).concat().chars().count() >= 4 && find(&rest, &words(s)).is_some();
+    by.split([',', '&', ';', '/']).flat_map(|p| p.split(" feat")).any(named) || named(by) || (same && alike(by, who)) || film(album) || film(from)
+}
+
+/// Where `part` is in `all`, word for word.
+fn find(all: &[String], part: &[String]) -> Option<usize> {
+    if part.is_empty() { None } else { all.windows(part.len()).position(|w| w == part) }
+}
+
+/// One artist's name is in the other: "TheWeeknd" and "The Weeknd", "Queen Official" and "Queen".
+fn alike(a: &str, b: &str) -> bool {
+    let (a, b) = (words(a).concat(), words(b).concat());
+    a.chars().count().min(b.chars().count()) >= 3 && (a.contains(&b) || b.contains(&a)) || (!a.is_empty() && a == b)
+}
+
+/// The words of a name in lower case, without accents or apostrophes: "Don't" is "dont".
+pub(crate) fn words(s: &str) -> Vec<String> {
+    use windows::Win32::Globalization::{NormalizationKD, NormalizeString};
+    let wide: Vec<u16> = s.encode_utf16().collect();
+    let mut out = vec![0u16; wide.len() * 18 + 1]; // the most it can grow
+    // SAFETY: both buffers outlive the call, which is told their lengths.
+    let n = if wide.is_empty() { 0 } else { unsafe { NormalizeString(NormalizationKD, &wide, Some(&mut out)) } };
+    let apart = if n > 0 { String::from_utf16_lossy(&out[..n as usize]) } else { s.to_string() };
+    let kept: String = apart.chars().filter(|c| !('\u{300}'..='\u{36F}').contains(c) && !"'’‘`".contains(*c)).flat_map(char::to_lowercase).collect();
+    // Vowel signs and the like belong to their letter in Indian scripts.
+    kept.split(|c: char| !(c.is_alphanumeric() || ('\u{900}'..='\u{DFF}').contains(&c) || ('\u{3099}'..='\u{309A}').contains(&c))).filter(|w| !w.is_empty()).map(str::to_string).collect()
+}
+
+/// What to search a video's title for: up to its first "|", without the words that only say
+/// what kind of video it is.
+pub(crate) fn search_words(title: &str) -> String {
+    const EXTRA: [&str; 17] = ["official", "full", "video", "audio", "song", "songs", "music", "lyrics", "lyric", "lyrical", "with", "hd", "4k", "hq", "visualizer", "remastered", "mv"];
+    let all = words(plain_title(title).split(['|', '｜']).next().unwrap_or(title));
+    let kept: Vec<&str> = all.iter().map(String::as_str).filter(|w| !EXTRA.contains(w)).collect();
+    if kept.is_empty() { all.join(" ") } else { kept.join(" ") }
+}
+
+/// A song's plain title and artist, also from a video's: "The Weeknd - Blinding Lights
+/// (Official Video)" by "TheWeekndVEVO" is "Blinding Lights" by "The Weeknd".
+pub(crate) fn plain_names<'a>(title: &'a str, artist: &'a str) -> (&'a str, &'a str) {
+    let artist = artist.trim();
+    let artist = artist.strip_suffix(" - Topic").or(artist.strip_suffix("VEVO")).unwrap_or(artist);
+    // YOASOBI「アイドル」
+    if let Some((who, (song, _))) = title.split_once('「').and_then(|(who, r)| Some((who.trim(), r.split_once('」')?))) {
+        if !song.is_empty() && !who.is_empty() && (artist.is_empty() || alike(who, artist)) {
+            return (song.trim(), who);
+        }
+    }
+    let title = plain_title(title);
+    let split = [" - ", " – ", " — "].iter().find_map(|dash| title.split_once(dash));
+    match split {
+        Some((who, song)) if !song.trim().is_empty() && (artist.is_empty() || alike(first_artist(who), artist)) => (song.trim(), first_artist(who)),
+        _ => (title, first_artist(artist)),
+    }
+}
+
+/// "BedRock (feat. Lloyd) [Remastered]" -> "BedRock"; "Song - 2011 Remaster" -> "Song".
+pub(crate) fn plain_title(title: &str) -> &str {
+    let low = title.to_ascii_lowercase(); // same length, so positions match
+    let extra = ["(feat", "(from ", "[from ", "[feat", "(ft.", "[ft.", "(with ", "[with ", " feat. ", " ft. ", "(remaster", "[remaster", "(live", "(deluxe", "(bonus", "(official", "[official", "(lyric", "[lyric", "(audio", "[audio", "(visuali", "(music video", "[music video"].iter().filter_map(|m| low.find(m)).min();
+    let dash = low.rfind(" - ").filter(|&at| ["remaster", "version", "edit", "mix", "live", "single", "mono", "stereo"].iter().any(|w| low[at..].contains(w)));
+    let end = extra.into_iter().chain(dash).min().unwrap_or(title.len());
+    let plain = title[..end].trim();
+    if plain.is_empty() { title } else { plain }
+}
+
+/// "Young Money, Lloyd & Gudda" -> "Young Money"
+pub(crate) fn first_artist(artist: &str) -> &str {
+    let end = [", ", " & ", " feat", " x "].iter().filter_map(|m| artist.find(m)).min().unwrap_or(artist.len());
+    let first = artist[..end].trim();
+    if first.is_empty() { artist } else { first }
+}
+
+/// The lines under these exact names, and the length of the song they're for.
+fn ask(title: &str, artist: &str, album: &str, duration: f64) -> Option<(Lines, f64)> {
     if title.trim().is_empty() || artist.trim().is_empty() {
-        return None; // LRCLIB needs both
+        return Some((Vec::new(), 0.0)); // LRCLIB needs both
     }
     let mut path = format!("/api/get?track_name={}&artist_name={}", encode(title), encode(artist));
+    if !album.is_empty() {
+        path += &format!("&album_name={}", encode(album));
+    }
     // Its accepted range; the length makes the match exact (±2 s).
     if (1.0..=3600.0).contains(&duration) {
         path += &format!("&duration={}", duration.round() as u32);
     }
+    match get(&path)? {
+        (200, body) => Some((from_reply(&body), super::claude::field(&body, "duration").and_then(|d| d.parse().ok()).unwrap_or(duration))),
+        (404, _) => Some((Vec::new(), 0.0)),
+        _ => None,
+    }
+}
+
+fn get(path: &str) -> Option<(u32, String)> {
+    use std::time::{Duration, Instant};
+    static WAIT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    if WAIT.lock().ok()?.is_some_and(|until| Instant::now() < until) {
+        return None;
+    }
     // LRCLIB asks every app to name itself, with a link.
     let headers = format!("User-Agent: OpenNotch {} (https://github.com/DRIPW00/OPEN-NOTCH)\r\n", super::ABOUT_VERSION);
-    let (status, body) = super::claude::https("GET", "lrclib.net", &path, &headers, "")?;
-    (status == 200).then(|| from_reply(&body))
+    let (status, body, wait) = super::claude::https_wait("GET", "lrclib.net", path, &headers, "")?;
+    if let Some(secs) = hold_off(status, wait) {
+        // And a little longer, by chance, so that not everyone comes back at once.
+        let more = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.subsec_millis() % 300);
+        *WAIT.lock().ok()? = Some(Instant::now() + Duration::from_secs(secs as u64).mul_f64(1.0 + more as f64 / 1000.0));
+    }
+    Some((status, body))
+}
+
+/// How long to leave LRCLIB alone after this answer, s: what it says, which its rules ask every
+/// app to keep to.
+pub(crate) fn hold_off(status: u32, wait: Option<u32>) -> Option<u32> {
+    matches!(status, 429 | 503).then(|| wait.unwrap_or(60).clamp(1, 3600))
 }
 
 /// The best lines in an /api/get reply: word-timed if it has them, else line-timed.
@@ -70,10 +340,10 @@ pub(crate) fn from_reply(json: &str) -> Lines {
     if super::claude::field(json, "hasWordSync") == Some("true") {
         let words = parse_lyricsfile(&string_field(json, "lyricsfile").unwrap_or_default());
         if !words.is_empty() {
-            return words;
+            return with_breaks(words);
         }
     }
-    parse_lrc(&string_field(json, "syncedLyrics").unwrap_or_default())
+    with_breaks(parse_lrc(&string_field(json, "syncedLyrics").unwrap_or_default()))
 }
 
 /// Percent-encode a query value (everything but unreserved characters).

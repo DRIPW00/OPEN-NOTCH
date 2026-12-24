@@ -1,9 +1,16 @@
 //! "Launch at startup": a value under HKCU\...\Run, the same place Task Manager's Startup
 //! apps list reads. The registry is the only record of it, so the switch always shows the
 //! real state, including when it was turned off in Task Manager (StartupApproved).
+//!
+//! "Start before other apps" uses a sign-in task instead: Windows runs those as you sign in,
+//! while everything on the Startup apps list waits for the desktop and then queues. Only one
+//! of the two exists at a time.
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, Result, BSTR, PCWSTR};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::TaskScheduler::*;
+use windows::Win32::System::Variant::VARIANT;
 
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const APPROVED: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
@@ -11,9 +18,12 @@ const NAME: PCWSTR = w!("OpenNotch");
 /// The Run value's name up to R1.03, when the app was called Dynamic Island.
 const OLD_NAME: PCWSTR = w!("Dynamic Island");
 
-/// Starts with Windows: our Run value exists and Task Manager hasn't disabled it.
+/// The sign-in task's name, in Task Scheduler's top folder.
+const TASK: &str = "OpenNotch";
+
+/// Starts with Windows: the sign-in task, or our Run value if Task Manager hasn't disabled it.
 pub fn enabled() -> bool {
-    unsafe { read(RUN, NAME).is_some() && read(APPROVED, NAME).is_none_or(|data| approved(&data)) }
+    first() || unsafe { read(RUN, NAME).is_some() && read(APPROVED, NAME).is_none_or(|data| approved(&data)) }
 }
 
 /// Turn it on or off. Returns the state afterwards (what the switch should show).
@@ -27,9 +37,72 @@ pub fn set(on: bool) -> bool {
             }
         } else {
             delete(RUN, NAME);
+            let _ = remove_task();
         }
     }
     enabled()
+}
+
+/// Starts ahead of the other startup apps: the sign-in task exists and is on.
+pub fn first() -> bool {
+    unsafe { task().is_ok_and(|t| t.Enabled().is_ok_and(|e| e.as_bool())) }
+}
+
+/// Turn that on or off (off: it still starts with Windows, in the queue). Returns the state
+/// afterwards.
+pub fn set_first(on: bool) -> bool {
+    unsafe {
+        if on {
+            if exe().is_some_and(|exe| add_task(&exe).is_ok()) {
+                delete(RUN, NAME);
+            }
+        } else if remove_task().is_ok() {
+            set(true);
+        }
+    }
+    first()
+}
+
+unsafe fn folder() -> Result<ITaskFolder> {
+    let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+    let none = VARIANT::default();
+    service.Connect(&none, &none, &none, &none)?;
+    service.GetFolder(&BSTR::from("\\"))
+}
+
+unsafe fn task() -> Result<IRegisteredTask> {
+    folder()?.GetTask(&BSTR::from(TASK))
+}
+
+unsafe fn add_task(exe: &str) -> Result<()> {
+    let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
+    let none = VARIANT::default();
+    folder()?.RegisterTask(&BSTR::from(TASK), &BSTR::from(task_xml(&user, exe)), TASK_CREATE_OR_UPDATE.0, &none, &none, TASK_LOGON_INTERACTIVE_TOKEN, &none).map(|_| ())
+}
+
+unsafe fn remove_task() -> Result<()> {
+    folder()?.DeleteTask(&BSTR::from(TASK), 0)
+}
+
+/// Run `exe` as `user` signs in: on battery too, never stopped, at normal priority (tasks get
+/// a low one by default).
+fn task_xml(user: &str, exe: &str) -> String {
+    let safe = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let (user, exe) = (safe(user), safe(exe));
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\
+<RegistrationInfo><Description>Starts OpenNotch as you sign in, before other startup apps.</Description></RegistrationInfo>\
+<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>\
+<Principals><Principal id=\"Me\"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>\
+<Actions Context=\"Me\"><Exec><Command>{exe}</Command></Exec></Actions></Task>"
+    )
+}
+
+/// The exe a task's XML runs.
+fn task_exe(xml: &str) -> Option<String> {
+    let path = xml.split_once("<Command>")?.1.split_once("</Command>")?.0;
+    Some(path.replace("&quot;", "").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").trim_matches('"').to_string())
 }
 
 /// If it's on but points at an exe that no longer exists (the folder was moved), point it
@@ -44,6 +117,15 @@ pub fn refresh_path() {
             }
             delete(RUN, OLD_NAME);
             delete(APPROVED, OLD_NAME);
+        }
+        // The sign-in task follows the exe too, and does the starting on its own.
+        if let Ok(task) = task() {
+            if task.Xml().ok().and_then(|x| task_exe(&x.to_string())).is_some_and(|run| stale(&run)) {
+                let _ = add_task(&exe);
+            }
+            if first() {
+                delete(RUN, NAME);
+            }
         }
         if let Some(data) = read(RUN, NAME) {
             if stale(&text(&data)) {

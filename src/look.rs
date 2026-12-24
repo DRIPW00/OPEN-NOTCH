@@ -1,0 +1,504 @@
+//! The new look's motion toolkit: springs for values, hover and press, staggered entrances,
+//! the highlight that glides between buttons, and the coloured edge. Drawing code asks for a value's animated state (`fx_val`, `hot`,
+//! `stagger`…) and everything moving is stepped in one place (`Fx::step`, from `tick`).
+//! With Settings > Motion > Look on Classic these return the plain end values, so the original
+//! interface draws exactly as it always did.
+
+use super::*;
+use spring::SpringConfig;
+use std::hash::{Hash, Hasher};
+
+/// A value following its target: rings, sliders, colours.
+const FOLLOW: SpringConfig = SpringConfig { response: 0.5, damping_fraction: 1.0 };
+/// Sliders under the hand, and volume key steps.
+const GRIP: SpringConfig = SpringConfig { response: 0.13, damping_fraction: 1.0 };
+/// Hover and press: quick, no wobble.
+pub(crate) const TOUCH: SpringConfig = spring::TOUCH;
+/// The highlight gliding between buttons, and the light following the pointer.
+const GLIDE: SpringConfig = spring::MOVE;
+/// The card in the new look: the width leads and the height follows a little, so it pours open.
+pub(crate) const POUR_W: SpringConfig = spring::APPEAR;
+pub(crate) const POUR_H: SpringConfig = SpringConfig { response: 0.42, damping_fraction: 0.88 };
+/// On a left or right edge: hardly any overshoot, as the tallest strip nearly fills its canvas.
+pub(crate) const POUR_SIDE: SpringConfig = SpringConfig { response: 0.4, damping_fraction: 0.95 };
+/// Springs settle at 0.02 (made for pixels): 0–1 values are kept ×100 so they land smoothly.
+const SCALE: f32 = 100.0;
+/// Values kept before the ones not drawn for UNSEEN frames are forgotten.
+const MANY: usize = 160;
+const UNSEEN: u32 = 900;
+/// Entrance: each item starts this long after the one before, and takes this long.
+pub(crate) const STAGGER_S: f32 = 0.022;
+pub(crate) const ENTER_S: f32 = 0.3;
+/// Everything has entered by now (12 items).
+const ENTER_DONE_S: f32 = ENTER_S + 12.0 * STAGGER_S;
+/// How far items travel in, design px.
+const ENTER_PX: f32 = 18.0;
+/// Changing pages: a page glides this far as it fades, design px...
+const CROSS_PX: f32 = 46.0;
+/// ...and is gone this far through: just past half way, so the words of the two pages never
+/// mix.
+const CROSS_FADE: f32 = 0.6;
+/// The coloured edge: strokes (width, opacity) whose inner half shows, so it's brightest at the
+/// very edge and gone a few pixels in.
+const RIM: [(f32, f32); 3] = [(2.0, 0.48), (7.0, 0.26), (15.0, 0.13)];
+/// The light on the card's edge reaches this far from the pointer, design px.
+const SPOT_PX: f32 = 130.0;
+
+/// Everything the new look animates beyond the notch's own springs.
+pub(crate) struct Fx {
+    /// Each value's spring, and the frame it was last drawn in.
+    values: HashMap<u64, (Spring, u32)>,
+    frame: u32,
+    hover: Vec<(Action, Spring)>,
+    press: Option<(Action, Spring)>,
+    /// Seconds since the card opened or the page changed.
+    entered: f32,
+    /// ...and it was the card opening.
+    opened: bool,
+    /// A drawing asked for a value that now has to move: run the frame loop.
+    wake: bool,
+    /// Which way the page changed: 1 forward, -1 back.
+    dir: f32,
+    /// The page being drawn is on its way out: it stays as it was.
+    leaving: bool,
+    /// The highlight behind the hovered button: its box, and how visible it is.
+    glide: [Spring; 4],
+    glide_on: Spring,
+    /// The pointer as the edge light follows it, and how lit it is.
+    spot: [Spring; 2],
+    spot_on: Spring,
+    /// The transform of the page being drawn; `stagger` moves items on top of it.
+    base: Matrix3x2,
+}
+
+impl Fx {
+    pub(crate) fn new() -> Fx {
+        Fx { values: HashMap::new(), frame: 0, hover: Vec::new(), press: None, entered: ENTER_DONE_S, opened: false, wake: false, dir: 1.0, leaving: false, glide: std::array::from_fn(|_| Spring::new(0.0)), glide_on: Spring::new(0.0), spot: std::array::from_fn(|_| Spring::new(0.0)), spot_on: Spring::new(0.0), base: Matrix3x2::identity() }
+    }
+
+    pub(crate) fn step(&mut self, dt: f32) {
+        self.entered = (self.entered + dt).min(ENTER_DONE_S);
+        self.values.values_mut().for_each(|(s, _)| s.step(dt));
+        self.glide.iter_mut().chain(&mut self.spot).chain([&mut self.glide_on, &mut self.spot_on]).for_each(|s| s.step(dt));
+        // Songs and lines gone by leave values behind: forget those not drawn for a while.
+        self.frame = self.frame.wrapping_add(1);
+        if self.values.len() > MANY {
+            let now = self.frame;
+            self.values.retain(|_, (_, seen)| now.wrapping_sub(*seen) < UNSEEN);
+        }
+        self.hover.iter_mut().for_each(|(_, s)| s.step(dt));
+        self.hover.retain(|(_, s)| !(s.is_settled() && s.target == 0.0));
+        if let Some((_, s)) = &mut self.press {
+            s.step(dt);
+            if s.is_settled() && s.target == 0.0 {
+                self.press = None;
+            }
+        }
+    }
+
+    pub(crate) fn settled(&self) -> bool {
+        self.entered >= ENTER_DONE_S
+            && self.values.values().all(|(s, _)| s.is_settled())
+            && self.hover.iter().all(|(_, s)| s.is_settled())
+            && self.glide.iter().chain(&self.spot).chain([&self.glide_on, &self.spot_on]).all(Spring::is_settled)
+            && self.press.as_ref().is_none_or(|(_, s)| s.is_settled())
+    }
+
+    /// Where `id` is now on its way to `target` (0–1 scale). First seen, it starts at `from`.
+    fn value(&mut self, id: u64, target: f32, from: f32) -> f32 {
+        self.follow(id, target, from, FOLLOW)
+    }
+
+    fn follow(&mut self, id: u64, target: f32, from: f32, config: SpringConfig) -> f32 {
+        if self.leaving {
+            return self.values.get(&id).map_or(target, |(s, _)| s.value / SCALE);
+        }
+        let (spring, seen) = self.values.entry(id).or_insert_with(|| (Spring::new(from * SCALE), 0));
+        *seen = self.frame;
+        if (spring.target - target * SCALE).abs() > 0.001 {
+            spring.set_target(target * SCALE, config);
+            self.wake = true;
+        }
+        spring.value / SCALE
+    }
+
+    /// The pointer is on `action` now (None: on nothing).
+    pub(crate) fn hover_to(&mut self, action: Option<&Action>) {
+        for (a, s) in &mut self.hover {
+            s.set_target(if Some(&*a) == action { SCALE } else { 0.0 }, TOUCH);
+        }
+        if let Some(action) = action.filter(|a| !self.hover.iter().any(|(b, _)| b == *a)) {
+            let mut s = Spring::new(0.0);
+            s.set_target(SCALE, TOUCH);
+            self.hover.push((action.clone(), s));
+        }
+    }
+
+    pub(crate) fn press(&mut self, action: Option<Action>) {
+        match (action, &mut self.press) {
+            (Some(a), _) => {
+                let mut s = Spring::new(0.0);
+                s.set_target(SCALE, TOUCH);
+                self.press = Some((a, s));
+            }
+            (None, Some((_, s))) => s.set_target(0.0, TOUCH),
+            _ => {}
+        }
+    }
+
+    /// The highlight goes to `to` (left, top, right, bottom). It glides there from another
+    /// button, or fades in in place.
+    pub(crate) fn glide_to(&mut self, to: Option<[f32; 4]>) {
+        let on = if to.is_some() { SCALE } else { 0.0 };
+        if let Some(to) = to {
+            let appear = self.glide_on.target == 0.0 && self.glide_on.value < SCALE * 0.15;
+            for (s, v) in self.glide.iter_mut().zip(to) {
+                if appear {
+                    *s = Spring::new(v);
+                } else if (s.target - v).abs() > 0.1 {
+                    s.set_target(v, GLIDE);
+                    self.wake = true;
+                }
+            }
+        }
+        if self.glide_on.target != on {
+            self.glide_on.set_target(on, TOUCH);
+            self.wake = true;
+        }
+    }
+
+    /// The pointer moved over the card, or left it.
+    pub(crate) fn point(&mut self, to: Option<(f32, f32)>) {
+        if let Some((x, y)) = to {
+            let appear = self.spot_on.target == 0.0 && self.spot_on.value < 1.0;
+            for (s, v) in self.spot.iter_mut().zip([x, y]) {
+                if appear { *s = Spring::new(v) } else { s.set_target(v, GLIDE) }
+            }
+        }
+        self.spot_on.set_target(if to.is_some() { SCALE } else { 0.0 }, GLIDE);
+    }
+
+    /// The card is still coming in after opening.
+    pub(crate) fn opening(&self) -> bool {
+        self.opened && self.entered < ENTER_DONE_S
+    }
+
+    /// The card opened or the page changed: items come in again, rings fill from empty.
+    pub(crate) fn enter(&mut self, opened: bool) {
+        self.opened = opened;
+        self.entered = 0.0;
+        self.values.retain(|id, _| *id & KEEP != 0);
+    }
+}
+
+/// Values with this bit survive a page change (colours, the clock's digits…).
+const KEEP: u64 = 1 << 63;
+
+/// An id for `fx_val`. Ids from `kept` don't start over when a page comes in.
+pub(crate) fn fx_id(what: impl Hash) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    what.hash(&mut h);
+    h.finish() & !KEEP
+}
+
+pub(crate) fn kept(what: impl Hash) -> u64 {
+    fx_id(what) | KEEP
+}
+
+/// How far in an item is, `t` seconds after its turn: 0 → 1, braking gently into place.
+pub(crate) fn enter_curve(t: f32) -> f32 {
+    1.0 - (1.0 - (t / ENTER_S).clamp(0.0, 1.0)).powi(4)
+}
+
+/// A page `off` pages from the middle while changing pages: how visible it is, and how far
+/// it's moved (design px).
+pub(crate) fn crossing(off: f32) -> (f32, f32) {
+    let x = (1.0 - off.abs() / CROSS_FADE).clamp(0.0, 1.0);
+    (x * x * (3.0 - 2.0 * x), off * CROSS_PX)
+}
+
+/// The frame's length to animate by: refreshes come evenly, the clock reading them doesn't
+/// quite, so a time close to a whole number of refreshes is that many.
+pub(crate) fn even_dt(dt: f32, hz: f32) -> f32 {
+    let n = (dt * hz).round().max(1.0);
+    if (dt * hz - n).abs() < 0.25 { n / hz } else { dt }
+}
+
+/// A colour between two 0xRRGGBB colours.
+pub(crate) fn mix(a: u32, b: u32, k: f32) -> u32 {
+    let ch = |c: u32, shift: u32| ((c >> shift) & 0xFF) as f32;
+    [16, 8, 0].iter().fold(0, |out, &sh| out | (((ch(a, sh) + (ch(b, sh) - ch(a, sh)) * k.clamp(0.0, 1.0)).round() as u32) << sh))
+}
+
+/// The edge's second colour: the first one's neighbour on the colour wheel (channels turned
+/// 45 degrees round, away from green), so one accent gives two tones: orange with
+/// pink, blue with violet.
+pub(crate) fn neighbour(c: [f32; 3]) -> [f32; 3] {
+    let (max, min) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+    let d = max - min;
+    if d < 0.02 {
+        return c; // grey has no neighbours
+    }
+    let h = if max == c[0] { (c[1] - c[2]) / d } else if max == c[1] { 2.0 + (c[2] - c[0]) / d } else { 4.0 + (c[0] - c[1]) / d };
+    let h = (h + if h < 1.5 { -0.75 } else { 0.75 }).rem_euclid(6.0);
+    // Back from hue (in sixths of the wheel) with the same strength and lightness.
+    [0.0f32, 4.0, 2.0].map(|shift| min + d * (((h + shift).rem_euclid(6.0) - 3.0).abs() - 1.0).clamp(0.0, 1.0))
+}
+
+impl App {
+    /// The new look is on (Settings > Motion > Look).
+    pub(crate) fn fancy(&self) -> bool {
+        !self.prefs.classic
+    }
+
+    /// `target`, animated: the value to draw this frame. Starts from `from` when it appears.
+    pub(crate) fn fx_val(&self, id: u64, target: f32, from: f32) -> f32 {
+        if self.fancy() { self.fx.borrow_mut().value(id, target, from) } else { target }
+    }
+
+    /// A ring filling as its page comes in. After that it just shows the value: readings that
+    /// change every second would otherwise keep the frame loop running all the time.
+    pub(crate) fn fx_fill(&self, id: u64, target: f32) -> f32 {
+        if !self.fancy() {
+            return target;
+        }
+        let mut fx = self.fx.borrow_mut();
+        if fx.entered < ENTER_DONE_S && !fx.leaving { fx.value(id, target, 0.0) } else { target }
+    }
+
+    /// Like fx_val for something held or stepped by hand (sliders): it keeps up closely.
+    pub(crate) fn fx_grip(&self, id: u64, target: f32, from: f32) -> f32 {
+        if self.fancy() { self.fx.borrow_mut().follow(id, target, from, GRIP) } else { target }
+    }
+
+    /// How hovered `action` is: 0–1, eased (Classic: 0 or 1).
+    pub(crate) fn hot(&self, action: &Action) -> f32 {
+        if !self.fancy() {
+            return if self.hover_action.as_ref() == Some(action) { 1.0 } else { 0.0 };
+        }
+        self.fx.borrow().hover.iter().find(|(a, _)| a == action).map_or(0.0, |(_, s)| (s.value / SCALE).max(0.0))
+    }
+
+    /// Like `hot`, for a button whose action carries where it is (sliders).
+    pub(crate) fn hot_where(&self, which: impl Fn(&Action) -> bool) -> f32 {
+        if !self.fancy() {
+            return 0.0;
+        }
+        self.fx.borrow().hover.iter().filter(|(a, _)| which(a)).map(|(_, s)| s.value / SCALE).fold(0.0, f32::max)
+    }
+
+    /// The pointer over something that isn't a button (art, rings): 0–1, eased. New look only.
+    pub(crate) fn over(&self, what: impl Hash, r: &D2D_RECT_F) -> f32 {
+        let on = self.pointer.is_some_and(|(x, y)| contains(r, x, y));
+        if self.fancy() { self.fx.borrow_mut().follow(kept(("over", fx_id(what))), if on { 1.0 } else { 0.0 }, 0.0, TOUCH).clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    /// The pointer's place on the open card, or None once it's gone.
+    pub(crate) fn set_pointer(&mut self, to: Option<(f32, f32)>) {
+        if self.pointer != to {
+            self.pointer = to;
+            if self.fancy() {
+                self.fx.get_mut().point(to);
+                self.start_animation();
+            }
+        }
+    }
+
+    /// The page about to be drawn is on its way out (it keeps its place and its values).
+    pub(crate) fn set_leaving(&self, leaving: bool) {
+        self.fx.borrow_mut().leaving = leaving;
+    }
+
+    /// The highlight behind whatever button is under the pointer.
+    pub(crate) unsafe fn draw_glide(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+        let fx = self.fx.borrow();
+        let on = fx.glide_on.value / SCALE;
+        if !self.fancy() || on < 0.01 {
+            return;
+        }
+        let out = 2.0 * self.dpi_scale;
+        let [l, top, rt, b] = [0, 1, 2, 3].map(|i| fx.glide[i].value);
+        let radius = ((b - top) / 2.0 + out).min(16.0 * self.dpi_scale);
+        // A square one is a round button: all the way round.
+        let radius = if (rt - l) < (b - top) * 1.15 { (b - top) / 2.0 + out } else { radius };
+        self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+        self.brush.SetOpacity(0.13 * on * alpha);
+        t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(l - out, top - out, rt + out, b + out), radiusX: radius, radiusY: radius }, brush);
+    }
+
+    /// After a frame: send the highlight to the hovered button's place.
+    pub(crate) fn aim_glide(&mut self) {
+        if !self.fancy() || (self.hits.is_empty() && self.hover_action.is_some()) {
+            return;
+        }
+        let action = self.hover_action.as_ref().filter(|a| a.glides());
+        let to = action.and_then(|a| self.hits.iter().find(|(_, b)| a == b)).map(|(r, _)| [r.left, r.top, r.right, r.bottom]);
+        self.fx.get_mut().glide_to(to);
+    }
+
+    /// A button's size this frame: grows a little under the pointer, gives when pressed.
+    pub(crate) fn give(&self, action: &Action) -> f32 {
+        if !self.fancy() {
+            return 1.0;
+        }
+        let pressed = self.fx.borrow().press.as_ref().filter(|(a, _)| a == action).map_or(0.0, |(_, s)| s.value / SCALE);
+        1.0 + 0.08 * self.hot(action) - 0.16 * pressed
+    }
+
+    /// The page about to be drawn sits at `base`: entrances move on top of it.
+    pub(crate) fn set_base(&self, base: Matrix3x2) {
+        self.fx.borrow_mut().base = base;
+    }
+
+    /// Draw what follows as item `i` of the page's entrance: it rises into place a moment
+    /// after item i - 1. (Hit boxes stay at their final places.) Returns how far in it is.
+    pub(crate) unsafe fn stagger(&self, t: &ID2D1RenderTarget, i: usize) -> f32 {
+        if !self.fancy() {
+            return 1.0;
+        }
+        let fx = self.fx.borrow();
+        if fx.leaving {
+            t.SetTransform(&fx.base);
+            return 1.0;
+        }
+        let p = enter_curve(fx.entered - i as f32 * STAGGER_S);
+        let away = (1.0 - p) * ENTER_PX * self.dpi_scale;
+        if !fx.opened {
+            // Following the page in, from the side it comes from.
+            let along = away * fx.dir;
+            let (dx, dy) = if self.prefs.edge.sideways() { (0.0, along) } else { (along, 0.0) };
+            t.SetTransform(&(Matrix3x2::translation(dx, dy) * fx.base));
+            return p;
+        }
+        // From the open side of the notch: up from below, or from inside the screen.
+        let shift = match self.prefs.edge {
+            Edge::Top => (0.0, away),
+            Edge::Bottom => (0.0, -away),
+            Edge::Left => (away, 0.0),
+            Edge::Right => (-away, 0.0),
+        };
+        t.SetTransform(&(Matrix3x2::translation(shift.0, shift.1) * fx.base));
+        p
+    }
+
+    /// Draw what follows scaled by `k` around a point, on top of the current transform.
+    /// Returns the transform to put back.
+    pub(crate) unsafe fn push_scale(&self, t: &ID2D1RenderTarget, k: f32, x: f32, y: f32) -> Matrix3x2 {
+        let mut outer = Matrix3x2::identity();
+        t.GetTransform(&mut outer);
+        if (k - 1.0).abs() > 0.0005 {
+            t.SetTransform(&(Matrix3x2::scale_around(k, k, Vector2 { X: x, Y: y }) * outer));
+        }
+        outer
+    }
+
+    /// The page changed, or (`opened`) the card opened.
+    pub(crate) fn fx_enter(&mut self, opened: bool) {
+        if self.fancy() {
+            self.fx.borrow_mut().enter(opened);
+            self.start_animation();
+        }
+    }
+
+    /// The page is changing, forward or back.
+    pub(crate) fn fx_turn(&mut self, step: i32) {
+        self.fx.get_mut().dir = if step < 0 { -1.0 } else { 1.0 };
+        self.fx_enter(false);
+    }
+
+    pub(crate) fn fx_hover(&mut self) {
+        if self.fancy() {
+            self.fx.borrow_mut().hover_to(self.hover_action.as_ref());
+            self.start_animation();
+        }
+    }
+
+    pub(crate) fn fx_press(&mut self, action: Option<Action>) {
+        if self.fancy() {
+            self.fx.borrow_mut().press(action);
+            self.start_animation();
+        }
+    }
+
+    /// After a frame: a value it drew has a new target, so keep drawing until it's there.
+    pub(crate) fn fx_wake(&mut self) {
+        if std::mem::take(&mut self.fx.get_mut().wake) {
+            self.start_animation();
+        }
+    }
+
+    /// The card's colour: the album's while music is loaded, else the page's own.
+    pub(crate) fn accent(&self) -> [f32; 3] {
+        if let Some(s) = self.current().filter(|s| s.status != Status::Stopped) {
+            return s.art.as_ref().map_or([0.95, 0.65, 0.25], |a| if self.fancy() { a.average } else { a.accent });
+        }
+        let hex: u32 = if self.in_settings {
+            0x8E8E93
+        } else {
+            match self.page_kind() {
+                Page::Home => 0x5E5CE6,
+                Page::Music => 0xF2A640,
+                Page::Shelf | Page::Network => WIFI_BLUE,
+                Page::Controls => 0xFF9F0A,
+                Page::System => CPU_PINK,
+                Page::Claude => CLAUDE_ORANGE,
+                Page::Clipboard => 0x30B0C7,
+            }
+        };
+        [((hex >> 16) & 0xFF) as f32 / 255.0, ((hex >> 8) & 0xFF) as f32 / 255.0, (hex & 0xFF) as f32 / 255.0]
+    }
+
+    /// The accent as it is this frame (it drifts from one colour to the next).
+    pub(crate) fn accent_now(&self) -> D2D1_COLOR_F {
+        let c = self.accent();
+        let ch = |i: usize| self.fx_val(kept(("accent", i)), c[i], c[i]).clamp(0.0, 1.0);
+        D2D1_COLOR_F { r: ch(0), g: ch(1), b: ch(2), a: 1.0 }
+    }
+
+    /// The new look's colour: the open card's edge in the album's two colours, fading inwards,
+    /// and gone where the card meets the screen's edge. It lifts with the beat and lights up
+    /// near the pointer. Drawn inside the content layer, so only the strokes' inner half shows.
+    pub(crate) unsafe fn draw_rim(&self, t: &ID2D1RenderTarget, notch: &ID2D1PathGeometry, alpha: f32) {
+        if !self.fancy() || alpha <= 0.0 {
+            return;
+        }
+        let s = self.dpi_scale;
+        let (win_w, win_h) = (self.px_w as f32, self.px_h as f32);
+        let depth = self.shape_size(self.width.value, self.height.value).1;
+        let one = self.accent_now();
+        let n = neighbour([one.r, one.g, one.b]);
+        let two = D2D1_COLOR_F { r: n[0], g: n[1], b: n[2], a: 1.0 };
+        t.SetTransform(&self.prefs.edge.shape_transform(win_w, win_h));
+        let stop = |position: f32, c: D2D1_COLOR_F, a: f32| D2D1_GRADIENT_STOP { position, color: D2D1_COLOR_F { a, ..c } };
+        if let Ok(stops) = t.CreateGradientStopCollection(&[stop(0.0, one, 0.0), stop(0.5, one, 0.55), stop(1.0, two, 0.95)], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: 0.0, Y: 0.0 }, endPoint: Vector2 { X: 0.0, Y: depth } };
+            if let Ok(line) = t.CreateLinearGradientBrush(&props, None, &stops) {
+                let lift = alpha * (0.75 + 0.45 * self.beat());
+                for (width, a) in RIM {
+                    line.SetOpacity(a * lift);
+                    t.DrawGeometry(notch, &line, width * s, None);
+                }
+            }
+        }
+        let fx = self.fx.borrow();
+        let on = fx.spot_on.value / SCALE;
+        if on < 0.01 {
+            return;
+        }
+        let (x, y) = self.prefs.edge.to_edge(fx.spot[0].value + self.view.M31, fx.spot[1].value + self.view.M32, win_w, win_h);
+        // Never as far as the screen's own edge, where the line has faded out.
+        let r = (SPOT_PX * s).min(y).max(1.0);
+        let white = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        let Ok(stops) = t.CreateGradientStopCollection(&[stop(0.0, white, 1.0), stop(0.5, white, 0.35), stop(1.0, white, 0.0)], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: Vector2 { X: x, Y: y }, gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 }, radiusX: r, radiusY: r };
+        let Ok(light) = t.CreateRadialGradientBrush(&props, None, &stops) else { return };
+        for (width, a) in RIM {
+            light.SetOpacity(a * alpha * on);
+            t.DrawGeometry(notch, &light, width * s, None);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/look.rs"]
+mod tests;

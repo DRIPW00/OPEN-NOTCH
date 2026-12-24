@@ -2,6 +2,7 @@
 //! (paused timeout, new-song pop-up) and song times.
 
 use super::*;
+use songclock::{Ears, Said, SongClock};
 
 /// The new-song pop-up: true when `now` (the shown song, only while it plays) is a song not
 /// announced before. Pausing doesn't forget it, so the same song resuming stays quiet.
@@ -18,20 +19,6 @@ pub(crate) fn announce(last: &mut Option<String>, now: Option<String>) -> bool {
 /// Settings > Paused music: paused this long, the closed notch goes back to the clock.
 pub(crate) fn paused_out(paused_for: Option<Duration>, limit_secs: Option<u32>) -> bool {
     matches!((paused_for, limit_secs), (Some(d), Some(limit)) if d >= Duration::from_secs(limit as u64))
-}
-
-/// Where a whole-seconds player (see Session::coarse) really is. A report of `reported`
-/// (already moved on by its age) means somewhere in reported..reported + 1, and each report
-/// lags a little more than the last, so snapping to it would run up to a second late. Keep
-/// our own running estimate while it fits that window (pulled to its edge when just outside);
-/// after a seek or resume, start three quarters in: until the first skipped second pins it
-/// down, better a touch early than late (lyrics). A song just starting ("0") is exact.
-pub(crate) fn refine_position(estimate: Option<f64>, reported: f64) -> f64 {
-    match estimate {
-        Some(e) if (reported - 1.0..=reported + 1.25).contains(&e) => e.clamp(reported, reported + 1.0),
-        None if reported < 1.0 => reported,
-        _ => reported + 0.75,
-    }
 }
 
 /// Time left in the song, as music apps show it: "-2:30".
@@ -103,20 +90,14 @@ impl App {
             SetTimer(Some(self.hwnd), NOTICE_TIMER, NOTICE_MS, None);
         }
         let mut sessions = snapshot.sessions;
-        for s in sessions.iter_mut().filter(|s| s.coarse && s.status == Status::Playing) {
-            // Same song still playing: our running estimate, else none (refine_position guesses).
-            // Compared at the moment this report was read, not now: the report waited in the
-            // queue a little, and comparing across that gap would push the clock ahead.
-            let estimate = self.sessions.iter().find(|o| o.id == s.id && o.title == s.title && o.status == Status::Playing).map(|o| o.position_at(s.sampled_at));
-            let target = refine_position(estimate, s.position);
-            // A small correction glides in (see Session::blend); a seek or new song jumps.
-            s.blend = estimate.map(|e| e - target).filter(|b| b.abs() < 1.5).unwrap_or(0.0);
-            s.position = target;
-            if s.duration > 0.0 {
-                s.position = s.position.min(s.duration);
-            }
+        for s in &mut sessions {
+            self.place_song(s);
         }
+        let live: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        self.clocks.retain(|id, _| live.contains(&id.as_str()));
+        self.whole.retain(|id, _| live.contains(&id.as_str()));
         self.sessions = sessions;
+        self.update_ear();
 
         let ids: Vec<(&str, Status)> = self.sessions.iter().map(|s| (s.id.as_str(), s.status)).collect();
         self.selected = pick_source(self.selected.as_deref(), &ids, snapshot.system_current.as_deref());
@@ -150,9 +131,10 @@ impl App {
             }
             None => self.switch_page(0), // the Music page went away
         }
-        // New-song pop-up on the closed notch (not for the song already playing at launch).
+        // New-song pop-up on the closed notch (not for the song already playing at launch, nor
+        // in the top bar, where it would hang over the window below).
         let now = self.current().filter(|s| s.status == Status::Playing).map(|s| format!("{}\n{}\n{}", s.id, s.title, s.artist));
-        if announce(&mut self.last_song, now) && self.media_seen {
+        if announce(&mut self.last_song, now) && self.media_seen && !self.in_bar() {
             self.show_hud(Hud::Track);
         }
         self.media_seen = true;
@@ -163,40 +145,174 @@ impl App {
 
     /// The shown song's key for lyrics (None while lyrics are off or nothing is loaded).
     fn lyrics_song(&self) -> Option<String> {
-        let s = self.current().filter(|s| self.prefs.lyrics && s.status != Status::Stopped)?;
+        let s = self.current().filter(|s| self.prefs.lyrics && s.status != Status::Stopped && !(s.held && s.duration <= 0.0))?;
         Some(format!("{}
 {}
 {}", s.id, s.title, s.artist))
     }
 
-    /// A new song (or lyrics turned on/off): forget the old lines and ask for the new ones
-    /// straight away.
+    /// A new song (or lyrics turned on/off): forget the old lines and ask for the new ones; ask
+    /// again if the song turns out to have another length.
     pub(crate) unsafe fn update_lyrics(&mut self) {
         let song = self.lyrics_song();
-        if song == self.lyrics_asked {
-            return;
+        if song != self.lyrics_asked {
+            self.lyrics = None;
+            self.lyrics_asked = song.clone();
+            (self.lyrics_len, self.lyrics_tries, self.lyrics_since) = (None, 0, Instant::now());
+            self.resize_music();
         }
-        self.lyrics = None;
-        self.lyrics_asked = song.clone();
-        if let (Some(key), Some(s)) = (song, self.current()) {
-            // The length may still be the last song's for a moment: on_lyrics asks again if so.
-            lyrics::fetch(self.hwnd, key, s.title.clone(), s.artist.clone(), s.duration);
+        let (Some(key), Some(s)) = (song, self.current()) else { return };
+        if ask_lyrics(self.lyrics_len, self.lyrics_tries, s.duration, self.lyrics_since.elapsed()) {
+            let duration = s.duration;
+            lyrics::fetch(self.hwnd, key, s.title.clone(), s.artist.clone(), s.album.clone(), duration);
+            (self.lyrics_len, self.lyrics_tries) = (Some(duration), self.lyrics_tries + 1);
         }
-        self.resize_music();
     }
 
-    /// LRCLIB answered: keep the lines if that song is still the one shown.
+    /// LRCLIB answered: keep the lines if they're for the song shown, at the length last asked.
     pub(crate) unsafe fn on_lyrics(&mut self, reply: lyrics::Reply) {
-        if Some(&reply.key) != self.lyrics_asked.as_ref() {
+        if Some(&reply.key) != self.lyrics_asked.as_ref() || self.lyrics_len != Some(reply.duration) {
             return;
-        }
-        // Nothing found, and the song's length has changed since we asked (it was still the
-        // last song's): ask again with the right one.
-        if let Some(s) = self.current().filter(|s| reply.lines.is_empty() && s.duration > 0.0 && (s.duration - reply.duration).abs() > 2.0) {
-            return lyrics::fetch(self.hwnd, reply.key, s.title.clone(), s.artist.clone(), s.duration);
         }
         self.lyrics = Some((reply.key, reply.lines));
         self.resize_music();
+    }
+
+    /// A player that reports whole seconds: work out where its song really is (songclock.rs).
+    fn place_song(&mut self, s: &mut Session) {
+        // Just sent somewhere: what it said before that no longer counts (some players take a
+        // second or two to report the new place).
+        if let Some((_, title, target, at)) = self.sought.as_ref().filter(|(id, ..)| *id == s.id) {
+            if *title == s.title && sought_holds(s.said_at, *at, s.sampled_at) {
+                let ran = if s.status == Status::Playing { s.sampled_at.saturating_duration_since(*at).as_secs_f64() } else { 0.0 };
+                (s.position, s.blend) = (target + ran * s.rate, 0.0);
+                return;
+            }
+            self.sought = None;
+        }
+        // "0" says nothing about the player's precision: go by what it did before.
+        let apple = s.id.contains("AppleMusic");
+        // A player that never says where it is: count from when its song came up. One that was
+        // playing before we were can be anywhere, so it's held (and gets no lyrics).
+        if !apple && s.duration <= 0.0 && s.position <= 0.0 {
+            match self.sessions.iter().find(|o| o.id == s.id && o.title == s.title && o.artist == s.artist) {
+                Some(old) => (s.position, s.held) = (old.position_at(s.sampled_at), old.held),
+                None => s.held = !self.media_seen,
+            }
+            return;
+        }
+        let playing = s.status == Status::Playing;
+        let age = s.sampled_at.saturating_duration_since(s.said_at).as_secs_f64();
+        let second = (s.position - if playing { age * s.rate } else { 0.0 }).round();
+        let coarse = match s.coarse {
+            Some(whole) if !apple => only_whole(&mut self.whole, &s.id, whole, second),
+            Some(whole) => whole,
+            None => apple || self.clocks.contains_key(&s.id),
+        };
+        if !coarse || s.status == Status::Stopped {
+            self.clocks.remove(&s.id);
+            return;
+        }
+        s.rate = 1.0; // the clock runs at normal speed
+        let said = Said { second, at: s.said_at };
+        let ears = Ears { works: apple && self.ear.works(), ..self.ears };
+        let key = format!("{}\n{}", s.title, s.artist);
+        let old = self.sessions.iter().find(|o| o.id == s.id);
+        match self.clocks.get_mut(&s.id).filter(|c| c.key == key) {
+            Some(clock) => {
+                // Back at 0 from its very end, before the next title arrives: it's rolling on.
+                if playing && said.second < 1.0 && old.is_some_and(|o| at_end(clock.position(s.sampled_at), o.duration)) {
+                    self.ended = Some(s.sampled_at);
+                }
+                clock.report(said, playing, s.sampled_at, ears)
+            }
+            None => {
+                // Did the song before play to its end?
+                let rolled = old.is_some_and(|o| o.status == Status::Playing && at_end(o.position_at(s.sampled_at), o.duration))
+                    || self.ended.take().is_some_and(|t| s.sampled_at.saturating_duration_since(t) < Duration::from_secs(2));
+                let lag = if apple { 1.0 } else { 0.0 };
+                self.clocks.insert(s.id.clone(), SongClock::new(key, lag, said, playing, s.sampled_at, ears, rolled));
+            }
+        }
+        let shown = old.filter(|o| o.title == s.title).map(|o| o.position_at(s.sampled_at));
+        self.follow_clock(s, shown);
+    }
+
+    /// Put a session on its clock. A small correction from `shown` glides in (Session::blend); a
+    /// jump or a new song doesn't.
+    fn follow_clock(&self, s: &mut Session, shown: Option<f64>) {
+        let Some(clock) = self.clocks.get(&s.id) else { return };
+        let now = Instant::now();
+        let position = clock.position(now);
+        let position = if s.duration > 0.0 { position.min(s.duration) } else { position };
+        let ran = if s.status == Status::Playing && !s.held { now.saturating_duration_since(s.sampled_at).as_secs_f64() } else { 0.0 };
+        s.blend = shown.map(|e| e + ran - position).filter(|b| b.abs() < 1.5).unwrap_or(0.0);
+        (s.position, s.sampled_at, s.held) = (position, now, clock.waiting());
+    }
+
+    /// Apple Music's sound started or stopped (ear.rs).
+    pub(crate) unsafe fn on_heard(&mut self, heard: ear::Heard) {
+        *(if heard.sound { &mut self.ears.on } else { &mut self.ears.off }) = Some(heard.at);
+        let Some(i) = self.sessions.iter().position(|s| s.id.contains("AppleMusic")) else { return };
+        let mut s = self.sessions[i].clone();
+        let shown = s.position_now();
+        let Some(clock) = self.clocks.get_mut(&s.id) else { return };
+        if heard.sound { clock.sound(heard.at) } else { clock.silence(heard.at) }
+        s.sampled_at = Instant::now();
+        self.follow_clock(&mut s, Some(shown));
+        self.sessions[i] = s;
+        self.redraw();
+    }
+
+    /// A song waiting to be heard for too long (its sound is muted, say) runs anyway.
+    pub(crate) fn unstick_clocks(&mut self) {
+        let now = Instant::now();
+        let stuck: Vec<String> = self.sessions.iter().filter(|s| s.held).map(|s| s.id.clone()).collect();
+        for id in stuck {
+            let Some(clock) = self.clocks.get_mut(&id) else { continue };
+            clock.give_up(now, self.ears);
+            if !clock.waiting() {
+                if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+                    let mut s = self.sessions[i].clone();
+                    self.follow_clock(&mut s, None);
+                    self.sessions[i] = s;
+                }
+            }
+        }
+    }
+
+    /// Listen only while it helps: lyrics on, and Apple Music loaded and playing.
+    pub(crate) fn update_ear(&self) {
+        self.ear.set_wanted(self.prefs.lyrics && self.sessions.iter().any(|s| s.id.contains("AppleMusic") && s.status == Status::Playing));
+    }
+
+    /// The player Settings > Motion > Lyrics timing is for: the one showing.
+    pub(crate) fn nudge_app(&self) -> &str {
+        self.current().map_or(settings::NUDGE_APP, |s| &s.app_name)
+    }
+
+    /// The row for the song showing: its title, how it's timed, and its buttons.
+    pub(crate) fn song_nudge(&self) -> (String, String, [Option<Action>; 2]) {
+        match self.current() {
+            Some(s) => (s.title.clone(), settings::nudge_text(self.prefs.song_nudge(s)), [Some(Action::SongNudge(-1)), Some(Action::SongNudge(1))]),
+            None => ("Play a song first".into(), settings::nudge_text(0), [None, None]),
+        }
+    }
+
+    /// The song position the lyrics follow: your timing for its player and for the song on top.
+    pub(crate) fn lyrics_position(&self, session: &Session) -> f64 {
+        session.position_now() + self.prefs.lyrics_shift(session)
+    }
+
+    /// The lyric being sung now, for the closed notch: its words, and how long it has been up
+    /// (s, by the song, so the music timer's own redraws are enough to animate it).
+    pub(crate) fn lyric_now(&self) -> Option<(f64, &str)> {
+        let session = self.current().filter(|s| s.status == Status::Playing)?;
+        let lines = self.lyric_lines()?;
+        let position = self.lyrics_position(session);
+        let i = lyrics::line_at(lines, position)?;
+        let words = lines[i].text.trim();
+        (!words.is_empty()).then_some((position - lines[i].start, words))
     }
 
     /// The current song's timed lines, when there are any.
@@ -222,6 +338,8 @@ impl App {
     unsafe fn resize_music(&mut self) {
         if self.hovered && self.page_kind() == Page::Music {
             self.set_expanded(true);
+        } else if !self.hovered {
+            self.set_expanded(false); // the closed notch widens for the lyrics
         }
         self.redraw();
     }
@@ -229,6 +347,7 @@ impl App {
     /// Redraw on a timer while music plays: waveform when closed, progress bar when open.
     pub(crate) unsafe fn update_ticker(&mut self) {
         let playing = self.current().is_some_and(|s| s.status == Status::Playing);
+        self.unstick_clocks();
         // Paused music stays on the closed notch for Settings > Paused music's time, then the
         // clock comes back (the Music page stays, so it can be resumed).
         let paused = self.current().filter(|s| s.status == Status::Paused).map(|s| s.id.clone());
@@ -280,6 +399,37 @@ impl App {
         }
     }
 
+}
+
+/// A song `position` seconds in is about to end, so the next one follows on from it.
+pub(crate) fn at_end(position: f64, duration: f64) -> bool {
+    duration > 0.0 && duration - position < 2.5
+}
+
+/// A jump asked for at `at` still stands at `now`: the player hasn't spoken since (`said`), and
+/// it hasn't been silent so long that it must have ignored us.
+pub(crate) fn sought_holds(said: Instant, at: Instant, now: Instant) -> bool {
+    said <= at && now.saturating_duration_since(at) < Duration::from_secs(4)
+}
+
+/// Ask for lyrics now? `asked`: the length last asked with (None: not asked yet). `known`: the
+/// song's length as the player says now. Titles can come before their length, or with the last
+/// song's or an ad's, and the length is what tells a song's versions apart.
+pub(crate) fn ask_lyrics(asked: Option<f64>, tries: u8, known: f64, waited: Duration) -> bool {
+    match asked {
+        None => known > 0.0 || waited >= Duration::from_secs(2), // some players never say it
+        Some(length) => known > 0.0 && (known - length).abs() > 2.0 && tries < 5, // a live stream only gets longer
+    }
+}
+
+/// Does this player report whole seconds only? One whole second proves nothing (an exact player
+/// can be at 30.000), two different ones do, until it ever gives a fraction (kept as None).
+pub(crate) fn only_whole(seen: &mut HashMap<String, Option<f64>>, id: &str, whole: bool, second: f64) -> bool {
+    if !whole {
+        seen.insert(id.to_string(), None);
+        return false;
+    }
+    seen.entry(id.to_string()).or_insert(Some(second)).is_some_and(|first| first != second)
 }
 
 #[cfg(test)]

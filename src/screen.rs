@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Shown over a full-screen app, the notch takes this long to shrink back before it goes.
+const PEEK_END_MS: u32 = 260;
+
 impl App {
     /// Is a full-screen or maximised app in front, on the notch's monitor? If that changed,
     /// shrink to the thin bar (or grow back).
@@ -9,7 +12,8 @@ impl App {
     /// free their screen-sized pixel buffers while hidden; bring them back after.
     pub(crate) unsafe fn set_fullscreen(&mut self, full: bool) {
         self.fullscreen = full;
-        self.update_key_catcher(); // hidden: the volume keys go to Windows (its pop-up shows)
+        (self.peeking, self.over_full) = (false, None);
+        self.update_key_catcher(); // in a game: the volume keys go to Windows (its pop-up shows)
         if full {
             self.pinned = false;
             self.close_card();
@@ -17,6 +21,7 @@ impl App {
             self.set_bar_mode(false);
             let _ = ShowWindow(self.shadow_hwnd, SW_HIDE);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            self.show_bar(false);
             self.free_surfaces();
         } else {
             let _ = self.resize_surface(); // fails only if Windows is out of memory
@@ -24,7 +29,84 @@ impl App {
             let _ = ShowWindow(self.shadow_hwnd, SW_SHOWNOACTIVATE);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             stay_on_top(self.hwnd);
+            self.show_bar(true);
             self.redraw();
+        }
+    }
+
+    /// A full-screen app is in front, even if we're showing something over it for a moment.
+    pub(crate) fn covered_whole(&self) -> bool {
+        self.fullscreen || self.peeking
+    }
+
+    /// Show the notch over a full-screen app for a moment (not over a game), or hide it again.
+    pub(crate) unsafe fn peek(&mut self, on: bool) {
+        if on && self.fullscreen && !self.game {
+            (self.fullscreen, self.peeking) = (false, true);
+            let _ = self.resize_surface();
+            self.position_window();
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            stay_on_top(self.hwnd);
+        } else if !on && self.peeking {
+            (self.fullscreen, self.peeking) = (true, false);
+            self.close_card();
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            self.free_surfaces();
+        }
+    }
+
+    /// Start opens over a full-screen app: the notch, the bar and the dock come with it, as
+    /// Windows' taskbar does.
+    pub(crate) unsafe fn show_over(&mut self) {
+        self.peek(true);
+        if !self.peeking {
+            return;
+        }
+        self.over_full = Some(true);
+        // The whole notch, not its thin line.
+        self.covered = false;
+        self.set_bar_mode(false);
+        self.set_expanded(false);
+        let Some(desk) = &mut self.desk else { return };
+        // The app itself shows between them.
+        (desk.tone, desk.dock.tone) = (sheet::Tone::new(), sheet::Tone::new());
+        desk.hiding.slide(true);
+        desk.dock.hiding.slide(true);
+        self.refresh_bar();
+        self.redraw_desk();
+        if let Some(desk) = &self.desk {
+            for part in [&desk.sheet, &desk.dock.sheet] {
+                let _ = ShowWindow(part.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        stay_on_top(self.hwnd);
+        self.start_animation();
+    }
+
+    /// Start or a menu has closed: they go again, unless there's another one open.
+    pub(crate) unsafe fn leave_over(&mut self) {
+        if self.over_full != Some(true) || self.start.is_some() || self.menu.is_some() {
+            return;
+        }
+        self.over_full = Some(false);
+        if let Some(desk) = &mut self.desk {
+            desk.hiding.slide(false);
+            desk.dock.hiding.slide(false);
+        }
+        self.start_animation();
+    }
+
+    /// They're out of sight: hide them, and the notch.
+    pub(crate) unsafe fn end_over(&mut self) {
+        self.over_full = None;
+        self.peek(false);
+        if let Some(desk) = &mut self.desk {
+            for part in [&desk.sheet, &desk.dock.sheet] {
+                let _ = ShowWindow(part.hwnd, SW_HIDE);
+            }
+            // Ready for when they're back for good.
+            (desk.hiding, desk.dock.hiding) = (sheet::Hiding::new(), sheet::Hiding::new());
+            desk.look_again();
         }
     }
 
@@ -43,9 +125,32 @@ impl App {
     }
 
     pub(crate) unsafe fn check_covered(&mut self) {
+        if let Some(menu) = &self.menu {
+            // Our own menu is in front, so nothing has changed behind it; anything else closes it.
+            if menu.left_for(GetForegroundWindow()) {
+                self.close_menu(false);
+            }
+            return;
+        }
+        if let Some(start) = &self.start {
+            if start.left_for(GetForegroundWindow()) {
+                self.close_start(false);
+            }
+            return;
+        }
         let cover = app_covers_screen(self.hwnd);
         let full = cover == Cover::FullScreen && !self.prefs.always_show;
-        if full != self.fullscreen {
+        let front = GetForegroundWindow().0 as isize;
+        if full && self.full_app != front {
+            self.full_app = front;
+            let mut pid = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+            self.game = games::is_game(privacy::process_path(pid).as_deref());
+            self.update_key_catcher();
+        } else if !full {
+            (self.full_app, self.game) = (0, false);
+        }
+        if full != self.covered_whole() {
             self.set_fullscreen(full);
         }
         let focus = self.claude_present && claude::is_claude_window(GetForegroundWindow());
@@ -54,7 +159,10 @@ impl App {
             self.update_stats_wanted();
             self.claude_resize();
         }
-        let covered = cover != Cover::None;
+        // In our own bar the notch has its own strip: maximised apps start below it.
+        let beside = cover == Cover::Maximized && self.in_bar() || self.over_full.is_some();
+        let covered = cover != Cover::None && !beside;
+        self.refresh_bar();
         if covered != self.covered {
             self.covered = covered;
             if !self.hovered {
@@ -98,8 +206,10 @@ impl App {
 
     /// Catch the volume keys while Replace Windows pop-ups is on and the notch is showing.
     pub(crate) fn update_key_catcher(&self) {
-        keys::attach(!self.fullscreen); // no keyboard hook at all while a game or video is full screen
-        keys::set_active(self.prefs.replace_flyouts && !self.fullscreen);
+        let game = self.covered_whole() && self.game;
+        keys::attach(!game); // no keyboard hook at all in a game
+        keys::take_start(self.desk.is_some());
+        keys::set_active(self.prefs.replace_flyouts && !game);
     }
 
     /// A volume key, caught before Windows saw it: change the volume ourselves (Windows' 2%
@@ -129,9 +239,12 @@ impl App {
         if self.hovered {
             return; // the open card already shows it
         }
+        if matches!(kind, Hud::Volume | Hud::Brightness) {
+            self.peek(true);
+        }
         self.hud = Some(kind);
         self.hud_kind = kind;
-        self.hud_mix.set_target(1.0, EXPAND);
+        self.hud_mix.set_target(1.0, self.coming());
         let ms = if matches!(kind, Hud::Track | Hud::Claude) { TRACK_HUD_MS } else { HUD_MS };
         SetTimer(Some(self.hwnd), HUD_TIMER, ms, None);
         self.set_expanded(false);
@@ -140,8 +253,17 @@ impl App {
     pub(crate) unsafe fn hide_hud(&mut self) {
         let _ = KillTimer(Some(self.hwnd), HUD_TIMER);
         if self.hud.take().is_some() {
-            self.hud_mix.set_target(0.0, COLLAPSE);
+            self.hud_mix.set_target(0.0, self.going());
             self.set_expanded(self.hovered);
+            if self.peeking {
+                SetTimer(Some(self.hwnd), HUD_TIMER, PEEK_END_MS, None); // once it has shrunk back
+            }
+        } else if self.over_full.is_some() {
+            // It stays with the bar and the dock.
+        } else if self.peeking && self.hovered {
+            SetTimer(Some(self.hwnd), HUD_TIMER, HUD_MS, None);
+        } else {
+            self.peek(false);
         }
     }
 
@@ -176,16 +298,25 @@ impl App {
 
     /// Battery or charger changed: pop up when the charger is plugged in or pulled out.
     pub(crate) unsafe fn battery_changed(&mut self) {
-        let was = self.battery.as_ref().map(|b| b.charging);
+        let before = self.battery;
         self.battery = sysinfo::battery();
-        match (&self.battery, was) {
-            (Some(b), Some(was)) if b.charging != was => {
+        match (&self.battery, before) {
+            (Some(b), Some(was)) if low_battery(was, *b) => {
+                self.show_note(Icon::Bolt, DAY_RED, format!("Battery low · {}%", b.percent), &format!("{}%", b.percent));
+            }
+            (Some(b), Some(was)) if b.charging != was.charging => {
                 let (colour, state) = if b.charging { (CAMERA_GREEN, "Charging") } else { (0x8E8E93, "On battery") };
                 let percent = format!("{}%", b.percent);
                 self.show_note(Icon::Bolt, colour, format!("{state} · {percent}"), &percent);
             }
             _ => self.redraw(),
         }
+    }
+
+    /// Sound moved to another device (headphones connected, a cable pulled).
+    pub(crate) unsafe fn output_changed(&mut self) {
+        let name = self.sound.output_name();
+        self.show_note(device_icon(&name), 0xFFFFFF, name, "Sound");
     }
 
     /// A download finished in the Downloads folder.
@@ -203,3 +334,12 @@ impl App {
         self.redraw();
     }
 }
+
+/// The battery just dropped to 20% or 10% (or less) while running on it.
+fn low_battery(was: sysinfo::Battery, now: sysinfo::Battery) -> bool {
+    !now.charging && [20, 10].iter().any(|&mark| was.percent > mark && now.percent <= mark)
+}
+
+#[cfg(test)]
+#[path = "tests/screen.rs"]
+mod tests;

@@ -15,10 +15,13 @@ use crate::edge::EDGES;
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const ICON_ID: u32 = 1;
 const MENU_QUIT: usize = 100;
+const MENU_SETTINGS: usize = 101;
 /// Position submenu items: MENU_EDGE + index into EDGES.
 const MENU_EDGE: usize = 200;
 /// Sent to the notch window to move it to another edge (wparam: index into EDGES).
 pub const WM_SET_EDGE: u32 = WM_APP + 14;
+/// Posted to the notch: open Settings.
+pub const WM_OPEN_SETTINGS: u32 = WM_APP + 21;
 
 thread_local! {
     static ICON: Cell<HICON> = const { Cell::new(HICON(std::ptr::null_mut())) };
@@ -115,6 +118,7 @@ unsafe fn show_menu(hwnd: HWND) {
         }
         let _ = AppendMenuW(menu, MF_POPUP, edges.0 as usize, w!("Position"));
     }
+    let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings"));
     let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit OpenNotch"));
 
     let mut cursor = POINT::default();
@@ -136,6 +140,9 @@ unsafe fn show_menu(hwnd: HWND) {
     let choice = choice.0 as usize;
     if choice == MENU_QUIT {
         PostQuitMessage(0);
+    } else if choice == MENU_SETTINGS {
+        let notch = HWND(NOTCH.with(|n| n.get()) as *mut _);
+        let _ = PostMessageW(Some(notch), WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
     } else if (MENU_EDGE..MENU_EDGE + EDGES.len()).contains(&choice) {
         let notch = HWND(NOTCH.with(|n| n.get()) as *mut _);
         let _ = PostMessageW(Some(notch), WM_SET_EDGE, WPARAM(choice - MENU_EDGE), LPARAM(0));

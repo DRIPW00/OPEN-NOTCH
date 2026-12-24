@@ -35,6 +35,7 @@ impl App {
         let side = self.prefs.edge.sideways();
         let pill_w = if side { w_box } else { (w_box - 16.0) / 2.0 };
         let (top, bottom) = (14.0, 58.0);
+        self.stagger(t, 0);
         let vol = rect(at(0.0), y(top), at(pill_w), y(bottom));
         let (vol_fill, vol_icon) = if self.sound.muted { (0x8E8E93, Icon::Mute) } else { (0xFFFFFF, Icon::Speaker) };
         self.draw_pill(t, brush, vol, self.sound.volume, vol_fill, vol_icon, "Volume", alpha);
@@ -46,6 +47,7 @@ impl App {
         let (bx, bdy) = if side { (0.0, 72.0) } else { (pill_w + 16.0, 0.0) }; // second slider
         let bri = rect(at(bx), y(top + bdy), at(w_box), y(bottom + bdy));
         let bri_text = rect(at(bx + 8.0), y(61.0 + bdy), at(w_box), y(76.0 + bdy));
+        self.stagger(t, 1);
         if self.bright_supported {
             self.draw_pill(t, brush, bri, self.level(Hud::Brightness), BRIGHT_YELLOW, Icon::Sun, "Brightness", alpha);
             hits.push((bri, Action::Brightness { x0: bri.left, x1: bri.right, vertical: false }));
@@ -60,12 +62,13 @@ impl App {
 
         // ---- Output / Input pickers and mute (stacked on the side card, mute beside Input)
         let (row_top, row_bottom) = if side { (158.0, 194.0) } else { (86.0, 122.0) };
+        self.stagger(t, 2);
         let mut picker = |x: f32, dy: f32, picker_w: f32, input: bool, name: String| {
             let (row_top, row_bottom) = (row_top + dy, row_bottom + dy);
             let r = rect(at(x), y(row_top), at(x + picker_w), y(row_bottom));
             let action = Action::Picker { input };
             let open = self.picker == Some(input);
-            set(if open || hovered(&action) { 0x2C2C2E } else { 0x1C1C1E }, 1.0);
+            set(if open { 0x2C2C2E } else { look::mix(0x1C1C1E, 0x2C2C2E, self.hot(&action)) }, 1.0);
             t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(18.0), radiusY: y(18.0) }, brush);
             let icon = if input { Icon::Mic } else { device_icon(&name) };
             set(0xFFFFFF, 1.0);
@@ -87,14 +90,17 @@ impl App {
         }
         let row_bottom = if side { row_bottom + 44.0 } else { row_bottom };
 
+        self.stagger(t, 3);
         let mute = Action::Mute;
         let (mx, my) = (w_box - 18.0, row_bottom - 18.0);
         let muted = self.sound.muted;
-        set(if muted { 0xFFFFFF } else if hovered(&mute) { 0x2C2C2E } else { 0x1C1C1E }, 1.0);
+        set(if muted { 0xFFFFFF } else { look::mix(0x1C1C1E, 0x2C2C2E, self.hot(&mute)) }, 1.0);
         t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(mx), Y: y(my) }, radiusX: y(18.0), radiusY: y(18.0) }, brush);
         set(if muted { 0x000000 } else { 0xFFFFFF }, 1.0);
         self.gfx.icon(t, Icon::Mute, at(mx), y(my), y(16.0), brush);
         hits.push((rect(at(mx - 18.0), y(my - 18.0), at(mx + 18.0), y(my + 18.0)), mute));
+
+        hits.extend(self.draw_quick(t, brush, row_bottom + 8.0, ox, w_box, alpha));
 
         // ---- Open device list
         if let (Some((input, devices, default)), Some(list_h)) = (self.picker_devices(), self.device_list_height()) {
@@ -108,12 +114,13 @@ impl App {
                 self.gfx.text(t, none, &self.gfx.fonts.bubble_text, rect(at(16.0), y(list_top + 6.0), at(w_box), y(list_top + 40.0)), brush);
             }
             for (i, device) in devices.iter().enumerate() {
+                self.stagger(t, 4 + i);
                 let row_y = list_top + 6.0 + i as f32 * 34.0;
                 let r = rect(at(6.0), y(row_y), at(w_box - 6.0), y(row_y + 34.0));
                 let action = Action::Device { id: device.id.clone(), input };
                 let current = default.as_deref() == Some(device.id.as_str());
                 if current || hovered(&action) {
-                    set(if hovered(&action) { 0x2C2C2E } else { 0x1C1C1E }, 1.0);
+                    set(look::mix(0x1C1C1E, 0x2C2C2E, self.hot(&action)), 1.0);
                     t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(10.0), radiusY: y(10.0) }, brush);
                 }
                 let mid = row_y + 17.0;
@@ -180,7 +187,7 @@ impl App {
         let count = if self.in_settings { 0 } else { count };
         // Pages slide sideways, or up and down along a side edge.
         let extent = if self.side_strip() {
-            pages.iter().map(|p| crate::strip::strip_height(*p)).fold(self.layout.1, f32::max) * s
+            pages.iter().map(|p| self.strip_h(*p)).fold(self.layout.1, f32::max) * s
         } else if side {
             self.layout.1 * s
         } else {
@@ -192,10 +199,25 @@ impl App {
                 continue; // off-screen
             }
             let shift = if side { Matrix3x2::translation(0.0, offset) } else { Matrix3x2::translation(offset, 0.0) };
-            t.SetTransform(&(shift * self.view));
+            let (mut base, mut alpha) = (shift * self.view, alpha);
+            if self.fancy() {
+                // A short glide and a cross-fade; the page's items follow it in (`stagger`).
+                let (fade, moved) = look::crossing(ring_offset(i, pos, count));
+                if fade <= 0.0 {
+                    continue;
+                }
+                let moved = moved * s;
+                base = (if side { Matrix3x2::translation(0.0, moved) } else { Matrix3x2::translation(moved, 0.0) }) * self.view;
+                alpha *= fade;
+            }
+            self.set_leaving(i != self.page);
+            t.SetTransform(&base);
+            self.set_base(base);
             let page_hits = if self.side_strip() {
                 self.draw_strip_page(*page, t, brush, alpha)
             } else { match page {
+                Page::Home if self.staged() => self.draw_home_new(t, brush, alpha),
+                Page::Music if self.staged() => self.draw_music_new(t, brush, alpha),
                 Page::Home => self.draw_idle_open(t, brush, alpha),
                 Page::Music => self.draw_music(t, brush, alpha),
                 Page::Shelf => self.draw_shelf(t, brush, alpha),
@@ -203,11 +225,13 @@ impl App {
                 Page::Network => self.draw_network(t, brush, alpha),
                 Page::System => self.draw_system(t, brush, alpha),
                 Page::Claude => self.draw_claude(t, brush, alpha),
+                Page::Clipboard => self.draw_clips(t, brush, alpha),
             } };
             if ring_offset(i, pos, count).abs() < 0.001 {
                 hits.extend(page_hits); // only the settled page is clickable
             }
         }
+        self.set_leaving(false);
         t.SetTransform(&self.view);
         if self.side_strip() {
             self.draw_strip_chrome(t, brush, alpha, count, pos, &mut hits);
@@ -221,28 +245,35 @@ impl App {
         {
             let (px, py) = (cx + card_w / 2.0 - 13.0 * s, 13.0 * s);
             let pin = Action::Pin;
-            let hot = self.hover_action.as_ref() == Some(&pin);
+            let hot = self.hot(&pin);
             // Outline pin (grey, white on hover); solid white pin while pinned.
-            self.brush.SetColor(&rgb(if self.pinned || hot { 0xFFFFFF } else { 0x636366 }, 1.0));
+            self.brush.SetColor(&rgb(if self.pinned { 0xFFFFFF } else { look::mix(0x636366, 0xFFFFFF, hot) }, 1.0));
             self.brush.SetOpacity(alpha);
             let icon = if self.pinned { Icon::PinSolid } else { Icon::Pin };
+            let outer = self.push_scale(t, self.give(&pin), px, py);
             self.gfx.icon(t, icon, px, py, 13.0 * s, brush);
+            t.SetTransform(&outer);
             // Listed first, so it wins over the page strip underneath it.
             hits.insert(0, (rect(px - 12.0 * s, 0.0, px + 12.0 * s, py + 12.0 * s), pin));
         }
 
         // Gear, in the top-left corner, on Home only (fades with the slide).
         let home_at = ring_offset(0, pos, count.max(1));
-        let home_near = if self.in_settings { 0.0 } else { (1.0 - home_at.abs()).clamp(0.0, 1.0) };
+        // With our top bar the gear is there.
+        let home_near = if self.in_settings || self.gear_in_bar() { 0.0 } else { (1.0 - home_at.abs()).clamp(0.0, 1.0) };
         if home_near > 0.01 {
             // Inset past the left page strip, so reaching for it never switches pages.
             let inset = if side { 22.0 } else { SIDE + 22.0 };
             let (gx, gy) = (cx - card_w / 2.0 + inset * s, 15.0 * s);
             let gear = Action::OpenSettings;
-            let hot = self.hover_action.as_ref() == Some(&gear);
-            self.brush.SetColor(&rgb(if hot { 0xFFFFFF } else { 0x636366 }, 1.0));
+            let hot = self.hot(&gear);
+            self.brush.SetColor(&rgb(look::mix(0x636366, 0xFFFFFF, hot), 1.0));
             self.brush.SetOpacity(alpha * home_near);
+            if self.fancy() {
+                t.SetTransform(&(Matrix3x2::rotation_around(90.0 * hot, Vector2 { X: gx, Y: gy }) * self.view));
+            }
             self.gfx.icon(t, Icon::Gear, gx, gy, 13.0 * s, brush);
+            t.SetTransform(&self.view);
             if home_at.abs() < 0.001 {
                 hits.insert(0, (rect(gx - 12.0 * s, 0.0, gx + 12.0 * s, gy + 12.0 * s), gear));
             }
@@ -276,9 +307,13 @@ impl App {
                 ]
             };
             for (action, r, icon, cy) in strips {
-                let hot = self.hover_action.as_ref() == Some(&action);
-                set(if hot { 0xFFFFFF } else { 0x636366 }, if hot { 1.0 } else { 0.8 });
-                let ix = (r.left + r.right) / 2.0;
+                let hot = self.hot(&action);
+                set(look::mix(0x636366, 0xFFFFFF, hot), 0.8 + 0.2 * hot);
+                let mut ix = (r.left + r.right) / 2.0;
+                if self.fancy() && !side {
+                    // Leans the way it goes.
+                    ix += 3.0 * s * hot * if action == Action::PagePrev { -1.0 } else { 1.0 };
+                }
                 if side && action == Action::PagePrev {
                     t.SetTransform(&(Matrix3x2::rotation_around(180.0, Vector2 { X: ix, Y: cy }) * self.view));
                 }
@@ -291,7 +326,17 @@ impl App {
             for (i, w) in widths.iter().enumerate() {
                 let near = (1.0 - ring_offset(i, pos, count).abs()).clamp(0.0, 1.0);
                 set(if near > 0.5 { 0xFFFFFF } else { 0x636366 }, 1.0);
-                let r = D2D1_ROUNDED_RECT { rect: rect(x, y - dot / 2.0, x + w, y + dot / 2.0), radiusX: dot / 2.0, radiusY: dot / 2.0 };
+                let mut tall = dot;
+                if self.fancy() {
+                    // Click a dot to go there; it swells under the pointer.
+                    let action = Action::PageDot(i);
+                    let hot = self.hot(&action);
+                    tall += 3.0 * s * hot;
+                    set(0xFFFFFF, (0.28 + 0.72 * near).max(0.85 * hot));
+                    hits.insert(0, (rect(x - gap / 2.0, y - 9.0 * s, x + w + gap / 2.0, h), action));
+                }
+                let grow = (tall - dot) / 2.0;
+                let r = D2D1_ROUNDED_RECT { rect: rect(x - grow, y - tall / 2.0, x + w + grow, y + tall / 2.0), radiusX: tall / 2.0, radiusY: tall / 2.0 };
                 t.FillRoundedRectangle(&r, brush);
                 x += w + gap;
             }
@@ -336,7 +381,7 @@ impl App {
             let tab_w = widths[i] - 6.0;
             let r = rect(at(tab_x), y(14.0), at(tab_x + tab_w), y(40.0));
             let action = Action::Tab(tab.id.clone());
-            let bg = if active { 0xFFFFFF } else if hovered(&action) { 0x2A2A2E } else { 0x1C1C1F };
+            let bg = if active { 0xFFFFFF } else { look::mix(0x1C1C1F, 0x2A2A2E, self.hot(&action)) };
             set(bg, 1.0);
             t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(13.0), radiusY: y(13.0) }, brush);
             // Green dot = this app is playing right now, whether or not it's the selected tab.
@@ -354,7 +399,7 @@ impl App {
         if let Some(first_hidden) = tabs.get(shown) {
             let r = rect(at(tab_x), y(14.0), at(tab_x + MORE_TABS_W - 6.0), y(40.0));
             let action = Action::Tab(first_hidden.id.clone());
-            set(if hovered(&action) { 0x2A2A2E } else { 0x1C1C1F }, 1.0);
+            set(look::mix(0x1C1C1F, 0x2A2A2E, self.hot(&action)), 1.0);
             t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(13.0), radiusY: y(13.0) }, brush);
             set(0xA1A1AA, 1.0);
             let more = format!("+{}", tabs.len() - shown);
@@ -474,7 +519,7 @@ impl App {
 
         // Play/pause: white circle, black icon.
         let pp = Action::PlayPause;
-        set(if hovered(&pp) { 0xE4E4E7 } else { 0xFFFFFF }, if session.can_play_pause { 1.0 } else { 0.3 });
+        set(look::mix(0xFFFFFF, 0xE4E4E7, self.hot(&pp)), if session.can_play_pause { 1.0 } else { 0.3 });
         t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(x_play), Y: y(cy) }, radiusX: y(play_r), radiusY: y(play_r) }, brush);
         set(0x000000, 1.0);
         let icon = if session.status == Status::Playing { Icon::Pause } else { Icon::Play };
@@ -485,7 +530,8 @@ impl App {
 
         // ---- Synced lyrics under the controls (lyrics_view.rs).
         if let Some(lines) = self.lyric_lines() {
-            self.draw_lyrics(t, brush, lines, session.position_now(), cy + 28.0, at(0.0), w_box, alpha);
+            let lyric_hits = self.draw_lyrics(t, brush, lines, self.lyrics_position(&session), cy + 28.0, at(0.0), w_box, alpha);
+            hits.extend(lyric_hits);
         }
         hits
     }
@@ -547,7 +593,7 @@ impl App {
         let title = if n == 1 { "SHELF · 1 FILE".to_string() } else { format!("SHELF · {n} FILES") };
         self.gfx.text(t, &title, &self.gfx.fonts.kind, rect(at(0.0), y(12.0), at(300.0), y(30.0)), brush);
         let clear = Action::ShelfClear;
-        set(if hovered(&clear) { 0xFFFFFF } else { 0x98989F }, 1.0);
+        set(look::mix(0x98989F, 0xFFFFFF, self.hot(&clear)), 1.0);
         self.gfx.text(t, "Clear all", &self.gfx.fonts.time_right, rect(at(w_box - 90.0), y(12.0), at(w_box), y(30.0)), brush);
         let clear_w = self.gfx.measure("Clear all", &self.gfx.fonts.time_right) / s;
         self.gfx.icon(t, Icon::Close, at(w_box - clear_w - 9.0), y(21.0), y(10.0), brush);
@@ -565,18 +611,22 @@ impl App {
             let item = Action::ShelfItem(i);
             let remove = Action::ShelfRemove(i);
             let hot = hovered(&item) || hovered(&remove);
+            // The file under the pointer lifts a little.
+            let lift = 1.0 + 0.06 * self.hot(&item).max(self.hot(&remove)) * if self.fancy() { 1.0 } else { 0.0 };
+            let outer = self.push_scale(t, lift, at(tx + thumb / 2.0), y(top + thumb / 2.0));
             self.draw_file_thumb(t, brush, path, at(tx), y(top), y(thumb), y(12.0), alpha);
             if hot {
                 set(0xFFFFFF, 0.25);
                 t.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(at(tx), y(top), at(tx + thumb), y(top + thumb)), radiusX: y(12.0), radiusY: y(12.0) }, brush, y(1.5), None);
                 // Remove button on the thumbnail's corner.
                 let (rx, ry) = (tx + thumb - 2.0, top + 2.0);
-                set(if hovered(&remove) { 0x636366 } else { 0x3A3A3C }, 1.0);
+                set(look::mix(0x3A3A3C, 0x636366, self.hot(&remove)), 1.0);
                 t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(rx), Y: y(ry) }, radiusX: y(9.0), radiusY: y(9.0) }, brush);
                 set(0xFFFFFF, 1.0);
                 self.gfx.icon(t, Icon::Close, at(rx), y(ry), y(9.0), brush);
                 hits.push((rect(at(rx - 10.0), y(ry - 10.0), at(rx + 10.0), y(ry + 10.0)), remove));
             }
+            t.SetTransform(&outer);
             set(0xFFFFFF, 1.0);
             if side {
                 self.gfx.text(t, &shelf::file_name(path), &self.gfx.fonts.bubble_text, rect(at(thumb + 10.0), y(top), at(w_box), y(top + thumb)), brush);
@@ -632,7 +682,11 @@ impl App {
             let (r, width) = (20.0, 4.5);
             for (i, (label, colour, value, detail)) in columns.iter().enumerate() {
                 let mid = 42.0 + i as f32 * 56.0;
+                self.stagger(t, i);
+                let value = &value.map(|v| self.fx_fill(look::fx_id(("sys", i)), v));
                 let (x, y) = (at(r + 2.0), mid * s);
+                let hot = self.over(("ring", i), &rect(at(0.0), (mid - 27.0) * s, at(w_box), (mid + 27.0) * s));
+                let (r, width) = (r + 1.5 * hot, width + 1.5 * hot);
                 self.brush.SetOpacity(alpha);
                 self.brush.SetColor(&rgb(0x2C2C2E, 1.0));
                 t.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: r * s, radiusY: r * s }, brush, width * s, None);
@@ -656,6 +710,10 @@ impl App {
         for (i, (label, colour, value, detail)) in columns.iter().enumerate() {
             let x = col_w * (i as f32 + 0.5);
             let y = |v: f32| v * s;
+            self.stagger(t, i);
+            let value = &value.map(|v| self.fx_fill(look::fx_id(("sys", i)), v));
+            let hot = self.over(("ring", i), &rect(at(x - col_w / 2.0), y(10.0), at(x + col_w / 2.0), y(110.0)));
+            let (r, width) = (r + 3.0 * hot, width + 2.0 * hot);
             self.brush.SetOpacity(alpha);
             self.brush.SetColor(&rgb(0x2C2C2E, 1.0));
             t.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(x), Y: y(44.0) }, radiusX: r * s, radiusY: r * s }, brush, width * s, None);
@@ -698,13 +756,15 @@ impl App {
         self.page = page;
         self.picker = None;
         self.net_list = None;
+        (self.cal, self.cal_day) = (None, None);
+        self.mixer = false;
+        self.clip_done = false;
         self.close_password();
         self.update_stats_wanted();
-        if self.page_kind() == Page::Network {
-            self.wifi.refresh_list();
-            self.bt.refresh();
-        }
-        self.page_pos.set_target(self.page_pos.target + step as f32);
+        self.page_opened();
+        self.fx_turn(step);
+        let to = self.page_pos.target + step as f32;
+        if self.fancy() { self.page_pos.glide(to) } else { self.page_pos.set_target(to) }
         self.last_page_switch = Instant::now();
         if self.prefs.last != self.page_kind() {
             self.prefs.last = self.page_kind();

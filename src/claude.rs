@@ -3,9 +3,9 @@
 //! Uses the sign-in Claude Code saves in %USERPROFILE%\.claude\.credentials.json and asks
 //! api.anthropic.com, the same way Claude Code's /usage does. When the token has expired we
 //! refresh it and write the new pair back (refresh tokens rotate, so Claude Code needs it too).
-//! A background thread polls every 30 s while the page is open or the Claude app is focused,
-//! every 5 minutes otherwise (for the 90% pop-up). When Anthropic rate-limits us it keeps the
-//! numbers it last fetched itself and tries again a minute later. It never reads stored copies.
+//! A background thread polls every 3 minutes while the page is open or the Claude app is focused,
+//! every 10 otherwise (for the 90% pop-up). When Anthropic rate-limits us it keeps the numbers it
+//! last fetched itself and waits 15 minutes to an hour (`poll_every`). It never reads stored copies.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,9 +18,8 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-/// The Claude feature is switched off for now: the usage endpoint kept answering 429 (rate
-/// limited) for this sign-in. Off = no page, no closed-notch status, no pop-up, and no network
-/// requests at all. Flip to true to bring it back.
+/// The Claude feature. Off = no page, no closed-notch status, no pop-up, and no network requests
+/// at all (it was off for a while when the usage endpoint kept answering 429, rate limited).
 pub const ENABLED: bool = true;
 
 /// Posted to the notch window after each poll.
@@ -33,7 +32,7 @@ pub enum State {
     #[default]
     Loading,
     Ok,
-    /// No usable Claude Code sign-in.
+    /// No usable Claude Code sign-in (the Claude app's own is a separate one).
     NoLogin,
     /// Network or server trouble; the last good numbers stay.
     Error,
@@ -116,16 +115,22 @@ fn creds_path() -> Option<PathBuf> {
 }
 
 fn run(usage: Arc<Mutex<Usage>>, fast: Arc<AtomicBool>, wakeup: Receiver<()>, notify: isize) {
+    let Some(path) = creds_path() else { return };
+    let mut account = Account { path, unsaved: None, used: None };
     let mut last: Option<Instant> = None;
     let mut strikes = 0; // rate-limited replies in a row
+    // The sign-in that was refused (Some(None): there was none). The same one isn't tried again
+    // and again, and a new one is noticed at once, also one that came during the poll.
+    let mut refused: Option<Option<SignIn>> = None;
     loop {
         let period = poll_every(fast.load(Ordering::SeqCst), strikes);
         // Opening the page again soon after a poll doesn't poll again (nor while backing off).
-        if last.is_none_or(|l| l.elapsed() >= poll_every(true, strikes)) {
+        if due(last.map(|l| l.elapsed()), refused.as_ref().map(|r| *r == account.sign_in()), strikes) {
             let old = usage.lock().map(|u| u.clone()).unwrap_or_default();
-            let (new, limited) = poll(&old);
+            let (new, limited) = poll(&old, &mut account);
             strikes = if limited { (strikes + 1).min(4) } else { 0 };
             last = Some(Instant::now());
+            refused = (new.state == State::NoLogin).then(|| account.used.clone());
             if let Ok(mut u) = usage.lock() {
                 *u = new;
             }
@@ -133,11 +138,31 @@ fn run(usage: Arc<Mutex<Usage>>, fast: Arc<AtomicBool>, wakeup: Receiver<()>, no
                 let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_CLAUDE_UPDATE, WPARAM(0), LPARAM(0));
             }
         }
-        let wait = period.saturating_sub(last.map_or(Duration::ZERO, |l| l.elapsed()));
-        match wakeup.recv_timeout(wait) {
-            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+        let wait = if refused.is_some() { SIGN_IN_LOOK } else { period.saturating_sub(last.map_or(Duration::ZERO, |l| l.elapsed())) };
+        let until = Instant::now() + wait;
+        loop {
+            account.save(); // if it couldn't be before
+            let left = until.saturating_duration_since(Instant::now());
+            let nap = if account.unsaved.is_some() { left.min(SIGN_IN_LOOK) } else { left };
+            match wakeup.recv_timeout(nap) {
+                Err(RecvTimeoutError::Timeout) if nap < left => {} // only woke to save
+                Ok(()) | Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         }
+    }
+}
+
+/// Waiting for a new sign-in, or to save one, look at the file this often.
+const SIGN_IN_LOOK: Duration = Duration::from_secs(5);
+
+/// Is it time to ask? `last`: since the last time. `refused`: the sign-in was, and it's still
+/// that one; that's tried once an hour, in case the refusal was a mistake.
+fn due(last: Option<Duration>, refused: Option<bool>, strikes: u32) -> bool {
+    match (last, refused) {
+        (None, _) | (_, Some(false)) => true,
+        (Some(last), Some(true)) => last >= Duration::from_secs(60 * 60),
+        (Some(last), None) => last >= poll_every(true, strikes),
     }
 }
 
@@ -158,10 +183,10 @@ fn now_ms() -> i64 {
 
 /// One round, plus the plan name from the sign-in; true when Anthropic rate-limited us
 /// (our last numbers then stay as they were, not shown as a failure).
-fn poll(old: &Usage) -> (Usage, bool) {
+fn poll(old: &Usage, account: &mut Account) -> (Usage, bool) {
     // Rate-limited: keep the numbers we fetched ourselves.
-    let (mut usage, limited) = fetch(old).map_or_else(|| (old.clone(), true), |usage| (usage, false));
-    if let Some(text) = creds_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+    let (mut usage, limited) = fetch(old, account, &https).map_or_else(|| (old.clone(), true), |usage| (usage, false));
+    if let Ok(text) = std::fs::read_to_string(&account.path) {
         if let Some(at) = text.find("\"claudeAiOauth\"") {
             let o = &text[at..];
             usage.plan = plan_name(field(o, "subscriptionType").unwrap_or(""), field(o, "rateLimitTier").unwrap_or(""));
@@ -186,23 +211,24 @@ pub(crate) fn plan_name(kind: &str, tier: &str) -> String {
     name
 }
 
+/// How a request is sent: `https`.
+type Ask<'a> = &'a dyn Fn(&str, &str, &str, &str, &str) -> Option<(u32, String)>;
+
 /// Token (refreshed if needed), then the usage request. None when rate-limited (429).
-fn fetch(old: &Usage) -> Option<Usage> {
+fn fetch(old: &Usage, account: &mut Account, ask: Ask) -> Option<Usage> {
     let keep = |state| Some(Usage { state, ..old.clone() });
-    let Some(path) = creds_path() else { return keep(State::NoLogin) };
-    let Ok(text) = std::fs::read_to_string(&path) else { return keep(State::NoLogin) };
-    let Some((token, refresh, expires)) = oauth(&text) else { return keep(State::NoLogin) };
-    let mut token = token.to_string();
-    let mut refreshed = false;
-    if expires <= now_ms() + 60_000 {
-        match refresh_token(&path, refresh) {
-            Ok(t) => (token, refreshed) = (t, true),
+    account.used = account.sign_in();
+    let Some(mut now) = account.used.clone() else { return keep(State::NoLogin) };
+    let mut again = false;
+    if now.expires <= now_ms() + 60_000 {
+        match account.renew(&now, ask) {
+            Ok(new) => (now, again) = (new, true),
             Err(state) => return keep(state),
         }
     }
     loop {
-        let auth = format!("Authorization: Bearer {token}\r\nanthropic-beta: oauth-2025-04-20\r\n");
-        match https("GET", "api.anthropic.com", "/api/oauth/usage", &auth, "") {
+        let auth = format!("Authorization: Bearer {}\r\nanthropic-beta: oauth-2025-04-20\r\n", now.access);
+        match ask("GET", "api.anthropic.com", "/api/oauth/usage", &auth, "") {
             Some((200, body)) => {
                 let (session, weekly) = parse_usage(&body);
                 if session.is_none() && weekly.is_none() {
@@ -212,15 +238,11 @@ fn fetch(old: &Usage) -> Option<Usage> {
                 }
                 return Some(Usage { session, weekly, state: State::Ok, plan: old.plan.clone(), updated: now_ms() / 1000 });
             }
-            // Revoked early, or Claude Code rotated it under us: refresh once and retry.
-            Some((401, _)) if !refreshed => {
-                let Some(text) = std::fs::read_to_string(&path).ok() else { return keep(State::NoLogin) };
-                let Some((_, refresh, _)) = oauth(&text) else { return keep(State::NoLogin) };
-                match refresh_token(&path, refresh) {
-                    Ok(t) => (token, refreshed) = (t, true),
-                    Err(state) => return keep(state),
-                }
-            }
+            // Claude Code renewed it under us, or it was revoked early: retry once with the new one.
+            Some((401, _)) if !again => match account.newer(&now).map_or_else(|| account.renew(&now, ask), Ok) {
+                Ok(new) => (now, again) = (new, true),
+                Err(state) => return keep(state),
+            },
             Some((401, _)) => return keep(State::NoLogin),
             Some((429, _)) => return None,
             _ => return keep(State::Error),
@@ -228,37 +250,104 @@ fn fetch(old: &Usage) -> Option<Usage> {
     }
 }
 
-/// (access token, refresh token, expires at in ms) from the credentials file.
-fn oauth(text: &str) -> Option<(&str, &str, i64)> {
-    let o = &text[text.find("\"claudeAiOauth\"")?..];
-    Some((field(o, "accessToken")?, field(o, "refreshToken")?, field(o, "expiresAt")?.parse().ok()?))
+/// Claude Code's sign-in: its tokens, and when the access token expires (ms).
+#[derive(Clone, PartialEq)]
+struct SignIn {
+    access: String,
+    refresh: String,
+    expires: i64,
 }
 
-/// Swap the old token for a new pair and save it for Claude Code too.
-fn refresh_token(path: &Path, refresh: &str) -> Result<String, State> {
-    let body = format!(r#"{{"grant_type":"refresh_token","refresh_token":"{refresh}","client_id":"{CLIENT_ID}"}}"#);
-    let (status, reply) = https("POST", "platform.claude.com", "/v1/oauth/token", "Content-Type: application/json\r\n", &body).ok_or(State::Error)?;
-    if status == 400 || status == 401 {
-        return Err(State::NoLogin); // refresh token is dead: sign in to Claude Code again
+fn oauth(text: &str) -> Option<SignIn> {
+    let o = &text[text.find("\"claudeAiOauth\"")?..];
+    Some(SignIn { access: field(o, "accessToken")?.into(), refresh: field(o, "refreshToken")?.into(), expires: field(o, "expiresAt")?.parse().ok()? })
+}
+
+/// A renewed sign-in the file doesn't have yet. The one it replaces no longer works, so this
+/// must not get lost.
+struct Unsaved {
+    /// The refresh token it replaces.
+    old: String,
+    new: SignIn,
+    /// When the new refresh token ends, if that was said (ms).
+    ends: Option<i64>,
+}
+
+struct Account {
+    path: PathBuf,
+    unsaved: Option<Unsaved>,
+    /// What was last tried.
+    used: Option<SignIn>,
+}
+
+impl Account {
+    /// The sign-in to use: the file's, or the one renewed from it that couldn't be saved.
+    fn sign_in(&self) -> Option<SignIn> {
+        let file = oauth(&std::fs::read_to_string(&self.path).ok()?)?;
+        Some(self.unsaved.as_ref().filter(|u| u.old == file.refresh).map_or(file, |u| u.new.clone()))
     }
-    if status != 200 {
-        return Err(State::Error);
+
+    /// The sign-in, if it's another one than `than` by now and still good.
+    fn newer(&mut self, than: &SignIn) -> Option<SignIn> {
+        let now = self.sign_in().filter(|s| s != than && s.expires > now_ms() + 60_000)?;
+        self.used = Some(now.clone());
+        Some(now)
     }
-    let access = field(&reply, "access_token").ok_or(State::Error)?;
-    let new_refresh = field(&reply, "refresh_token").unwrap_or(refresh);
-    let expires_in: i64 = field(&reply, "expires_in").and_then(|v| v.parse().ok()).unwrap_or(3600);
-    let expires = now_ms() + expires_in * 1000;
-    // Re-read right before writing: if Claude Code refreshed meanwhile, its file wins.
-    let text = std::fs::read_to_string(path).map_err(|_| State::Error)?;
-    let Some((_, current, _)) = oauth(&text) else { return Err(State::NoLogin) };
-    if current != refresh {
-        return Ok(access.to_string());
+
+    /// Swap `was` for a new pair and save it for Claude Code too.
+    fn renew(&mut self, was: &SignIn, ask: Ask) -> Result<SignIn, State> {
+        let body = format!(r#"{{"grant_type":"refresh_token","refresh_token":"{}","client_id":"{CLIENT_ID}"}}"#, was.refresh);
+        let (status, reply) = ask("POST", "platform.claude.com", "/v1/oauth/token", "Content-Type: application/json\r\n", &body).ok_or(State::Error)?;
+        if status == 400 || status == 401 {
+            // Claude Code was first, or the refresh token is dead: sign in to Claude Code again.
+            return self.newer(was).ok_or(State::NoLogin);
+        }
+        if status != 200 {
+            return Err(State::Error);
+        }
+        let secs = |key| field(&reply, key).and_then(|v| v.parse::<i64>().ok());
+        let new = SignIn {
+            access: field(&reply, "access_token").ok_or(State::Error)?.into(),
+            refresh: field(&reply, "refresh_token").unwrap_or(&was.refresh).into(),
+            expires: now_ms() + secs("expires_in").unwrap_or(3600) * 1000,
+        };
+        // Claude Code also notes how long the new refresh token lasts; the old one's date would
+        // make it look dead too early.
+        let ends = secs("refresh_token_expires_in").map(|lasts| now_ms() + lasts * 1000);
+        // Renewed again before the first could be saved: the file still has the one before that.
+        let old = self.unsaved.take().filter(|u| u.new.refresh == was.refresh).map_or(was.refresh.clone(), |u| u.old);
+        self.unsaved = Some(Unsaved { old, new: new.clone(), ends });
+        self.used = Some(new.clone());
+        self.save();
+        Ok(new)
     }
-    let updated = update_creds(&text, access, new_refresh, expires).ok_or(State::Error)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, updated).map_err(|_| State::Error)?;
-    std::fs::rename(&tmp, path).map_err(|_| State::Error)?;
-    Ok(access.to_string())
+
+    /// Put a renewed sign-in in the file, unless Claude Code has saved another one meanwhile:
+    /// then that wins. If it can't be written, it's kept for the next try.
+    fn save(&mut self) {
+        let Some(u) = &self.unsaved else { return };
+        let Ok(text) = std::fs::read_to_string(&self.path) else { return };
+        let Some(file) = oauth(&text) else { return };
+        if file.refresh == u.old {
+            let Some(mut updated) = update_creds(&text, &u.new.access, &u.new.refresh, u.new.expires) else { return };
+            if let Some(ends) = u.ends {
+                set_refresh_end(&mut updated, ends);
+            }
+            if crate::settings::replace_file(&self.path, &updated).is_err() {
+                return;
+            }
+        }
+        self.unsaved = None;
+    }
+}
+
+/// Note when the refresh token ends, where the file has a place for it.
+fn set_refresh_end(text: &mut String, at: i64) {
+    let Some(start) = text.find("\"claudeAiOauth\"") else { return };
+    let end = text[start..].find('}').map_or(text.len(), |e| start + e);
+    if let Some((from, len)) = value_span(&text[start..end], "refreshTokenExpiresAt") {
+        text.replace_range(start + from..start + from + len, &at.to_string());
+    }
 }
 
 /// The credentials text with only claudeAiOauth's three values replaced.
@@ -354,6 +443,11 @@ pub fn local_offset() -> i64 {
 
 /// A small HTTPS request; (status, body) or None when the network fails.
 pub(crate) fn https(method: &str, host: &str, path: &str, headers: &str, body: &str) -> Option<(u32, String)> {
+    https_wait(method, host, path, headers, body).map(|(status, body, _)| (status, body))
+}
+
+/// The same, and the seconds the server says to wait before asking again (Retry-After).
+pub(crate) fn https_wait(method: &str, host: &str, path: &str, headers: &str, body: &str) -> Option<(u32, String, Option<u32>)> {
     unsafe {
         let session = WinHttpOpen(w!("OpenNotch"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
         if session.is_null() {
@@ -378,7 +472,7 @@ pub(crate) fn https(method: &str, host: &str, path: &str, headers: &str, body: &
     }
 }
 
-unsafe fn send(request: *mut core::ffi::c_void, headers: &str, body: &str) -> Option<(u32, String)> {
+unsafe fn send(request: *mut core::ffi::c_void, headers: &str, body: &str) -> Option<(u32, String, Option<u32>)> {
     let headers: Vec<u16> = headers.encode_utf16().collect();
     let data = body.as_bytes();
     let ptr = (!data.is_empty()).then_some(data.as_ptr() as *const core::ffi::c_void);
@@ -386,6 +480,8 @@ unsafe fn send(request: *mut core::ffi::c_void, headers: &str, body: &str) -> Op
     WinHttpReceiveResponse(request, std::ptr::null_mut()).ok()?;
     let (mut status, mut size) = (0u32, 4u32);
     WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as *mut _), &mut size, std::ptr::null_mut()).ok()?;
+    let (mut wait, mut size) = (0u32, 4u32);
+    let wait = WinHttpQueryHeaders(request, WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut wait as *mut u32 as *mut _), &mut size, std::ptr::null_mut()).is_ok().then_some(wait);
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -396,7 +492,7 @@ unsafe fn send(request: *mut core::ffi::c_void, headers: &str, body: &str) -> Op
         }
         bytes.extend_from_slice(&chunk[..read as usize]);
     }
-    Some((status, String::from_utf8_lossy(&bytes).into_owned()))
+    Some((status, String::from_utf8_lossy(&bytes).into_owned(), wait))
 }
 
 /// Window lengths, for the pace marker.

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 
-use windows::core::{implement, Ref, HSTRING, PCWSTR};
+use windows::core::{implement, Ref, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
@@ -236,25 +236,6 @@ unsafe fn read_bitmap(bitmap: HBITMAP) -> Option<(usize, usize, Vec<u8>)> {
     let rows = GetDIBits(dc, bitmap, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut header, DIB_RGB_COLORS);
     ReleaseDC(None, dc);
     (rows > 0).then_some((w, h, px))
-}
-
-/// Text on the clipboard (for pasting a Wi-Fi password).
-pub unsafe fn clipboard_text(hwnd: HWND) -> Option<String> {
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-    OpenClipboard(Some(hwnd)).ok()?;
-    let text = GetClipboardData(CF_UNICODETEXT.0 as u32).ok().and_then(|handle| {
-        let global = HGLOBAL(handle.0);
-        let ptr = GlobalLock(global) as *const u16;
-        if ptr.is_null() {
-            return None;
-        }
-        let text = PCWSTR(ptr).to_string().ok();
-        let _ = GlobalUnlock(global);
-        text
-    });
-    let _ = CloseClipboard();
-    text
 }
 
 /// "Invoice_Nov.pdf" from a full path.

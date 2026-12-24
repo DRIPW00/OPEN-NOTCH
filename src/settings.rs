@@ -8,7 +8,7 @@ use crate::Page;
 /// Every page you can arrange (Home is always first and always on). Claude only while the
 /// feature is switched on (claude::ENABLED).
 const ALL: &[Page] = if crate::claude::ENABLED {
-    &[Page::Music, Page::Shelf, Page::Controls, Page::Network, Page::System, Page::Claude]
+    &[Page::Music, Page::Shelf, Page::Controls, Page::Network, Page::System, Page::Clipboard, Page::Claude]
 } else {
     &[Page::Music, Page::Shelf, Page::Controls, Page::Network, Page::System]
 };
@@ -37,6 +37,26 @@ pub struct Prefs {
     /// Settings > General > Full size with music: music keeps the notch out of the thin bar
     /// over maximised apps (on by default).
     pub music_full: bool,
+    /// Settings > Motion > Look: the original interface instead of the new, animated one.
+    pub classic: bool,
+    /// Settings > General > Redesigned desktop: our own top bar, dock, Start and search.
+    /// ("mac" in the file, from its first name.)
+    pub redesigned: bool,
+    /// Settings > Bar: what the top bar shows.
+    pub bar: Vec<BarItem>,
+    /// The top bar, and the dock, come out only when the pointer reaches their edge.
+    pub bar_hides: bool,
+    pub dock_hides: bool,
+    /// The apps pinned in Start, by ID; until you change them, those on the taskbar.
+    pub pins: Option<Vec<String>>,
+    /// The dock follows Windhawk's taskbar mods.
+    pub windhawk: bool,
+    /// The waveform's style in the new look: 0 bars, 1 dots, 2 a line.
+    pub eq: usize,
+    /// Lyrics sooner (+) or later (-) than each player says, by its name, in tenths of a second.
+    pub nudges: Vec<(String, i32)>,
+    /// The same for single songs, by song_code.
+    pub song_nudges: Vec<(String, i32)>,
     /// The screen edge the notch sits on.
     pub edge: Edge,
 }
@@ -55,6 +75,14 @@ pub const SPEEDS: [(&str, f32); 7] = [
     ("Faster faster fasterrrr", 5.0),
     ("Wally West", 10.0),
 ];
+/// Lyrics timing goes this many tenths of a second either way.
+const NUDGE_MAX: i32 = 30;
+/// The player Lyrics timing is for when none is open.
+pub const NUDGE_APP: &str = "Apple Music";
+/// The interface: the new animated one, or the original.
+pub const LOOKS: [&str; 2] = ["New", "Classic"];
+/// Waveform styles (click it on the Music page).
+pub const EQ_STYLES: usize = 3;
 /// What opens the notch: resting the pointer on it, clicking it, or either.
 pub const OPEN_MODES: [&str; 3] = ["Hover", "Click", "Both"];
 const OPEN_HOVER: usize = 0;
@@ -85,9 +113,48 @@ fn choice(v: &str, count: usize, default: usize) -> usize {
     v.trim().parse::<usize>().ok().filter(|i| *i < count).unwrap_or(default)
 }
 
+/// Something the top bar can show.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BarItem {
+    App,
+    Start,
+    Search,
+    Tray,
+    Lang,
+    Battery,
+    Clock,
+    Power,
+    /// Always there.
+    Settings,
+}
+
+/// (item, name in the file, label, note), as listed in Settings.
+pub const BAR_ITEMS: [(BarItem, &str, &str, &str); 8] = [
+    (BarItem::App, "app", "App name", "The app you're in"),
+    (BarItem::Start, "start", "Start button", "The Windows key opens it too"),
+    (BarItem::Search, "search", "Search", "Windows key + S opens it too"),
+    (BarItem::Tray, "tray", "Tray icons", "Every icon from Windows' own tray"),
+    (BarItem::Lang, "lang", "Keyboard language", "Shows when you have more than one"),
+    (BarItem::Battery, "battery", "Battery", "On laptops"),
+    (BarItem::Clock, "clock", "Date and time", "The closed notch shows the time too"),
+    (BarItem::Power, "power", "Power", "Lock, sleep, sign out, restart, shut down"),
+];
+/// What the notch doesn't have already.
+const BAR_USUAL: [BarItem; 3] = [BarItem::App, BarItem::Tray, BarItem::Power];
+
+impl Prefs {
+    /// Show something in the top bar, or stop.
+    pub fn toggle_bar(&mut self, item: BarItem) {
+        match self.bar.iter().position(|b| *b == item) {
+            Some(i) => drop(self.bar.remove(i)),
+            None => self.bar.push(item),
+        }
+    }
+}
+
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, lyrics: false, music_full: true }
+        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, lyrics: false, music_full: true, classic: false, redesigned: false, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, pins: None, windhawk: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new() }
     }
 }
 
@@ -100,6 +167,7 @@ pub fn name(page: Page) -> &'static str {
         Page::Network => "Network",
         Page::System => "System",
         Page::Claude => "Claude",
+        Page::Clipboard => "Clipboard",
     }
 }
 
@@ -112,6 +180,7 @@ fn key(page: Page) -> &'static str {
         Page::Network => "network",
         Page::System => "system",
         Page::Claude => "claude",
+        Page::Clipboard => "clipboard",
     }
 }
 
@@ -133,6 +202,48 @@ fn settings_in(base: &std::path::Path) -> std::path::PathBuf {
         let _ = std::fs::copy(&old, &new);
     }
     new
+}
+
+/// Write a file all or nothing: a crash or a full disk leaves the one that was there.
+pub(crate) fn replace_file(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let done = std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
+        .and_then(|_| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// "On time", "0.2 s sooner", "0.3 s later"
+pub fn nudge_text(nudge: i32) -> String {
+    let by = nudge.abs() as f32 / 10.0;
+    match nudge {
+        0 => "On time".to_string(),
+        n if n > 0 => format!("{by:.1} s sooner"),
+        _ => format!("{by:.1} s later"),
+    }
+}
+
+fn steps(list: &[(String, i32)], key: &str) -> i32 {
+    list.iter().find(|n| n.0 == key).map_or(0, |n| n.1)
+}
+
+fn step(list: &mut Vec<(String, i32)>, key: &str, by: i32) {
+    let to = steps(list, key).saturating_add(by).clamp(-NUDGE_MAX, NUDGE_MAX);
+    list.retain(|n| n.0 != key);
+    if to != 0 {
+        list.push((key.to_string(), to));
+    }
+}
+
+/// A song as a number (FNV-1a), so what you listen to can't be read from the settings file.
+pub fn song_code(s: &crate::media::Session) -> String {
+    let hash = |text: &str| text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    format!("{:016x}", hash(&format!("{}\n{}", s.title, s.artist)))
 }
 
 impl Prefs {
@@ -161,6 +272,26 @@ impl Prefs {
                 "flyouts" => prefs.replace_flyouts = v.trim() != "0",
                 "lyrics" => prefs.lyrics = v.trim() == "1",
                 "music_full" => prefs.music_full = v.trim() != "0",
+                "lyrics_nudge" => {
+                    // "Apple Music:3|Spotify:-2"; it used to be one number, for Apple Music.
+                    for one in v.split('|') {
+                        let (app, by) = one.rsplit_once(':').unwrap_or((NUDGE_APP, one));
+                        prefs.nudge(app.trim(), by.trim().parse().unwrap_or(0));
+                    }
+                }
+                "song_nudges" => {
+                    for (song, by) in v.split('|').filter_map(|one| one.split_once(':')) {
+                        prefs.nudge_song(song.trim(), by.trim().parse().unwrap_or(0));
+                    }
+                }
+                "windhawk" => prefs.windhawk = v.trim() != "0",
+                "bar_hides" => prefs.bar_hides = v.trim() == "1",
+                "dock_hides" => prefs.dock_hides = v.trim() == "1",
+                "mac" => prefs.redesigned = v.trim() == "1",
+                "bar" => prefs.bar = BAR_ITEMS.iter().filter(|b| v.split(',').any(|k| k.trim() == b.1)).map(|b| b.0).collect(),
+                "pins" => prefs.pins = Some(v.split('|').map(str::trim).filter(|id| !id.is_empty()).map(str::to_string).collect()),
+                "eq" => prefs.eq = choice(v, EQ_STYLES, 0),
+                "look" => prefs.classic = v.trim() == "classic",
                 "edge" => prefs.edge = Edge::from_key(v).unwrap_or_default(),
                 _ => {}
             }
@@ -176,18 +307,43 @@ impl Prefs {
         prefs
     }
 
+    pub fn nudge_for(&self, app: &str) -> i32 {
+        steps(&self.nudges, app)
+    }
+
+    pub fn nudge(&mut self, app: &str, by: i32) {
+        step(&mut self.nudges, app, by);
+    }
+
+    pub fn nudge_song(&mut self, song: &str, by: i32) {
+        step(&mut self.song_nudges, song, by);
+    }
+
+    /// How much sooner a song's lyrics go than its player says, s: the player's part and its own.
+    pub fn lyrics_shift(&self, s: &crate::media::Session) -> f64 {
+        (self.nudge_for(&s.app_name) + self.song_nudge(s)) as f64 * 0.1
+    }
+
+    pub fn song_nudge(&self, s: &crate::media::Session) -> i32 {
+        steps(&self.song_nudges, &song_code(s))
+    }
+
     pub fn save(&self) {
         let Some(path) = path() else { return };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(path, self.text());
+        let _ = replace_file(&path, &self.text());
     }
 
     fn text(&self) -> String {
         let list = |pages: &[Page]| pages.iter().map(|p| key(*p)).collect::<Vec<_>>().join(",");
-        format!(
-            "order={}\nhidden={}\nlast={}\nalways_show={}\nspeed={}\nhover_ms={}\nopen={}\npaused_hide={}\nedge={}\nflyouts={}\nlyrics={}\nmusic_full={}\n",
+        let bar = BAR_ITEMS.iter().filter(|b| self.bar.contains(&b.0)).map(|b| b.1).collect::<Vec<_>>().join(",");
+        let pins = self.pins.as_ref().map(|p| format!("pins={}\n", p.join("|"))).unwrap_or_default() + if self.windhawk { "" } else { "windhawk=0\n" };
+        let songs = self.song_nudges.iter().map(|(song, by)| format!("{song}:{by}")).collect::<Vec<_>>().join("|");
+        let pins = pins + &if songs.is_empty() { songs } else { format!("song_nudges={songs}\n") };
+        let text = format!(
+            "order={}\nhidden={}\nlast={}\nalways_show={}\nspeed={}\nhover_ms={}\nopen={}\npaused_hide={}\nedge={}\nflyouts={}\nlyrics={}\nmusic_full={}\nlook={}\nlyrics_nudge={}\nmac={}\neq={}\nbar={bar}\n",
             list(&self.order),
             list(&self.hidden),
             key(self.last),
@@ -199,8 +355,13 @@ impl Prefs {
             self.edge.key(),
             self.replace_flyouts as u8,
             self.lyrics as u8,
-            self.music_full as u8
-        )
+            self.music_full as u8,
+            if self.classic { "classic" } else { "new" },
+            self.nudges.iter().map(|(app, by)| format!("{app}:{by}")).collect::<Vec<_>>().join("|"),
+            self.redesigned as u8,
+            self.eq
+        );
+        text + &pins + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
     }
 
     /// Resting the pointer on the notch opens it (Hover or Both).

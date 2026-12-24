@@ -1,4 +1,5 @@
-//! The Settings card: General, Motion, Pages and About tabs.
+//! Classic's Settings, a card in the notch: General, Motion, Pages and About tabs. The new look
+//! has a window of its own (prefs_view.rs).
 
 use super::*;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
@@ -10,9 +11,9 @@ impl App {
         let extra = |rows: f32| if self.prefs.edge.sideways() { rows * SETTINGS_ROW } else { 0.0 };
         match self.settings_tab {
             TAB_GENERAL => SETTINGS_CONTENT + (self.general_rows().len() + 2) as f32 * SETTINGS_ROW + extra(2.0) + 8.0,
-            TAB_MOTION => SETTINGS_CONTENT + 3.0 * SETTINGS_ROW + extra(2.0) + 8.0,
+            TAB_MOTION => SETTINGS_CONTENT + 6.0 * SETTINGS_ROW + extra(5.0) + 8.0,
             TAB_PAGES => SETTINGS_TOP + (self.prefs.order.len() + 1) as f32 * SETTINGS_ROW + 8.0,
-            _ => SETTINGS_CONTENT + if self.prefs.edge.sideways() { 80.0 } else { 64.0 },
+            _ => SETTINGS_CONTENT + if self.prefs.edge.sideways() { 120.0 } else { 64.0 },
         }
     }
 
@@ -20,13 +21,28 @@ impl App {
     pub(crate) fn general_rows(&self) -> Vec<(Action, &'static str, &'static str, bool)> {
         vec![
             (Action::Startup, "Launch at startup", "Start with Windows", self.startup),
+            (Action::StartFirst, "Start before other apps", "Ahead of everything else that starts with Windows", self.first),
             (Action::AlwaysShow, "Always show", "Stay full size over full-screen and maximised apps", self.prefs.always_show),
             (Action::ReplaceFlyouts, "Replace Windows pop-ups", "The notch's slider instead of Windows' volume pop-up", self.prefs.replace_flyouts),
             (Action::MusicFull, "Full size with music", "Stay full size over maximised apps while music plays", self.prefs.music_full),
             (Action::Lyrics, "Synced lyrics", "Looks up the playing song on lrclib.net", self.prefs.lyrics),
+            (Action::Redesign, "Redesigned desktop", "Our own bar, dock, Start and search", self.prefs.redesigned),
         ]
     }
 
+    /// Rows with a switch each, from the top of the tab.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_switches(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, rows: Vec<(Action, &'static str, &'static str, bool)>, alpha: f32, ox: f32, w_box: f32) -> Vec<(D2D_RECT_F, Action)> {
+        let s = self.dpi_scale;
+        let mut hits = Vec::new();
+        for (i, (action, label, note, on)) in rows.into_iter().enumerate() {
+            let top = SETTINGS_CONTENT + i as f32 * SETTINGS_ROW;
+            self.draw_setting_row(t, brush, top, label, note, self.hover_action.as_ref() == Some(&action), alpha, ox, w_box);
+            self.draw_switch(t, brush, w_box - 48.0, top + (SETTINGS_ROW - 4.0) / 2.0, on, alpha, ox);
+            hits.push((rect(ox, top * s, ox + w_box * s, (top + SETTINGS_ROW - 4.0) * s), action));
+        }
+        hits
+    }
 
     /// Pill and tab labels: smaller on the slim side card, where the pills are narrow.
     fn pill_font(&self) -> &IDWriteTextFormat {
@@ -43,9 +59,19 @@ impl App {
         self.brush.SetColor(&rgb(if on { CAMERA_GREEN } else { 0x48484A }, 1.0));
         let track = rect(at(x), (cy - sh / 2.0) * s, at(x + sw), (cy + sh / 2.0) * s);
         t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: track, radiusX: sh / 2.0 * s, radiusY: sh / 2.0 * s }, brush);
-        let knob = if on { x + sw - sh / 2.0 } else { x + sh / 2.0 };
+        let slide = if on { 1.0 } else { 0.0 };
+        let slide = self.fx_val(look::kept(("switch", x as i32, cy as i32, self.in_settings, self.settings_tab)), slide, slide);
+        let knob = x + sh / 2.0 + (sw - sh) * slide;
         self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
-        t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(knob), Y: cy * s }, radiusX: (sh / 2.0 - 2.5) * s, radiusY: (sh / 2.0 - 2.5) * s }, brush);
+        // The knob stretches as it crosses, and squeezes back to round.
+        let squish = (4.0 * slide * (1.0 - slide)).clamp(0.0, 1.0);
+        if squish < 0.01 {
+            let r = (sh / 2.0 - 2.5) * s;
+            t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(knob), Y: cy * s }, radiusX: r, radiusY: r }, brush);
+            return;
+        }
+        let (rx, ry) = ((sh / 2.0 - 2.5 + 3.5 * squish) * s, (sh / 2.0 - 2.5 - 1.5 * squish) * s);
+        t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(at(knob) - rx, cy * s - ry, at(knob) + rx, cy * s + ry), radiusX: ry, radiusY: ry }, brush);
     }
 
     /// Settings (replaces the pages while open): show/hide and reorder the pages, then About.
@@ -68,7 +94,7 @@ impl App {
         self.gfx.text(t, "Settings", &self.gfx.fonts.title, rect(at(0.0), y(10.0), at(300.0), y(34.0)), brush);
         let done = Action::CloseSettings;
         let dr = rect(at(w_box - 64.0), y(10.0), at(w_box), y(34.0));
-        set(if hovered(&done) { 0x3A3A3C } else { 0x2C2C2E }, 1.0);
+        set(look::mix(0x2C2C2E, 0x3A3A3C, self.hot(&done)), 1.0);
         t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dr, radiusX: y(12.0), radiusY: y(12.0) }, brush);
         set(0xFFFFFF, 1.0);
         self.gfx.text(t, "Done", &self.gfx.fonts.ring_value, dr, brush);
@@ -77,9 +103,10 @@ impl App {
         let seg = rect(at(0.0), y(42.0), at(w_box), y(66.0));
         set(0x1C1C1E, 1.0);
         t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: seg, radiusX: y(12.0), radiusY: y(12.0) }, brush);
-        let seg_w = w_box / SETTINGS_TABS.len() as f32;
-        for (i, name) in SETTINGS_TABS.iter().enumerate() {
-            let r = rect(at(i as f32 * seg_w + 2.0), y(44.0), at((i + 1) as f32 * seg_w - 2.0), y(64.0));
+        let tabs: Vec<(usize, &str)> = SETTINGS_TABS.into_iter().enumerate().collect();
+        let seg_w = w_box / tabs.len() as f32;
+        for (k, (i, name)) in tabs.into_iter().enumerate() {
+            let r = rect(at(k as f32 * seg_w + 2.0), y(44.0), at((k + 1) as f32 * seg_w - 2.0), y(64.0));
             let action = Action::SettingsTab(i);
             if i == self.settings_tab || hovered(&action) {
                 set(if i == self.settings_tab { 0x3A3A3C } else { 0x2C2C2E }, 1.0);
@@ -94,54 +121,14 @@ impl App {
 
         match self.settings_tab {
             TAB_GENERAL => {
-                for (i, (action, label, note, on)) in self.general_rows().into_iter().enumerate() {
-                    let top = SETTINGS_CONTENT + i as f32 * SETTINGS_ROW;
-                    self.draw_setting_row(t, brush, top, label, note, hovered(&action), alpha, ox, w_box);
-                    self.draw_switch(t, brush, w_box - 48.0, top + (SETTINGS_ROW - 4.0) / 2.0, on, alpha, ox);
-                    hits.push((rect(at(0.0), y(top), at(w_box), y(top + SETTINGS_ROW - 4.0)), action));
-                }
-                // Paused music: Never / 10 s / 30 s / 1 min / 5 min pills (on their own line,
-                // under the label, on the side card).
+                hits.extend(self.draw_switches(t, brush, self.general_rows(), alpha, ox, w_box));
                 let side = self.prefs.edge.sideways();
+                let step = SETTINGS_ROW * if side { 2.0 } else { 1.0 };
                 let top = SETTINGS_CONTENT + self.general_rows().len() as f32 * SETTINGS_ROW;
-                self.draw_setting_row(t, brush, top, "Paused music", if side { "" } else { "Back to the clock after" }, false, alpha, ox, w_box);
-                let top = if side { top + SETTINGS_ROW } else { top };
-                let pill_w = if side { w_box / settings::PAUSED_HIDE.len() as f32 } else { 56.0 };
-                let x0 = w_box - if side { 0.0 } else { 6.0 } - pill_w * settings::PAUSED_HIDE.len() as f32;
-                for (k, (option, _)) in settings::PAUSED_HIDE.iter().enumerate() {
-                    let r = rect(at(x0 + k as f32 * pill_w + 2.0), y(top + 5.0), at(x0 + (k + 1) as f32 * pill_w - 2.0), y(top + SETTINGS_ROW - 9.0));
-                    let action = Action::PausedHide(k);
-                    let chosen = k == self.prefs.paused_hide;
-                    if chosen || hovered(&action) {
-                        set(if chosen { 0x48484A } else { 0x2C2C2E }, 1.0);
-                        t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(9.0), radiusY: y(9.0) }, brush);
-                    }
-                    set(0xFFFFFF, if chosen { 1.0 } else { 0.55 });
-                    self.gfx.text(t, option, self.pill_font(), r, brush);
-                    if !chosen {
-                        hits.push((r, action));
-                    }
-                }
-                // Position: Top / Bottom / Left / Right pills.
-                let top = top + SETTINGS_ROW;
-                self.draw_setting_row(t, brush, top, "Position", "Screen edge", false, alpha, ox, w_box);
-                let top = if side { top + SETTINGS_ROW } else { top };
-                let pill_w = if side { w_box / EDGES.len() as f32 } else { 66.0 };
-                let x0 = w_box - if side { 0.0 } else { 6.0 } - pill_w * EDGES.len() as f32;
-                for (k, (option, edge, _)) in EDGES.iter().enumerate() {
-                    let r = rect(at(x0 + k as f32 * pill_w + 2.0), y(top + 5.0), at(x0 + (k + 1) as f32 * pill_w - 2.0), y(top + SETTINGS_ROW - 9.0));
-                    let action = Action::Edge(k);
-                    let chosen = *edge == self.prefs.edge;
-                    if chosen || hovered(&action) {
-                        set(if chosen { 0x48484A } else { 0x2C2C2E }, 1.0);
-                        t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(9.0), radiusY: y(9.0) }, brush);
-                    }
-                    set(0xFFFFFF, if chosen { 1.0 } else { 0.55 });
-                    self.gfx.text(t, option, self.pill_font(), r, brush);
-                    if !chosen {
-                        hits.push((r, action));
-                    }
-                }
+                let paused = settings::PAUSED_HIDE.map(|(name, _)| name);
+                hits.extend(self.draw_choices(t, brush, top, "Paused music", "Back to the clock after", &paused, self.prefs.paused_hide, Action::PausedHide, 56.0, alpha, ox, w_box));
+                let at_edge = EDGES.iter().position(|(_, e, _)| *e == self.prefs.edge).unwrap_or(0);
+                hits.extend(self.draw_choices(t, brush, top + step, "Position", "Screen edge", &EDGES.map(|(name, ..)| name), at_edge, Action::Edge, 66.0, alpha, ox, w_box));
                 return hits;
             }
             TAB_MOTION => {
@@ -150,28 +137,11 @@ impl App {
                 let side = self.prefs.edge.sideways();
                 let top = SETTINGS_CONTENT;
                 self.draw_setting_row(t, brush, top, "Animation speed", "", false, alpha, ox, w_box);
-                let (name, _) = settings::SPEEDS[self.prefs.speed];
-                let (top, x_left, x_right) = if side { (top + SETTINGS_ROW, 0.0, w_box) } else { (top, w_box - 236.0, w_box - 6.0) };
-                let row = |x0: f32, x1: f32| rect(at(x0), y(top + 4.0), at(x1), y(top + SETTINGS_ROW - 8.0));
-                set(0x2C2C2E, 1.0);
-                t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row(x_left, x_right), radiusX: y(10.0), radiusY: y(10.0) }, brush);
-                set(0xFFFFFF, 1.0);
-                self.gfx.text(t, name, self.pill_font(), row(x_left + 30.0, x_right - 30.0), brush);
-                for (dir, x0, glyph) in [(-1i32, x_left, "‹"), (1, x_right - 30.0, "›")] {
-                    let r = row(x0, x0 + 30.0);
+                let step = |dir: i32| {
                     let next = self.prefs.speed as i32 + dir;
-                    let enabled = (0..settings::SPEEDS.len() as i32).contains(&next);
-                    let action = Action::Speed(next.max(0) as usize);
-                    if enabled && hovered(&action) {
-                        set(0x48484A, 1.0);
-                        t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(10.0), radiusY: y(10.0) }, brush);
-                    }
-                    set(0xFFFFFF, if enabled { 1.0 } else { 0.25 });
-                    self.gfx.text(t, glyph, &self.gfx.fonts.title, r, brush);
-                    if enabled {
-                        hits.push((r, action));
-                    }
-                }
+                    (0..settings::SPEEDS.len() as i32).contains(&next).then_some(Action::Speed(next as usize))
+                };
+                hits.extend(self.draw_stepper(t, brush, top, settings::SPEEDS[self.prefs.speed].0, [step(-1), step(1)], alpha, ox, w_box));
 
                 // Hover delay: a box you type seconds into, "s" after it.
                 let top = SETTINGS_CONTENT + SETTINGS_ROW + if side { SETTINGS_ROW } else { 0.0 };
@@ -197,26 +167,20 @@ impl App {
                 self.gfx.text(t, "s", &self.gfx.fonts.bubble_text, rect(at(w_box - 22.0), y(top), at(w_box), y(top + SETTINGS_ROW - 4.0)), brush);
                 hits.push((bx, action));
 
-                // Open on: Hover / Click / Both pills (on their own line on the side card).
+                // Open on: Hover / Click / Both, and Look: New / Classic.
                 let top = SETTINGS_CONTENT + 2.0 * SETTINGS_ROW + if side { SETTINGS_ROW } else { 0.0 };
-                self.draw_setting_row(t, brush, top, "Open on", "", false, alpha, ox, w_box);
-                let top = if side { top + SETTINGS_ROW } else { top };
-                let pill_w = if side { w_box / settings::OPEN_MODES.len() as f32 } else { 62.0 };
-                let x0 = w_box - if side { 0.0 } else { 6.0 } - pill_w * settings::OPEN_MODES.len() as f32;
-                for (k, option) in settings::OPEN_MODES.iter().enumerate() {
-                    let r = rect(at(x0 + k as f32 * pill_w + 2.0), y(top + 5.0), at(x0 + (k + 1) as f32 * pill_w - 2.0), y(top + SETTINGS_ROW - 9.0));
-                    let action = Action::OpenMode(k);
-                    let chosen = k == self.prefs.open_mode;
-                    if chosen || hovered(&action) {
-                        set(if chosen { 0x48484A } else { 0x2C2C2E }, 1.0);
-                        t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(9.0), radiusY: y(9.0) }, brush);
-                    }
-                    set(0xFFFFFF, if chosen { 1.0 } else { 0.55 });
-                    self.gfx.text(t, option, self.pill_font(), r, brush);
-                    if !chosen {
-                        hits.push((r, action));
-                    }
-                }
+                hits.extend(self.draw_choices(t, brush, top, "Open on", "", &settings::OPEN_MODES, self.prefs.open_mode, Action::OpenMode, 62.0, alpha, ox, w_box));
+                let top = top + SETTINGS_ROW * if side { 2.0 } else { 1.0 };
+                hits.extend(self.draw_choices(t, brush, top, "Look", "New and animated, or the original", &settings::LOOKS, self.prefs.classic as usize, Action::Look, 72.0, alpha, ox, w_box));
+                // Lyrics timing, for the player showing.
+                let top = top + SETTINGS_ROW * if side { 2.0 } else { 1.0 };
+                self.draw_setting_row(t, brush, top, "Lyrics timing", &format!("For {}, by ear", self.nudge_app()), false, alpha, ox, w_box);
+                let nudge = settings::nudge_text(self.prefs.nudge_for(self.nudge_app()));
+                hits.extend(self.draw_stepper(t, brush, top, &nudge, [Some(Action::LyricsNudge(-1)), Some(Action::LyricsNudge(1))], alpha, ox, w_box));
+                let top = top + SETTINGS_ROW * if side { 2.0 } else { 1.0 };
+                let (title, now, steps) = self.song_nudge();
+                self.draw_setting_row(t, brush, top, "This song's lyrics", &title, false, alpha, ox, w_box);
+                hits.extend(self.draw_stepper(t, brush, top, &now, steps, alpha, ox, w_box));
                 return hits;
             }
             TAB_PAGES => {}
@@ -233,6 +197,13 @@ impl App {
                     let line = format!("Version {ABOUT_VERSION} · Made by {ABOUT_AUTHOR}");
                     self.gfx.text(t, &line, &self.gfx.fonts.time, rect(at(0.0), y(top + 24.0), at(w_box), y(top + 40.0)), brush);
                 }
+                let (qx, qy) = if self.prefs.edge.sideways() { (0.0, top + 70.0) } else { (w_box - 128.0, top + 8.0) };
+                let (r, quit) = (rect(at(qx), y(qy), at(qx + 128.0), y(qy + 28.0)), Action::Quit);
+                set(look::mix(0x2C2C2E, DAY_RED, self.hot(&quit)), 1.0);
+                t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(14.0), radiusY: y(14.0) }, brush);
+                set(0xFFFFFF, 1.0);
+                self.gfx.text(t, "Quit OpenNotch", &self.gfx.fonts.ring_value, r, brush);
+                hits.push((r, quit));
                 return hits;
             }
         }
@@ -285,6 +256,7 @@ impl App {
                 Page::Music => "Shows while something is playing",
                 Page::Shelf => "Shows when it holds files",
                 Page::Claude => "Shows when Claude Code is signed in",
+                Page::Clipboard => "Shows once you copy something",
                 _ => "",
             };
             let name_w = self.gfx.measure(name, &self.gfx.fonts.pill) / s;
@@ -296,6 +268,76 @@ impl App {
             }
         }
 
+        hits
+    }
+
+    /// ‹ value › on a row's right (on its own line, full width, on the side card). An arrow
+    /// with nothing to do is dim.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_stepper(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, top: f32, value: &str, steps: [Option<Action>; 2], alpha: f32, ox: f32, w_box: f32) -> Vec<(D2D_RECT_F, Action)> {
+        let s = self.dpi_scale;
+        let set = |hex: u32, a: f32| {
+            self.brush.SetColor(&rgb(hex, 1.0));
+            self.brush.SetOpacity(a * alpha);
+        };
+        let side = self.prefs.edge.sideways();
+        let top = if side { top + SETTINGS_ROW } else { top };
+        let (x0, x1) = if side { (0.0, w_box) } else { (w_box - 236.0, w_box - 6.0) };
+        let row = |x0: f32, x1: f32| rect(ox + x0 * s, (top + 4.0) * s, ox + x1 * s, (top + SETTINGS_ROW - 8.0) * s);
+        let fill = |r: D2D_RECT_F, radius: f32| t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius * s, radiusY: radius * s }, brush);
+        let radius = 10.0;
+        set(0x2C2C2E, 1.0);
+        fill(row(x0, x1), radius);
+        set(0xFFFFFF, 1.0);
+        self.gfx.text(t, value, self.pill_font(), row(x0 + 30.0, x1 - 30.0), brush);
+        let mut hits = Vec::new();
+        for ((x, glyph), action) in [(x0, "‹"), (x1 - 30.0, "›")].into_iter().zip(steps) {
+            let r = row(x, x + 30.0);
+            let hot = action.as_ref().map_or(0.0, |a| self.hot(a));
+            if hot > 0.0 {
+                set(0x48484A, hot);
+                fill(r, radius);
+            }
+            set(0xFFFFFF, if action.is_some() { 1.0 } else { 0.25 });
+            self.gfx.text(t, glyph, &self.gfx.fonts.title, r, brush);
+            hits.extend(action.map(|a| (r, a)));
+        }
+        hits
+    }
+
+    /// A Settings row with a choice of pills on its right (on their own line, full width, on
+    /// the side card).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_choices(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, top: f32, label: &str, note: &str, options: &[&str], chosen: usize, action: fn(usize) -> Action, pill_w: f32, alpha: f32, ox: f32, w_box: f32) -> Vec<(D2D_RECT_F, Action)> {
+        let s = self.dpi_scale;
+        let set = |hex: u32, a: f32| {
+            self.brush.SetColor(&rgb(hex, 1.0));
+            self.brush.SetOpacity(a * alpha);
+        };
+        let side = self.prefs.edge.sideways();
+        self.draw_setting_row(t, brush, top, label, note, false, alpha, ox, w_box);
+        let top = if side { top + SETTINGS_ROW } else { top };
+        let (pill_w, right) = if side { (w_box / options.len() as f32, 0.0) } else { (pill_w, 6.0) };
+        let x0 = w_box - right - pill_w * options.len() as f32;
+        let (gap, radius) = (5.0, 9.0);
+        let pill = |k: f32| rect(ox + (x0 + k * pill_w + 2.0) * s, (top + gap) * s, ox + (x0 + (k + 1.0) * pill_w - 2.0) * s, (top + SETTINGS_ROW - 4.0 - gap) * s);
+        let fill = |k: f32| t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pill(k), radiusX: radius * s, radiusY: radius * s }, brush);
+        set(0x48484A, 1.0);
+        fill(chosen as f32);
+        let mut hits = Vec::new();
+        for (k, option) in options.iter().enumerate() {
+            let action = action(k);
+            let hot = if k == chosen { 0.0 } else { self.hot(&action) };
+            if hot > 0.0 {
+                set(0x2C2C2E, hot);
+                fill(k as f32);
+            }
+            set(0xFFFFFF, if k == chosen { 1.0 } else { 0.55 });
+            self.gfx.text(t, option, self.pill_font(), pill(k as f32), brush);
+            if k != chosen {
+                hits.push((pill(k as f32), action));
+            }
+        }
         hits
     }
 

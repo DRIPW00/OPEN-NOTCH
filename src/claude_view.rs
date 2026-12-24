@@ -114,7 +114,7 @@ impl App {
         self.gfx.text(t, &claude::ago_text(now, u.updated), &fonts.time_right, rect(at(w_box - 160.0), y(8.0), at(w_box - 6.0), y(28.0)), brush);
 
         let message = match u.state {
-            claude::State::NoLogin => Some("Sign in to Claude Code"),
+            claude::State::NoLogin => Some("Claude Code's sign-in has expired"),
             claude::State::Error => Some("Couldn't reach Claude"),
             claude::State::NoLimits => Some("No usage limits on this plan"),
             claude::State::Loading if u.session.is_none() => Some("Loading…"),
@@ -124,6 +124,11 @@ impl App {
         if u.session.is_none() && u.weekly.is_none() {
             self.brush.SetColor(&rgb(0x98989F, 1.0));
             self.gfx.text(t, message.unwrap_or("No usage yet"), &fonts.label_center, rect(at(0.0), y(78.0), at(w_box), y(98.0)), brush);
+            if u.state == claude::State::NoLogin {
+                self.brush.SetColor(&rgb(0x6E6E73, 1.0));
+                let how = if self.prefs.edge.sideways() { "Run claude in a terminal" } else { "Run claude in a terminal and sign in. The Claude app's own sign-in is separate." };
+                self.gfx.text(t, how, &fonts.small_center, rect(at(0.0), y(100.0), at(w_box), y(118.0)), brush);
+            }
             return Vec::new();
         }
         // Old numbers fade while the latest poll failed; the failure shows under the rings.
@@ -134,11 +139,15 @@ impl App {
         for (i, (label, window, len)) in windows.into_iter().enumerate() {
             let x = col_w * (i as f32 + 0.5);
             let pace = window.and_then(|(used, reset)| claude::pace(used, reset, len, now));
+            self.stagger(t, 1 + 2 * i);
+            let shown = window.map(|(used, _)| self.fx_fill(look::fx_id(("claude", i)), used));
+            let hot = self.over(("claude", i), &rect(at(x - col_w / 2.0), y(34.0), at(x + col_w / 2.0), y(176.0)));
+            let (r, width) = (r + 2.0 * hot, width + 2.0 * hot);
             self.brush.SetOpacity(alpha * fade);
             self.brush.SetColor(&rgb(0x2C2C2E, 1.0));
             t.DrawEllipse(&D2D1_ELLIPSE { point: point(x, ring_cy), radiusX: y(r), radiusY: y(r) }, brush, y(width), None);
             self.brush.SetColor(&rgb(CLAUDE_ORANGE, 1.0));
-            if let Some((used, _)) = window {
+            if let Some(used) = shown {
                 self.gfx.arc(t, at(x), y(ring_cy), y(r), y(width), used, brush);
             }
             // Pace marker: a white tick across the ring at how much of the window has passed.
@@ -150,8 +159,9 @@ impl App {
                 t.DrawLine(point(x + c * r0, ring_cy + sn * r0), point(x + c * r1, ring_cy + sn * r1), brush, y(2.5), None);
             }
             self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
-            let text = window.map_or("–".to_string(), |(v, _)| format!("{}%", (v * 100.0).round() as u32));
+            let text = shown.map_or("–".to_string(), |v| format!("{}%", (v * 100.0).round() as u32));
             self.gfx.text(t, &text, &fonts.ring_big, rect(at(x - r), y(ring_cy - 14.0), at(x + r), y(ring_cy + 14.0)), brush);
+            self.stagger(t, 2 + 2 * i);
             self.brush.SetOpacity(alpha);
             self.gfx.text(t, label, &fonts.label_center, rect(at(x - col_w / 2.0), y(132.0), at(x + col_w / 2.0), y(146.0)), brush);
             let row = |top: f32| rect(at(x - col_w / 2.0 + 4.0), y(top), at(x + col_w / 2.0 - 4.0), y(top + 15.0));

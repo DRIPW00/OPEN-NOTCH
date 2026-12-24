@@ -28,7 +28,7 @@ impl App {
         // nothing shows past its round corners or curves while it morphs.
         let mask: ID2D1Geometry = notch.clone().into();
         let layer = D2D1_LAYER_PARAMETERS {
-            contentBounds: rect(-1.0e6, -1.0e6, 1.0e6, 1.0e6),
+            contentBounds: self.shape_bounds(),
             geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: self.prefs.edge.shape_transform(canvas_w, canvas_h),
@@ -52,15 +52,20 @@ impl App {
         self.layout = (self.width.value.max(1.0), self.height.value.max(1.0));
         self.view = self.view_for(self.layout);
         t.SetTransform(&self.view);
+        self.draw_glide(&t, &brush, open_alpha);
         if closed_alpha > 0.0 {
             self.draw_closed(&t, &brush, closed_alpha);
         }
         if open_alpha > 0.0 {
             self.draw_pages(&t, &brush, open_alpha);
         }
+        if let Some(k) = self.hero() {
+            self.draw_hero(&t, &brush, k);
+        }
         if drop > 0.01 {
             self.draw_drop_zone(&t, &brush, drop);
         }
+        self.draw_rim(&t, &notch, open_alpha);
         t.PopLayer();
         t.SetTransform(&self.view);
 
@@ -81,6 +86,9 @@ impl App {
             }
             return Err(error);
         }
+
+        self.aim_glide();
+        self.fx_wake();
 
         // Hand the finished bitmap to Windows.
         let size = SIZE { cx: self.px_w, cy: self.px_h };
@@ -104,11 +112,21 @@ impl App {
         )
     }
 
-    /// Build the notch outline at its current size:
-    ///
-    ///  ‾‾\              /‾‾   <- shoulders curve out into the top edge of the screen
-    ///     |            |
-    ///      \__________/       <- rounded bottom corners
+    /// The box around the notch's shape, in window pixels: the only part of the canvas the
+    /// content layer has to cover.
+    fn shape_bounds(&self) -> D2D_RECT_F {
+        let (along, depth) = self.shape_size(self.width.value, self.height.value);
+        let half = along / 2.0 + self.shoulder() * self.dpi_scale + 2.0;
+        let (w, h) = (self.px_w as f32, self.px_h as f32);
+        let depth = depth + 2.0;
+        match self.prefs.edge {
+            Edge::Top => rect(w / 2.0 - half, 0.0, w / 2.0 + half, depth),
+            Edge::Bottom => rect(w / 2.0 - half, h - depth, w / 2.0 + half, h),
+            Edge::Left => rect(0.0, h / 2.0 - half, depth, h / 2.0 + half),
+            Edge::Right => rect(w - depth, h / 2.0 - half, w, h / 2.0 + half),
+        }
+    }
+
     /// The notch's bottom corner radius in pixels: grows as the notch opens.
     pub(crate) fn corner_radius(&self) -> f32 {
         let s = self.dpi_scale;
@@ -118,6 +136,12 @@ impl App {
         ((MIN_CORNER + (MAX_CORNER - MIN_CORNER) * t) * s).min((h - shoulder).max(0.0)).min(w / 2.0)
     }
 
+    /// Build the notch outline at its current size:
+    ///
+    ///  ‾‾\              /‾‾   <- shoulders curve out into the top edge of the screen
+    ///     |            |
+    ///      \__________/       <- rounded bottom corners
+    ///
     /// Built hanging from the top of an (along × depth) canvas; edge.rs turns it into place.
     pub(crate) unsafe fn notch_geometry(&self) -> Result<ID2D1PathGeometry> {
         let s = self.dpi_scale;

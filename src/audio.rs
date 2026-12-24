@@ -50,6 +50,17 @@ pub struct State {
     pub inputs: Vec<Device>,
     pub default_output: Option<String>,
     pub default_input: Option<String>,
+    pub mic_muted: bool,
+    /// Apps with sound open, by name (filled by `read_apps`).
+    pub apps: Vec<AppVolume>,
+}
+
+/// One app's own volume (0–1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppVolume {
+    pub pid: u32,
+    pub name: String,
+    pub volume: f32,
 }
 
 impl State {
@@ -70,6 +81,9 @@ impl State {
 enum Command {
     SetVolume(f32),
     ToggleMute,
+    ToggleMic,
+    ReadApps,
+    SetApp(u32, f32),
     /// Make this device the default (for every kind of use: media, calls, system sounds).
     SetDefault(String),
     /// Devices or the default device changed: re-read everything.
@@ -113,6 +127,24 @@ impl Audio {
             s.muted = !s.muted;
         }
         let _ = self.commands.send(Command::ToggleMute);
+    }
+
+    pub fn toggle_mic(&self) {
+        let _ = self.commands.send(Command::ToggleMic);
+    }
+
+    /// Re-read everything (the microphone's mute has no change signal of its own here).
+    pub fn reload(&self) {
+        let _ = self.commands.send(Command::Reload);
+    }
+
+    /// Fill `State::apps`.
+    pub fn read_apps(&self) {
+        let _ = self.commands.send(Command::ReadApps);
+    }
+
+    pub fn set_app(&self, pid: u32, volume: f32) {
+        let _ = self.commands.send(Command::SetApp(pid, volume.clamp(0.0, 1.0)));
     }
 
     pub fn set_default(&self, id: &str, input: bool) {
@@ -223,17 +255,18 @@ unsafe fn run(state: Arc<Mutex<State>>, commands: Receiver<Command>, reload: Sen
         while let Ok(next) = commands.try_recv() {
             match (&command, &next) {
                 (Command::SetVolume(_), Command::SetVolume(_)) => command = next,
+                (Command::SetApp(a, _), Command::SetApp(b, _)) if a == b => command = next,
                 (Command::Reload, Command::Reload) => {}
                 _ => {
-                    handle(command, &mut endpoint, &mut bind);
+                    handle(command, &devices, &state, notify, &mut endpoint, &mut bind);
                     command = next;
                 }
             }
         }
-        handle(command, &mut endpoint, &mut bind);
+        handle(command, &devices, &state, notify, &mut endpoint, &mut bind);
     }
 
-    unsafe fn handle(command: Command, endpoint: &mut Option<IAudioEndpointVolume>, bind: &mut impl FnMut(&mut Option<IAudioEndpointVolume>)) {
+    unsafe fn handle(command: Command, devices: &IMMDeviceEnumerator, state: &Arc<Mutex<State>>, notify: isize, endpoint: &mut Option<IAudioEndpointVolume>, bind: &mut impl FnMut(&mut Option<IAudioEndpointVolume>)) {
         match command {
             Command::SetVolume(v) => {
                 if let Some(e) = endpoint.as_ref() {
@@ -255,8 +288,62 @@ unsafe fn run(state: Arc<Mutex<State>>, commands: Receiver<Command>, reload: Sen
                 // Windows confirms through OnDefaultDeviceChanged → Reload.
             }
             Command::Reload => bind(endpoint),
+            Command::ToggleMic => {
+                if let Some(mic) = mic(devices) {
+                    let muted = mic.GetMute().is_ok_and(|m| m.as_bool());
+                    let _ = mic.SetMute(!muted, &OUR_CHANGE);
+                    if let Ok(mut s) = state.lock() {
+                        s.mic_muted = !muted;
+                    }
+                    post(notify, false);
+                }
+            }
+            Command::ReadApps => {
+                let mut apps: Vec<AppVolume> = Vec::new();
+                for (pid, volume) in app_sessions(devices) {
+                    // One row per app, however many sounds it has open.
+                    let name = if pid == 0 { "System sounds".to_string() } else { crate::privacy::name_of(pid) };
+                    if !apps.iter().any(|a| a.name == name) {
+                        apps.push(AppVolume { pid, name, volume: volume.GetMasterVolume().unwrap_or(1.0) });
+                    }
+                }
+                apps.sort_by_key(|a| (a.pid == 0, a.name.to_lowercase()));
+                if let Ok(mut s) = state.lock() {
+                    s.apps = apps;
+                }
+                post(notify, false);
+            }
+            Command::SetApp(pid, v) => {
+                let name = |pid| if pid == 0 { String::new() } else { crate::privacy::name_of(pid) };
+                let wanted = name(pid);
+                for (_, volume) in app_sessions(devices).into_iter().filter(|(p, _)| *p == pid || (pid != 0 && name(*p) == wanted)) {
+                    let _ = volume.SetMasterVolume(v, &OUR_CHANGE);
+                }
+            }
         }
     }
+}
+
+/// The default microphone's volume control.
+unsafe fn mic(devices: &IMMDeviceEnumerator) -> Option<IAudioEndpointVolume> {
+    devices.GetDefaultAudioEndpoint(eCapture, eConsole).and_then(|d| d.Activate(CLSCTX_ALL, None)).ok()
+}
+
+/// Every app sound open on the default output: its process and volume (0 = Windows' sounds).
+unsafe fn app_sessions(devices: &IMMDeviceEnumerator) -> Vec<(u32, ISimpleAudioVolume)> {
+    let sessions = devices
+        .GetDefaultAudioEndpoint(eRender, eConsole)
+        .and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None))
+        .and_then(|m| m.GetSessionEnumerator());
+    let Ok(sessions) = sessions else { return Vec::new() };
+    (0..sessions.GetCount().unwrap_or(0))
+        .filter_map(|i| {
+            let control: IAudioSessionControl2 = sessions.GetSession(i).ok()?.cast().ok()?;
+            let expired = control.GetState().is_ok_and(|s| s == AudioSessionStateExpired);
+            let pid = if control.IsSystemSoundsSession() == S_OK { 0 } else { control.GetProcessId().ok()? };
+            (!expired).then_some((pid, control.cast().ok()?))
+        })
+        .collect()
 }
 
 /// Re-read volume, mute, both device lists and the defaults.
@@ -267,6 +354,7 @@ unsafe fn read_all(devices: &IMMDeviceEnumerator, endpoint: Option<&IAudioEndpoi
     let (default_output, default_input) = (default_id(eRender), default_id(eCapture));
     let volume = endpoint.and_then(|e| e.GetMasterVolumeLevelScalar().ok());
     let muted = endpoint.and_then(|e| e.GetMute().ok()).map(|m| m.as_bool());
+    let mic_muted = mic(devices).and_then(|m| m.GetMute().ok()).is_some_and(|m| m.as_bool());
     if let Ok(mut s) = state.lock() {
         s.outputs = outputs;
         s.inputs = inputs;
@@ -274,6 +362,7 @@ unsafe fn read_all(devices: &IMMDeviceEnumerator, endpoint: Option<&IAudioEndpoi
         s.default_input = default_input;
         s.volume = volume.unwrap_or(0.0);
         s.muted = muted.unwrap_or(false);
+        s.mic_muted = mic_muted;
     }
 }
 

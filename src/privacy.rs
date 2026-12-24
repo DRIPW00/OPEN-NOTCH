@@ -146,6 +146,18 @@ impl Names {
     }
 }
 
+/// A running process's exe file name, in lower case.
+pub fn exe_of(pid: u32) -> Option<String> {
+    // SAFETY: a read-only process query.
+    unsafe { process_path(pid) }.and_then(|p| p.rsplit('\\').next().map(str::to_lowercase))
+}
+
+/// A running process's app name, e.g. "Discord".
+pub fn name_of(pid: u32) -> String {
+    // SAFETY: read-only process queries.
+    unsafe { app_name(pid, process_path(pid).as_deref()) }
+}
+
 unsafe fn app_name(pid: u32, path: Option<&str>) -> String {
     if pid == 0 {
         return "Windows".into();
@@ -158,7 +170,7 @@ unsafe fn app_name(pid: u32, path: Option<&str>) -> String {
     file_description(path).filter(|d| !d.trim().is_empty()).unwrap_or(stem)
 }
 
-unsafe fn process_path(pid: u32) -> Option<String> {
+pub(crate) unsafe fn process_path(pid: u32) -> Option<String> {
     let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
     let mut buffer = [0u16; 1024];
     let mut len = buffer.len() as u32;
@@ -169,7 +181,7 @@ unsafe fn process_path(pid: u32) -> Option<String> {
 }
 
 /// The "File description" from an .exe's version info, e.g. "Discord".
-unsafe fn file_description(path: &str) -> Option<String> {
+pub(crate) unsafe fn file_description(path: &str) -> Option<String> {
     let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
     let path = PCWSTR(wide.as_ptr());
     let size = GetFileVersionInfoSizeW(path, None);

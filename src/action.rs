@@ -1,0 +1,141 @@
+//! Everything clickable (or hoverable) on the open card. `input.rs` carries them out.
+
+use super::Page;
+
+/// Something clickable in the open card.
+#[derive(Clone, PartialEq)]
+pub(crate) enum Action {
+    Tab(String),
+    Previous,
+    PlayPause,
+    Next,
+    Shuffle,
+    Repeat,
+    Seek { x0: f32, x1: f32 },
+    /// Hovering the camera (privacy::CAMERA) or mic (privacy::MIC) indicator: show who's using it.
+    Privacy(u8),
+    /// The click strips at the card's left / right edges.
+    PagePrev,
+    PageNext,
+    /// A page dot: go to that page.
+    PageDot(usize),
+    /// Controls page: the sliders (press and drag), mute, the device pickers and their rows.
+    /// A slider from x0 to x1 (left → right; bottom → top when `vertical`).
+    Volume { x0: f32, x1: f32, vertical: bool },
+    Brightness { x0: f32, x1: f32, vertical: bool },
+    Mute,
+    Picker { input: bool },
+    Device { id: String, input: bool },
+    /// Network page: open/close the Wi-Fi (bt = false) or Bluetooth list; rescan; pick one.
+    NetList { bt: bool },
+    WifiRefresh,
+    Wifi(String),
+    /// By its address: two can have the same name.
+    Bt(u64),
+    /// The on/off switch on the Wi-Fi (bt = false) or Bluetooth tile.
+    Radio { bt: bool },
+    /// The pin in the card's top-right corner: keeps the notch open.
+    Pin,
+    /// Shelf page: a file tile (press and drag it out), its remove button, "Clear all".
+    ShelfItem(usize),
+    ShelfRemove(usize),
+    ShelfClear,
+    /// Wi-Fi password row: the text field, show/hide, Join.
+    PwField,
+    PwShow,
+    PwJoin,
+    /// The gear on Home (opens Settings) and Settings' Done button.
+    OpenSettings,
+    CloseSettings,
+    SettingsTab(usize),
+    Startup,
+    AlwaysShow,
+    /// Settings > General > Replace Windows pop-ups.
+    ReplaceFlyouts,
+    Lyrics,
+    MusicFull,
+    /// Settings > General > Redesigned desktop, Start before other apps; About > Quit.
+    Redesign,
+    /// Settings > Bar: show or hide something in the top bar.
+    InBar(crate::settings::BarItem),
+    /// Settings > Top bar, Dock: they hide until the pointer comes to their edge.
+    BarHides,
+    DockHides,
+    /// Settings > Dock: it follows Windhawk's taskbar mods.
+    Windhawk,
+    StartFirst,
+    Quit,
+    /// Home: open or close the month calendar; step its month.
+    CalToggle,
+    CalMonth(i32),
+    /// Back to this month; pick a day (year, month, day).
+    CalToday,
+    CalDay(i32, i32, i32),
+    /// Home's clock: the next thing to show under it.
+    Fact,
+    /// Music's waveform: the next style.
+    EqStyle,
+    /// Clipboard page: copy a row again, forget it, forget them all.
+    Clip(usize),
+    ClipRemove(usize),
+    ClipClear,
+    /// Controls' quick row (quick.rs), and an app's volume slider in its list.
+    Mixer,
+    MicMute,
+    Awake,
+    Dark,
+    Lock,
+    ScreenOff,
+    Screenshot,
+    ShowDesktop,
+    AppVolume { pid: u32, x0: f32, x1: f32 },
+    /// Lyrics a tenth of a second sooner (+1) or later (-1).
+    LyricsNudge(i32),
+    /// The same for the song showing.
+    SongNudge(i32),
+    /// Go to a lyric line (its start, ms); show more lines, or fewer.
+    LyricSeek(u32),
+    LyricsMore,
+    /// Settings > Motion > Look: index into LOOKS.
+    Look(usize),
+    /// Settings > Motion > Animation speed option.
+    Speed(usize),
+    /// Settings > General > Paused music option (index into PAUSED_HIDE).
+    PausedHide(usize),
+    /// Settings > Motion > Hover delay box (click to type in it).
+    DelayBox,
+    /// Settings > Motion > Open on: Hover / Click / Both.
+    OpenMode(usize),
+    /// Settings > General > Position: index into EDGES.
+    Edge(usize),
+    /// Settings: a page's show/hide switch, and its drag handle (press and drag to reorder).
+    TabToggle(Page),
+    TabGrip(usize),
+}
+
+impl Action {
+    /// The gliding highlight stops here. Sliders, page arrows and lines of lyrics have their own.
+    pub(crate) fn glides(&self) -> bool {
+        !matches!(self, Action::Privacy(_) | Action::Tab(_) | Action::PagePrev | Action::PageNext | Action::PageDot(_) | Action::Seek { .. } | Action::Volume { .. } | Action::Brightness { .. } | Action::AppVolume { .. } | Action::LyricSeek(_) | Action::ShelfItem(_) | Action::ShelfRemove(_) | Action::EqStyle | Action::Fact)
+    }
+
+    /// What a click does that went down on `pressed` and came up here: nothing if that was
+    /// something else. The seek bar and the lyrics can move in between: it counts as the same bar,
+    /// and as the line it went down on.
+    pub(crate) fn clicked(self, pressed: Option<Action>) -> Option<Action> {
+        match (pressed?, self) {
+            (Action::Seek { .. }, here @ Action::Seek { .. }) => Some(here),
+            (line @ Action::LyricSeek(_), Action::LyricSeek(_)) => Some(line),
+            (pressed, here) => (pressed == here).then_some(here),
+        }
+    }
+
+    /// Buttons you can click (hand cursor); the privacy indicators are hover-only.
+    pub(crate) fn clickable(&self) -> bool {
+        !matches!(self, Action::Privacy(_))
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/action.rs"]
+mod tests;

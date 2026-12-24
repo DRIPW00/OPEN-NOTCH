@@ -8,6 +8,18 @@ pub struct SpringConfig {
     pub damping_fraction: f32,
 }
 
+// The new look, the bar, the dock, Start and Settings move with these four and no others, so what
+// happens at once also ends at once.
+/// Something comes: the notch opens; Start, a menu or a pop-up takes shape; a hidden bar slides in.
+pub const APPEAR: SpringConfig = SpringConfig { response: 0.38, damping_fraction: 0.82 };
+/// It goes again, quicker.
+pub const VANISH: SpringConfig = SpringConfig { response: 0.26, damping_fraction: 1.0 };
+/// Something goes from one place to another: a highlight, an icon, a switch.
+pub const MOVE: SpringConfig = SpringConfig { response: 0.3, damping_fraction: 0.9 };
+/// Something lights up or changes colour in place.
+pub const TOUCH: SpringConfig = SpringConfig { response: 0.24, damping_fraction: 1.0 };
+
+// Classic's, as they always were.
 /// Opening: quick, with a small overshoot.
 pub const EXPAND: SpringConfig = SpringConfig { response: 0.42, damping_fraction: 0.74 };
 /// Closing: a touch faster, and settles without wobbling.
@@ -83,11 +95,13 @@ pub struct Ease {
     elapsed: f32,
     duration: f32,
     ease_in: bool,
+    /// Moving as a spring instead (`glide`).
+    spring: Option<Spring>,
 }
 
 impl Ease {
     pub fn new(value: f32) -> Self {
-        Self { value, target: value, from: value, elapsed: 0.0, duration: 0.0, ease_in: true }
+        Self { value, target: value, from: value, elapsed: 0.0, duration: 0.0, ease_in: true, spring: None }
     }
 
     /// Slide to `target`; longer distances (wrapping around) take a little longer.
@@ -101,7 +115,25 @@ impl Ease {
         self.ease_in = !moving;
     }
 
+    /// Slide to `target` on a spring without bounce. Sent on mid-way it keeps its speed, so
+    /// several in a row are one smooth motion.
+    pub fn glide(&mut self, target: f32) {
+        // Springs settle at 0.02: pages are kept x100.
+        let spring = self.spring.get_or_insert_with(|| Spring::new(self.value * 100.0));
+        spring.set_target(target * 100.0, SpringConfig { response: 0.42, damping_fraction: 1.0 });
+        self.target = target;
+    }
+
     pub fn step(&mut self, dt: f32) {
+        if let Some(spring) = &mut self.spring {
+            spring.step(dt);
+            self.value = spring.value / 100.0;
+            if spring.is_settled() {
+                (self.value, self.spring) = (self.target, None);
+                (self.elapsed, self.duration) = (0.0, 0.0);
+            }
+            return;
+        }
         if self.is_settled() {
             self.value = self.target;
             return;
@@ -118,7 +150,7 @@ impl Ease {
     }
 
     pub fn is_settled(&self) -> bool {
-        self.elapsed >= self.duration || (self.value - self.target).abs() < 0.0005 && self.duration == 0.0
+        self.spring.is_none() && (self.elapsed >= self.duration || (self.value - self.target).abs() < 0.0005 && self.duration == 0.0)
     }
 }
 

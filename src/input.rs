@@ -8,6 +8,7 @@ impl App {
     }
 
     pub(crate) unsafe fn on_mouse_move(&mut self, x: f32, y: f32) {
+        self.set_pointer(Some((x, y)));
         let action = self.action_at(x, y);
         if action != self.hover_action {
             self.set_hover_action(action);
@@ -18,10 +19,18 @@ impl App {
     }
 
     pub(crate) unsafe fn on_click(&mut self, x: f32, y: f32) {
-        let Some(action) = self.action_at(x, y).filter(Action::clickable) else { return };
+        let pressed = self.pressed.take();
+        if let Some(action) = self.action_at(x, y).filter(Action::clickable).and_then(|a| a.clicked(pressed)) {
+            self.act(action, x);
+        }
+    }
+
+    /// Do what a button stands for, in the notch or in Settings. `x`: where in the notch.
+    pub(crate) unsafe fn act(&mut self, action: Action, x: f32) {
         match action {
             Action::PagePrev => return self.step_page(-1),
             Action::PageNext => return self.step_page(1),
+            Action::PageDot(i) => return self.switch_page(i),
             Action::Mute => {
                 self.audio.toggle_mute();
                 self.sound.muted = !self.sound.muted;
@@ -52,18 +61,12 @@ impl App {
                 self.pinned = !self.pinned;
                 return self.redraw();
             }
-            Action::OpenSettings => {
-                self.close_password();
-                self.picker = None;
-                self.net_list = None;
-                self.in_settings = true;
-                self.settings_tab = TAB_GENERAL;
-                self.startup = startup::enabled();
-                self.update_stats_wanted();
-                self.sync_rows(true);
-                self.set_hover_action(None);
-                return self.set_expanded(true);
+            Action::OpenSettings if self.fancy() => {
+                self.pinned = false;
+                self.close_card();
+                return self.toggle_prefs();
             }
+            Action::OpenSettings => return self.show_settings(),
             Action::CloseSettings => {
                 self.in_settings = false;
                 self.page = 0;
@@ -73,6 +76,10 @@ impl App {
                 return self.set_expanded(true);
             }
             Action::TabToggle(page) => {
+                if page == Page::Clipboard && !self.prefs.hidden.contains(&page) {
+                    let _ = KillTimer(Some(self.hwnd), clip::CLIP_TIMER);
+                    self.drop_clips(None); // switched off: nothing is kept either
+                }
                 self.prefs.toggle(page);
                 self.prefs.save();
                 return self.redraw();
@@ -87,6 +94,49 @@ impl App {
             }
             Action::Startup => {
                 self.startup = startup::set(!self.startup);
+                self.first = startup::first();
+                return self.redraw();
+            }
+            Action::StartFirst => {
+                self.first = startup::set_first(!self.first);
+                self.startup = startup::enabled();
+                return self.redraw();
+            }
+            Action::Redesign => {
+                self.prefs.redesigned = !self.prefs.redesigned;
+                self.prefs.save();
+                return self.update_desk();
+            }
+            Action::InBar(item) => {
+                self.prefs.toggle_bar(item);
+                self.prefs.save();
+                self.refresh_bar();
+                return self.redraw();
+            }
+            Action::Windhawk => {
+                self.prefs.windhawk = !self.prefs.windhawk;
+                self.prefs.save();
+                self.follow_mods();
+                return self.redraw();
+            }
+            Action::BarHides => {
+                self.prefs.bar_hides = !self.prefs.bar_hides;
+                self.prefs.save();
+                return self.update_hiding();
+            }
+            Action::DockHides => {
+                self.prefs.dock_hides = !self.prefs.dock_hides;
+                self.prefs.save();
+                return self.update_hiding();
+            }
+            Action::Quit => return PostQuitMessage(0),
+            Action::EqStyle => {
+                self.prefs.eq = (self.prefs.eq + 1) % settings::EQ_STYLES;
+                self.prefs.save();
+                return self.redraw();
+            }
+            Action::Fact => {
+                self.fact = (self.fact + 1) % calendar::FACTS;
                 return self.redraw();
             }
             Action::ReplaceFlyouts => {
@@ -97,6 +147,7 @@ impl App {
             }
             Action::Lyrics => {
                 self.prefs.lyrics = !self.prefs.lyrics;
+                self.update_ear();
                 self.prefs.save();
                 self.update_lyrics();
                 return self.redraw();
@@ -107,6 +158,52 @@ impl App {
                 self.set_bar_mode(self.covered && !self.hovered);
                 self.check_covered();
                 return self.redraw();
+            }
+            Action::Clip(i) => return self.copy_clip(i),
+            Action::ClipRemove(i) => return self.drop_clips(Some(i)),
+            Action::ClipClear => return self.drop_clips(None),
+            Action::Mixer | Action::MicMute | Action::Awake | Action::Dark | Action::Lock | Action::ScreenOff | Action::Screenshot | Action::ShowDesktop => return self.on_quick(&action),
+            Action::LyricsMore => {
+                self.lyrics_tall = !self.lyrics_tall;
+                return self.set_expanded(true);
+            }
+            Action::SongNudge(by) => {
+                if let Some(song) = self.current().map(settings::song_code) {
+                    self.prefs.nudge_song(&song, by);
+                    self.prefs.save();
+                }
+                return self.redraw();
+            }
+            Action::LyricsNudge(by) => {
+                let app = self.nudge_app().to_string();
+                self.prefs.nudge(&app, by);
+                self.prefs.save();
+                return self.redraw();
+            }
+            Action::CalToggle => {
+                self.cal = if self.cal.is_some() { None } else { Some(0) };
+                self.fx_enter(false);
+                return self.set_expanded(true);
+            }
+            Action::CalMonth(by) => {
+                self.cal = self.cal.map(|m| m + by);
+                return self.redraw();
+            }
+            Action::CalToday => {
+                (self.cal, self.cal_day) = (Some(0), None);
+                return self.redraw();
+            }
+            Action::CalDay(y, m, d) => {
+                let day = Some((y, m, d));
+                self.cal_day = if self.cal_day == day { None } else { day };
+                return self.redraw();
+            }
+            Action::Look(k) => {
+                self.prefs.classic = k == 1;
+                self.prefs.save();
+                self.shadow_key = (-1, -1);
+                self.fx_enter(false);
+                return self.set_expanded(self.hovered);
             }
             Action::AlwaysShow => {
                 self.prefs.always_show = !self.prefs.always_show;
@@ -213,8 +310,8 @@ impl App {
             }
             // Tiles are dragged (see on_press / WM_MOUSEMOVE), not clicked.
             Action::ShelfItem(_) => return,
-            Action::Bt(name) => {
-                let Some(device) = self.bt_state.devices.iter().find(|d| d.name == name).cloned() else { return };
+            Action::Bt(address) => {
+                let Some(device) = self.bt_state.devices.iter().find(|d| d.address == address).cloned() else { return };
                 if self.bt_state.busy.is_some() {
                     return;
                 }
@@ -227,8 +324,9 @@ impl App {
                 return;
             }
             // Sliders act on press (see on_press), not on release.
-            Action::Volume { .. } | Action::Brightness { .. } => return,
-            _ => {}
+            Action::Volume { .. } | Action::Brightness { .. } | Action::AppVolume { .. } => return,
+            // For the player showing, below.
+            Action::Tab(_) | Action::PlayPause | Action::Next | Action::Previous | Action::Shuffle | Action::Repeat | Action::Seek { .. } | Action::LyricSeek(_) | Action::Privacy(_) => {}
         }
         let Some(id) = self.selected.clone() else { return };
         match action {
@@ -246,6 +344,7 @@ impl App {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
                     s.position = s.position_now();
                     s.sampled_at = Instant::now();
+                    s.blend = 0.0;
                     s.status = if s.status == Status::Playing { Status::Paused } else { Status::Playing };
                 }
                 self.media.send(Command::TogglePlayPause(id));
@@ -254,52 +353,39 @@ impl App {
             Action::Previous => self.media.send(Command::Previous(id)),
             Action::Shuffle => self.media.send(Command::ToggleShuffle(id)),
             Action::Repeat => self.media.send(Command::CycleRepeat(id)),
-            Action::Privacy(_)
-            | Action::PagePrev
-            | Action::PageNext
-            | Action::Mute
-            | Action::Picker { .. }
-            | Action::Device { .. }
-            | Action::Volume { .. }
-            | Action::Brightness { .. }
-            | Action::NetList { .. }
-            | Action::WifiRefresh
-            | Action::Wifi(_)
-            | Action::Bt(_)
-            | Action::Radio { .. }
-            | Action::Pin
-            | Action::ShelfItem(_)
-            | Action::ShelfRemove(_)
-            | Action::ShelfClear
-            | Action::PwField
-            | Action::PwShow
-            | Action::PwJoin
-            | Action::OpenSettings
-            | Action::CloseSettings
-            | Action::TabToggle(_)
-            | Action::TabGrip(_)
-            | Action::SettingsTab(_)
-            | Action::Startup
-            | Action::AlwaysShow
-            | Action::MusicFull
-            | Action::ReplaceFlyouts
-            | Action::Lyrics
-            | Action::Speed(_)
-            | Action::PausedHide(_)
-            | Action::OpenMode(_)
-            | Action::Edge(_)
-            | Action::DelayBox => {}
-            Action::Seek { x0, x1 } => {
+            Action::Seek { .. } | Action::LyricSeek(_) => {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
-                    let target = (((x - x0) / (x1 - x0)).clamp(0.0, 1.0) as f64) * s.duration;
+                    let target = match action {
+                        Action::LyricSeek(ms) => (ms as f64 / 1000.0 - self.prefs.lyrics_shift(s)).max(0.0),
+                        Action::Seek { x0, x1 } => (((x - x0) / (x1 - x0)).clamp(0.0, 1.0) as f64) * s.duration,
+                        _ => return,
+                    };
                     s.position = target;
                     s.sampled_at = Instant::now();
+                    s.blend = 0.0;
+                    self.sought = Some((id.clone(), s.title.clone(), target, s.sampled_at));
                     self.media.send(Command::Seek(id, target));
                 }
             }
+            _ => {}
         }
         self.update_ticker();
         let _ = self.render();
+    }
+
+    /// Settings, on its first tab, in the open card.
+    pub(crate) unsafe fn show_settings(&mut self) {
+        self.close_password();
+        self.picker = None;
+        self.net_list = None;
+        self.in_settings = true;
+        self.settings_tab = TAB_GENERAL;
+        self.startup = startup::enabled();
+        self.first = startup::first();
+        self.update_stats_wanted();
+        self.sync_rows(true);
+        self.set_hover_action(None);
+        self.set_expanded(true);
     }
 
     pub(crate) unsafe fn redraw(&mut self) {
@@ -311,10 +397,12 @@ impl App {
     /// Mouse button down: start dragging a slider.
     pub(crate) unsafe fn on_press(&mut self, x: f32, y: f32) {
         let action = self.action_at(x, y);
+        self.pressed = action.clone();
         if self.delay_edit.is_some() && action != Some(Action::DelayBox) {
             self.end_delay_edit(true); // clicked elsewhere: keep what was typed
         }
         let Some(action) = action else { return };
+        self.fx_press(Some(action.clone()));
         if let Action::ShelfItem(i) = action {
             self.shelf_press = Some((i, x, y));
             return;
@@ -327,7 +415,7 @@ impl App {
             SetCapture(self.hwnd);
             return self.redraw();
         }
-        if matches!(action, Action::Volume { .. } | Action::Brightness { .. }) {
+        if matches!(action, Action::Volume { .. } | Action::Brightness { .. } | Action::AppVolume { .. }) {
             self.dragging = Some(action);
             SetCapture(self.hwnd);
             self.drag_to(x, y);
@@ -343,6 +431,13 @@ impl App {
                 self.sound.volume = v;
                 if v > 0.0 {
                     self.sound.muted = false;
+                }
+            }
+            Some(Action::AppVolume { pid, x0, x1 }) => {
+                let v = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                self.audio.set_app(pid, v);
+                if let Some(app) = self.sound.apps.iter_mut().find(|a| a.pid == pid) {
+                    app.volume = v;
                 }
             }
             Some(Action::Brightness { x0, x1, vertical }) => {
@@ -426,13 +521,7 @@ impl App {
         if self.tracking {
             return;
         }
-        let mut tme = TRACKMOUSEEVENT {
-            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: TME_LEAVE,
-            hwndTrack: self.hwnd,
-            dwHoverTime: 0,
-        };
-        let _ = TrackMouseEvent(&mut tme);
+        dock_view::watch_leave(self.hwnd);
         self.tracking = true;
     }
 
@@ -443,13 +532,26 @@ impl App {
         self.hide_hud();
         self.page = self.pages().iter().position(|p| *p == self.prefs.last).unwrap_or(0);
         self.page_pos = Ease::new(self.page as f32);
-        if self.page_kind() == Page::Network {
-            self.wifi.refresh_list();
-            self.bt.refresh();
-        }
+        self.page_opened();
         self.wheel = 0;
+        self.fx_enter(true);
         self.set_expanded(true);
         self.update_stats_wanted();
+    }
+
+    /// A page came on screen: read afresh what it shows.
+    pub(crate) unsafe fn page_opened(&mut self) {
+        match self.page_kind() {
+            Page::Network => {
+                self.wifi.refresh_list();
+                self.bt.refresh();
+            }
+            Page::Controls => {
+                self.dark = quick::dark_mode();
+                self.audio.reload(); // the microphone may have been muted elsewhere
+            }
+            _ => {}
+        }
     }
 
     /// Close the card (pointer gone, or unpinned with the pointer away).
@@ -461,7 +563,11 @@ impl App {
         self.hovered = false;
         self.picker = None;
         self.net_list = None;
+        (self.cal, self.cal_day) = (None, None);
+        self.mixer = false;
+        self.clip_done = false;
         self.update_stats_wanted();
+        self.set_pointer(None);
         self.set_hover_action(None);
         self.set_expanded(false);
         self.set_bar_mode(self.covered);

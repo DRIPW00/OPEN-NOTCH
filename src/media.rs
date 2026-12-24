@@ -54,10 +54,14 @@ pub struct Art {
     pub small_size: u32,
     /// A bright colour taken from the artwork (for the waveform), RGB 0..1.
     pub accent: [f32; 3],
+    /// The artwork's average colour, light enough to read on black: the new look's accent.
+    pub average: [f32; 3],
 }
 
 #[derive(Clone)]
 pub struct Session {
+    /// The album, when the player gives it.
+    pub album: String,
     pub id: String,
     pub app_name: String,
     pub title: String,
@@ -72,12 +76,19 @@ pub struct Session {
     /// Playback position (seconds) at `sampled_at`, and total length (0 = unknown).
     pub position: f64,
     pub duration: f64,
+    /// Playback speed: 1.25 in a video sped up a quarter.
+    pub rate: f64,
     pub sampled_at: Instant,
     /// The app reports whole seconds only (Apple Music): `position` may be up to 1 s behind.
-    pub coarse: bool,
+    /// None at 0, which every player reports the same.
+    pub coarse: Option<bool>,
     /// A correction still being blended in: `position_now` starts this far from `position` and
     /// eases onto it over BLEND_S, so a corrected clock glides instead of jumping.
     pub blend: f64,
+    /// When the app last said where it is (`position` is moved on from then).
+    pub said_at: Instant,
+    /// The song hasn't been heard yet (songclock.rs): `position` stands still.
+    pub held: bool,
     pub art: Option<Arc<Art>>,
 }
 
@@ -90,6 +101,11 @@ pub(crate) fn fade(blend: f64, since: f64) -> f64 {
     blend * (1.0 - since / BLEND_S).clamp(0.0, 1.0)
 }
 
+/// The speed a player gives; none, or 0 while playing, counts as normal.
+pub(crate) fn speed(given: Option<f64>) -> f64 {
+    given.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(1.0)
+}
+
 impl Session {
     /// Position right now, moving forward on its own while playing.
     pub fn position_now(&self) -> f64 {
@@ -100,8 +116,8 @@ impl Session {
     pub fn position_at(&self, at: Instant) -> f64 {
         let since = at.saturating_duration_since(self.sampled_at).as_secs_f64();
         let mut p = self.position + fade(self.blend, since);
-        if self.status == Status::Playing {
-            p += since;
+        if self.status == Status::Playing && !self.held {
+            p += since * self.rate;
         }
         if self.duration > 0.0 {
             p = p.min(self.duration);
@@ -154,7 +170,7 @@ impl Media {
             .spawn(move || unsafe {
                 let _ = RoInitialize(RO_INIT_MULTITHREADED);
                 let notify = HWND(notify as *mut _);
-                let Ok(mut reader) = Reader::new(worker_tx) else { return }; // no media controls on this PC
+                let mut reader = crate::retry::until_ready(|| Reader::new(worker_tx.clone()).ok());
                 reader.publish(&worker_latest, notify);
                 loop {
                     // Wake on a change, or every few seconds to stay in sync regardless.
@@ -211,6 +227,11 @@ fn cover_swapped(cached_size: u64, now_size: Option<u64>) -> bool {
 /// song, and the notch would keep drawing the placeholder it already had.
 fn art_key(song: u64, size: u64) -> u64 {
     song ^ size.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// Forget the covers whose pictures (by `art_key`) aren't shown any more.
+fn keep_live(cache: &mut HashMap<u64, Cached>, live: &[u64]) {
+    cache.retain(|_, c| live.contains(&c.art.key));
 }
 
 /// The song's cover picture, opened for reading, and its size in bytes.
@@ -366,7 +387,7 @@ impl Reader {
 
         // Forget art for songs that are gone.
         let live: Vec<u64> = out.iter().filter_map(|s| s.art.as_ref().map(|a| a.key)).collect();
-        self.art_cache.retain(|key, _| live.contains(key));
+        keep_live(&mut self.art_cache, &live);
 
         // Nothing playing, as before: don't wake the notch for nothing (the 4-second resync).
         let empty = out.is_empty();
@@ -427,7 +448,9 @@ impl Reader {
         };
 
         // Timeline: work out where playback is right now.
-        let (mut position, mut duration, mut coarse) = (0.0, 0.0, false);
+        let (mut position, mut duration, mut coarse) = (0.0, 0.0, None);
+        let mut age = 0.0;
+        let rate = speed(playback.PlaybackRate().ok().and_then(|r| r.Value().ok()));
         if let Ok(timeline) = session.GetTimelineProperties() {
             let ticks = |t: windows::core::Result<windows::Foundation::TimeSpan>| {
                 t.map(|t| t.Duration as f64 / 1e7).unwrap_or(0.0)
@@ -435,14 +458,15 @@ impl Reader {
             let start = ticks(timeline.StartTime());
             duration = (ticks(timeline.EndTime()) - start).max(0.0);
             position = ticks(timeline.Position()) - start;
-            coarse = position > 0.0 && position.fract() == 0.0;
+            coarse = (position > 0.0).then_some(position.fract() == 0.0);
             if status == Status::Playing {
                 if let Ok(updated) = timeline.LastUpdatedTime() {
                     let now = GetSystemTimeAsFileTime();
                     let now = ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64;
                     let since = (now - updated.UniversalTime) as f64 / 1e7;
                     if (0.0..86_400.0).contains(&since) {
-                        position += since;
+                        position += since * rate;
+                        age = since;
                     }
                 }
             }
@@ -468,6 +492,7 @@ impl Reader {
         };
 
         Some(Session {
+            album,
             app_name: app_name(&id),
             id,
             title,
@@ -481,9 +506,12 @@ impl Reader {
             repeat,
             position,
             duration,
+            rate,
             sampled_at: Instant::now(),
             coarse,
             blend: 0.0,
+            said_at: Instant::now().checked_sub(std::time::Duration::from_secs_f64(age)).unwrap_or_else(Instant::now),
+            held: false,
             art,
         })
     }
@@ -522,7 +550,8 @@ impl Reader {
         let big = resize(ART_BIG)?;
         let small = resize(ART_SMALL)?;
         let accent = accent_colour(&small);
-        Some(Art { key, big, big_size: ART_BIG, small, small_size: ART_SMALL, accent })
+        let average = average_colour(&small);
+        Some(Art { key, big, big_size: ART_BIG, small, small_size: ART_SMALL, accent, average })
     }
 
     /// Forward a button press to the app.
@@ -671,6 +700,26 @@ fn accent_colour(pixels: &[u8]) -> [f32; 3] {
     let lift = (0.85 / max).max(1.0); // brighten dark colours
     [(r * lift).min(1.0), (g * lift).min(1.0), (b * lift).min(1.0)]
 }
+
+/// The artwork's average colour, brightened until it reads on black. Its hue and strength stay.
+fn average_colour(pixels: &[u8]) -> [f32; 3] {
+    let mut sum = [0.0f32; 3];
+    for px in pixels.as_chunks::<4>().0 {
+        for (s, v) in sum.iter_mut().zip([px[2], px[1], px[0]]) {
+            *s += v as f32;
+        }
+    }
+    let most = sum[0].max(sum[1]).max(sum[2]);
+    if most <= 0.0 {
+        return [READABLE; 3]; // all black
+    }
+    let mean = most / (pixels.len() / 4) as f32 / 255.0;
+    let lift = READABLE.max(mean) / most;
+    sum.map(|v| (v * lift).min(1.0))
+}
+
+/// How bright the strongest channel of `average_colour` is at least.
+const READABLE: f32 = 0.82;
 
 #[cfg(test)]
 #[path = "tests/media.rs"]

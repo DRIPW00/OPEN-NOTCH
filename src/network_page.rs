@@ -3,6 +3,15 @@
 use super::*;
 
 impl App {
+    /// A tile's icon. Wi-Fi's shows the signal of the network you're on (new look).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn draw_net_icon(&self, t: &ID2D1RenderTarget, icon: Icon, on: bool, cx: f32, cy: f32, size: f32, brush: &ID2D1Brush) {
+        match self.wifi_state.connected() {
+            Some(network) if icon == Icon::Wifi && on && self.fancy() => self.gfx.wifi(t, wifi::arcs(network.signal), cx, cy, size, brush),
+            _ => self.gfx.icon(t, icon, cx, cy, size, brush),
+        }
+    }
+
     /// Network page: Wi-Fi and Bluetooth tiles; clicking one lists networks / devices below.
     pub(crate) unsafe fn draw_network(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
@@ -51,13 +60,13 @@ impl App {
             let r = rect(at(x), y(top), at(x + tile_w), y(bottom));
             let action = Action::NetList { bt };
             let open = self.net_list == Some(bt);
-            set(if open || hovered(&action) { 0x2C2C2E } else { 0x1C1C1E }, 1.0);
+            set(if open { 0x2C2C2E } else { look::mix(0x1C1C1E, 0x2C2C2E, self.hot(&action)) }, 1.0);
             t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(18.0), radiusY: y(18.0) }, brush);
             let mid = (top + bottom) / 2.0;
             set(if on { WIFI_BLUE } else { 0x3A3A3C }, 1.0);
             t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(x + 30.0), Y: y(mid) }, radiusX: y(17.0), radiusY: y(17.0) }, brush);
             set(0xFFFFFF, 1.0);
-            self.gfx.icon(t, icon, at(x + 30.0), y(mid), y(18.0), brush);
+            self.draw_net_icon(t, icon, on, at(x + 30.0), y(mid), y(18.0), brush);
             let text_right = x + tile_w - if switchable { 60.0 } else { 30.0 };
             self.gfx.text(t, title, &self.gfx.fonts.pill, rect(at(x + 56.0), y(mid - 18.0), at(text_right), y(mid)), brush);
             set(0x98989F, 1.0);
@@ -127,9 +136,9 @@ impl App {
             }
             for (i, device) in self.bt_state.devices.iter().filter(|_| bt_on).take(MAX_DEVICES).enumerate() {
                 let (row_y, r) = row_rect(i);
-                let action = Action::Bt(device.name.clone());
+                let action = Action::Bt(device.address);
                 if device.connected || hovered(&action) {
-                    set(if hovered(&action) { 0x2C2C2E } else { 0x1C1C1E }, 1.0);
+                    set(look::mix(0x1C1C1E, 0x2C2C2E, self.hot(&action)), 1.0);
                     t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(10.0), radiusY: y(10.0) }, brush);
                 }
                 let mid = row_y + 17.0;
@@ -139,9 +148,11 @@ impl App {
                 };
                 set(0xFFFFFF, 1.0);
                 self.gfx.icon(t, icon, at(24.0), y(mid), y(14.0), brush);
-                let busy = self.bt_state.busy.as_deref() == Some(device.name.as_str());
+                let busy = self.bt_state.busy == Some(device.address);
                 let (status, colour) = if busy {
                     (if device.connected { "Disconnecting…" } else { "Connecting…" }, 0x98989F)
+                } else if let Some(message) = self.bt_state.error(device) {
+                    (message, DAY_RED)
                 } else if device.connected {
                     ("Connected", CAMERA_GREEN)
                 } else if device.kind != bluetooth::Kind::Audio && hovered(&action) {
@@ -157,9 +168,10 @@ impl App {
                     set(colour, 1.0);
                     self.gfx.text(t, status, &self.gfx.fonts.time, rect(at(42.0), y(row_y + 18.0), at(w_box - 12.0), y(row_y + 33.0)), brush);
                 } else {
-                    self.gfx.text(t, &device.name, &self.gfx.fonts.bubble_text, rect(at(42.0), y(row_y), at(w_box - 120.0), y(row_y + 34.0)), brush);
+                    let status_w = if colour == DAY_RED { 230.0 } else { 120.0 };
+                    self.gfx.text(t, &device.name, &self.gfx.fonts.bubble_text, rect(at(42.0), y(row_y), at(w_box - status_w), y(row_y + 34.0)), brush);
                     set(colour, 1.0);
-                    self.gfx.text(t, status, &self.gfx.fonts.time_right, rect(at(w_box - 130.0), y(row_y), at(w_box - 18.0), y(row_y + 34.0)), brush);
+                    self.gfx.text(t, status, &self.gfx.fonts.time_right, rect(at(w_box - status_w - 10.0), y(row_y), at(w_box - 18.0), y(row_y + 34.0)), brush);
                 }
                 hits.push((r, action));
             }
@@ -173,14 +185,19 @@ impl App {
                 let (row_y, r) = row_rect(i);
                 let action = Action::Wifi(network.ssid.clone());
                 if network.connected || hovered(&action) {
-                    set(if hovered(&action) { 0x2C2C2E } else { 0x1C1C1E }, 1.0);
+                    set(look::mix(0x1C1C1E, 0x2C2C2E, self.hot(&action)), 1.0);
                     t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(10.0), radiusY: y(10.0) }, brush);
                 }
                 let mid = row_y + 17.0;
-                // Weaker signal = dimmer icon.
+                // Weaker signal: fewer arcs lit, or a dimmer icon in Classic.
                 let strength = if network.signal >= 70 { 1.0 } else if network.signal >= 40 { 0.7 } else { 0.45 };
-                set(0xFFFFFF, strength);
-                self.gfx.icon(t, Icon::Wifi, at(24.0), y(mid), y(15.0), brush);
+                if self.fancy() {
+                    set(0xFFFFFF, 1.0);
+                    self.gfx.wifi(t, wifi::arcs(network.signal), at(24.0), y(mid), y(16.0), brush);
+                } else {
+                    set(0xFFFFFF, strength);
+                    self.gfx.icon(t, Icon::Wifi, at(24.0), y(mid), y(15.0), brush);
+                }
                 let joining = self.wifi_state.joining.as_deref() == Some(network.ssid.as_str());
                 let failed = self.wifi_state.error.as_ref().filter(|(ssid, _)| ssid == &network.ssid && self.pw_ssid.as_ref() != Some(ssid));
                 let sign_in = network.security == wifi::Security::Unsupported && hovered(&action) && !network.connected && network.profile.is_none();
@@ -259,7 +276,7 @@ impl App {
                     hits.push((field, Action::PwField));
                     // Show / Hide
                     let show = Action::PwShow;
-                    set(if hovered(&show) { 0xFFFFFF } else { 0x98989F }, 1.0);
+                    set(look::mix(0x98989F, 0xFFFFFF, self.hot(&show)), 1.0);
                     let show_r = rect(at(fx1 - 50.0), y(fy0), at(fx1 - 10.0), y(fy1));
                     self.gfx.text(t, if self.pw_show { "Hide" } else { "Show" }, &self.gfx.fonts.time_right, show_r, brush);
                     hits.insert(hits.len() - 1, (show_r, show));

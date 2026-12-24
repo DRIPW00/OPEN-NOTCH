@@ -1,6 +1,7 @@
 //! The notch's windows: startup, the window procedure, staying on top, and full-screen detection (the message loop and drawing surface are in frame.rs).
 
 use super::*;
+use windows::Win32::System::DataExchange::AddClipboardFormatListener;
 
 thread_local! {
     pub(crate) static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -20,18 +21,23 @@ pub(crate) unsafe fn stay_on_top(hwnd: HWND) {
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
     );
-    // The shadow sits directly below the notch.
-    let shadow = SHADOW_HWND.with(|h| h.get());
-    if shadow != 0 {
+    // The shadow sits directly below the notch, then our top bar and the dock.
+    let mut above = hwnd;
+    let [bar, dock, strip] = desk::WINDOWS.with(|w| w.get());
+    for below in [SHADOW_HWND.with(|h| h.get()), bar, dock, strip] {
+        if below == 0 {
+            continue;
+        }
         let _ = SetWindowPos(
-            HWND(shadow as *mut _),
-            Some(hwnd),
+            HWND(below as *mut _),
+            Some(above),
             0,
             0,
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
         );
+        above = HWND(below as *mut _);
     }
 }
 
@@ -43,13 +49,14 @@ pub(crate) extern "system" fn shadow_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
 /// Called by Windows whenever another app comes to the front.
 pub(crate) unsafe extern "system" fn on_foreground_changed(
     _hook: HWINEVENTHOOK,
-    _event: u32,
-    _hwnd: HWND,
+    event: u32,
+    window: HWND,
     _object: i32,
     _child: i32,
     _thread: u32,
     _time: u32,
 ) {
+    desk::note_minimised(window, event == EVENT_SYSTEM_MINIMIZESTART);
     let raw = NOTCH_HWND.with(|h| h.get());
     if raw != 0 {
         stay_on_top(HWND(raw as *mut _));
@@ -118,9 +125,6 @@ pub(crate) fn run() -> Result<()> {
             let _ = PostMessageW(Some(old), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
 
-        // "Launch at startup" keeps working if this folder was moved.
-        startup::refresh_path();
-
         // Crisp rendering on high-DPI screens, per monitor.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -156,6 +160,11 @@ pub(crate) fn run() -> Result<()> {
 
         // Drag and drop (the file shelf) needs OLE on this thread.
         let _ = windows::Win32::System::Ole::OleInitialize(None);
+
+        // "Launch at startup" keeps working if this folder was moved. (Needs COM, for the task.)
+        startup::refresh_path();
+        // Whatever happens, the taskbar is given back.
+        std::panic::set_hook(Box::new(|_| dock::emergency()));
 
         // The notch's soft shadow lives in its own window just below it, which lets every
         // click through (so the shadow never blocks what's under it).
@@ -231,6 +240,7 @@ pub(crate) fn run() -> Result<()> {
         shelf::register(hwnd, shelf::DropTarget::new(|event| with_app(|app| app.on_drop_event(event)).unwrap_or(false)));
         brightness::watch(hwnd); // brightness changes arrive as WM_POWERBROADCAST
         downloads::watch(hwnd);
+        let _ = AddClipboardFormatListener(hwnd); // clipboard history (clip.rs)
         with_app(|app| app.privacy_info = Some(privacy_info));
 
         // Tray icon with a Quit menu. If the taskbar isn't available, carry on without it.
@@ -238,7 +248,10 @@ pub(crate) fn run() -> Result<()> {
         // Volume and Caps Lock keys, on a hook thread of its own (keys.rs).
         keys::start(hwnd);
         watchdog::start(hwnd); // reports the window stalling (watchdog.rs)
-        with_app(|app| app.update_key_catcher());
+        with_app(|app| {
+            app.update_key_catcher();
+            app.update_desk();
+        });
 
         run_message_loop();
 
@@ -356,6 +369,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     if app.dragging.is_some() || app.reorder.is_some() || !app.hovered {
                         return; // still dragging a slider or a row (the pointer may wander off)
                     }
+                    app.set_pointer(None);
                     app.set_hover_action(None);
                     app.redraw();
                     if app.pinned || app.typing() {
@@ -416,7 +430,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let _ = ScreenToClient(hwnd, &mut point);
                 let handled = with_app(|app| {
                     let (x, y) = app.content_point((point.x as f32, point.y as f32));
-                    (msg == WM_MOUSEWHEEL && app.wheel_slider(x, y, delta)) || app.wheel_shelf(x, y, delta)
+                    (msg == WM_MOUSEWHEEL && app.wheel_slider(x, y, delta)) || app.wheel_shelf(x, y, delta) || (msg == WM_MOUSEWHEEL && (app.wheel_clips(x, y, delta) || app.wheel_cal(x, y, delta)))
                 })
                 .unwrap_or(false);
                 if !handled {
@@ -435,6 +449,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             WM_LBUTTONDOWN => {
                 let (x, y) = content_pos(lparam);
                 with_app(|app| {
+                    app.pressed = None;
                     if !app.hovered && app.prefs.click_opens() {
                         // Open on: Click / Both — open now, no hover delay.
                         app.hover_pending = false;
@@ -452,6 +467,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let (x, y) = content_pos(lparam);
                 with_app(|app| {
                     app.shelf_press = None;
+                    app.fx_press(None);
                     if !app.end_drag() {
                         app.on_click(x, y);
                     }
@@ -461,6 +477,20 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
             watchdog::WM_PING => {
                 watchdog::pong(lparam.0 as u64);
+                LRESULT(0)
+            }
+
+            WM_CLIPBOARDUPDATE => {
+                with_app(|app| app.clip_changed());
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == clip::CLIP_TIMER => {
+                with_app(|app| app.take_clip());
+                LRESULT(0)
+            }
+
+            keys::WM_START_KEY => {
+                with_app(|app| app.toggle_start(wparam.0 == 1));
                 LRESULT(0)
             }
 
@@ -478,7 +508,22 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
             audio::WM_AUDIO_UPDATE => {
                 with_app(|app| {
+                    let rows = app.app_rows();
+                    let output = app.sound.default_output.take();
+                    let outputs = app.sound.outputs.len();
                     app.sound = app.audio.state();
+                    if app.sound.outputs.len() != outputs && app.net_list == Some(true) {
+                        app.bt.reread(); // a headphone came or went by itself
+                    }
+                    if app.sound.default_output != output {
+                        app.meter.get_mut().rebind();
+                        if output.is_some() && !app.hovered {
+                            app.output_changed();
+                        }
+                    }
+                    if app.hovered && app.app_rows() != rows {
+                        app.set_expanded(true); // the app list grew or shrank
+                    }
                     if lparam.0 == 1 && app.dragging.is_none() {
                         app.show_hud(Hud::Volume);
                     }
@@ -554,8 +599,20 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 LRESULT(0)
             }
 
+            // Something was plugged in or out: Windows tells every window.
+            WM_DEVICECHANGE => {
+                with_app(|app| app.radios.look());
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
             claude::WM_CLAUDE_UPDATE => {
                 with_app(|app| {
+                    let signed_in = claude::present();
+                    if signed_in != app.claude_present {
+                        let before = app.page_kind();
+                        app.claude_present = signed_in;
+                        app.after_shelf_change(before); // the page came or went
+                    }
                     let was_shown = app.claude_shown();
                     app.claude_usage = app.claude.get();
                     if claude::should_warn(&app.claude_usage, &mut app.claude_warned) {
@@ -580,6 +637,13 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 LRESULT(0)
             }
 
+            ear::WM_HEARD => {
+                // SAFETY: ear.rs posts a Box<Heard> it gave up; we take it back once.
+                let heard = *Box::from_raw(lparam.0 as *mut ear::Heard);
+                with_app(|app| app.on_heard(heard));
+                LRESULT(0)
+            }
+
             lyrics::WM_LYRICS => {
                 // SAFETY: lyrics.rs posts a Box<Reply> it gave up; we take it back once.
                 let reply = *Box::from_raw(lparam.0 as *mut lyrics::Reply);
@@ -593,6 +657,15 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     app.update_ticker();
                     app.redraw();
                 });
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == LANG_TIMER => {
+                let _ = KillTimer(Some(hwnd), LANG_TIMER);
+                with_app(|app| app.refresh_bar());
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == STRIP_TIMER => {
+                with_app(|app| app.watch_tick());
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == HUD_TIMER => {
@@ -635,10 +708,8 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             WM_TIMER if wparam.0 == CLOCK_TIMER => {
                 with_app(|app| {
                     app.clock = sysinfo::clock();
-                    app.battery = sysinfo::battery();
-                    if !app.animating {
-                        let _ = app.render();
-                    }
+                    app.battery_changed(); // also redraws
+                    app.refresh_bar();
                 });
                 // Re-aim at the start of the next minute (timers drift slightly).
                 SetTimer(Some(hwnd), CLOCK_TIMER, sysinfo::ms_to_next_minute(), None);
@@ -649,7 +720,10 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 if let Some(level) = brightness::parse(wparam, lparam) {
                     with_app(|app| app.on_brightness(level));
                 } else if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
-                    with_app(|app| app.battery_changed());
+                    with_app(|app| {
+                        app.battery_changed();
+                        app.refresh_bar();
+                    });
                 }
                 LRESULT(1)
             }
@@ -688,6 +762,11 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 LRESULT(0)
             }
 
+            tray::WM_OPEN_SETTINGS => {
+                with_app(|app| app.toggle_prefs());
+                LRESULT(0)
+            }
+
             tray::WM_SET_EDGE => {
                 with_app(|app| app.set_edge(EDGES[wparam.0.min(EDGES.len() - 1)].1));
                 LRESULT(0)
@@ -702,6 +781,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             // Resolution, refresh rate or monitor layout changed: re-centre and re-sync.
             WM_DISPLAYCHANGE => {
                 with_app(|app| {
+                    app.place_bar(false);
                     app.position_window();
                     app.refresh_display_info();
                     let _ = app.render();

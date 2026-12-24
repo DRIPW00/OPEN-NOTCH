@@ -5,12 +5,24 @@
 use super::*;
 use super::window::with_app;
 
+/// Above this refresh rate every second refresh still looks smooth, if that's needed.
+const FAST_HZ: f32 = 120.0;
+
+/// Draw only every second refresh? `share` is how much of a refresh drawing takes lately.
+/// Frames that would miss some refreshes look worse than evenly spaced ones at half the rate.
+/// It takes more to start than to stop, so it doesn't switch back and forth.
+pub(crate) fn halve(share: f32, hz: f32, halved: bool) -> bool {
+    hz > FAST_HZ && share > if halved { 0.6 } else { 0.8 }
+}
+
 /// The main loop.
 /// - Idle: sleep inside GetMessageW until something happens (0% CPU).
 /// - Animating: handle waiting messages, draw a frame, then block until the next refresh
 ///   of the monitor the notch is on. One frame per refresh, whatever the refresh rate.
 pub(crate) unsafe fn run_message_loop() {
     let mut msg = MSG::default();
+    // Drawing time, as a share of one refresh (smoothed), and whether that's too much.
+    let (mut share, mut halved) = (0.5f32, false);
     loop {
         let animating = with_app(|app| app.animating).unwrap_or(false);
 
@@ -24,7 +36,13 @@ pub(crate) unsafe fn run_message_loop() {
             }
             let frame_start = Instant::now();
             with_app(|app| app.tick());
+            let hz = with_app(|app| app.refresh_hz).unwrap_or(60.0);
+            share += (frame_start.elapsed().as_secs_f32() * hz - share) * 0.1;
+            halved = halve(share, hz, halved) && with_app(|app| app.fancy()).unwrap_or(false);
             wait_for_next_refresh(frame_start);
+            if halved {
+                wait_for_next_refresh(Instant::now());
+            }
         } else {
             if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 return; // WM_QUIT
@@ -122,3 +140,7 @@ pub(crate) unsafe fn create_render_target(
     let brush = target.CreateSolidColorBrush(&black, None)?;
     Ok((target, brush))
 }
+
+#[cfg(test)]
+#[path = "tests/frame.rs"]
+mod tests;

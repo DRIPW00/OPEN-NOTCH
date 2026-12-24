@@ -1,18 +1,29 @@
 //! The notch's motion: growing and shrinking (set_expanded), the frame loop (tick), page scrolling, hover and the privacy bubble, DPI changes.
 
 use super::*;
+use spring::SpringConfig;
 
 impl App {
+    /// How the notch and what's in it come and go, in this look.
+    pub(crate) fn coming(&self) -> SpringConfig {
+        if self.fancy() { spring::APPEAR } else { EXPAND }
+    }
+
+    pub(crate) fn going(&self) -> SpringConfig {
+        if self.fancy() { spring::VANISH } else { COLLAPSE }
+    }
+
     pub(crate) unsafe fn set_expanded(&mut self, expanded: bool) {
         let ((w, h), config) = if self.dropping {
-            (self.drop_size(), EXPAND)
+            (self.drop_size(), self.coming())
         } else if expanded {
-            (self.open_size(), EXPAND)
+            (self.open_size(), self.coming())
         } else {
-            (self.closed_size(), COLLAPSE)
+            (self.closed_size(), self.going())
         };
-        self.width.set_target(w, config);
-        self.height.set_target(h, config);
+        let (cw, ch) = if self.fancy() && (expanded || self.dropping) { if self.prefs.edge.sideways() { (look::POUR_SIDE, look::POUR_SIDE) } else { (look::POUR_W, look::POUR_H) } } else { (config, config) };
+        self.width.set_target(w, cw);
+        self.height.set_target(h, ch);
         self.start_animation();
         self.update_ticker();
     }
@@ -49,6 +60,7 @@ impl App {
             return;
         }
         self.hover_action = action.clone();
+        self.fx_hover();
         match action {
             Some(Action::Privacy(flag)) => {
                 if let Some(r) = self.hits.iter().find(|(_, a)| a == &Action::Privacy(flag)).map(|(r, _)| *r) {
@@ -90,7 +102,7 @@ impl App {
         // First frame of an animation: assume one refresh has passed, so it starts moving
         // straight away. Cap long gaps (e.g. after a hitch) so nothing jumps.
         let dt = match self.last_frame {
-            Some(previous) => (now - previous).as_secs_f32().min(0.05),
+            Some(previous) => look::even_dt((now - previous).as_secs_f32(), self.refresh_hz).min(0.05),
             None => 1.0 / self.refresh_hz,
         };
         self.last_frame = Some(now);
@@ -103,12 +115,15 @@ impl App {
         self.hud_mix.step(dt);
         self.music_mix.step(dt);
         self.drop_mix.step(dt);
+        self.fx.get_mut().step(dt);
         for (_, row) in self.row_y.iter_mut() {
             row.step(dt);
         }
         let _ = self.render();
+        let bar_moving = self.step_bar(dt) | self.step_dock(dt) | self.step_menu(dt) | self.step_start(dt) | self.step_prefs(dt);
 
-        if self.width.is_settled()
+        if !bar_moving
+            && self.width.is_settled()
             && self.height.is_settled()
             && self.page_pos.is_settled()
             && self.bubble.is_settled()
@@ -116,6 +131,7 @@ impl App {
             && self.music_mix.is_settled()
             && self.drop_mix.is_settled()
             && self.row_y.iter().all(|(_, r)| r.is_settled())
+            && self.fx.get_mut().settled()
         {
             if self.bubble.target == 0.0 {
                 self.bubble_flag = None;
@@ -132,6 +148,7 @@ impl App {
         self.dpi_scale = dpi as f32 / 96.0;
         let _ = self.gfx.set_scale(self.dpi_scale);
         let _ = self.resize_surface();
+        self.place_bar(false);
         self.position_window();
         self.refresh_display_info();
         let _ = self.render();

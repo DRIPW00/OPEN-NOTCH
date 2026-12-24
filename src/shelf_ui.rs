@@ -11,19 +11,19 @@ impl App {
                     return false; // our own drag, or the click-through bar
                 }
                 self.dropping = true;
-                self.drop_mix.set_target(1.0, EXPAND);
+                self.drop_mix.set_target(1.0, self.coming());
                 self.set_expanded(self.hovered);
                 true
             }
             shelf::DropEvent::Leave => {
                 self.dropping = false;
-                self.drop_mix.set_target(0.0, COLLAPSE);
+                self.drop_mix.set_target(0.0, self.going());
                 self.set_expanded(self.hovered);
                 false
             }
             shelf::DropEvent::Drop(files) => {
                 self.dropping = false;
-                self.drop_mix.set_target(0.0, COLLAPSE);
+                self.drop_mix.set_target(0.0, self.going());
                 let before = self.page_kind();
                 for path in files {
                     if !self.shelf.contains(&path) {

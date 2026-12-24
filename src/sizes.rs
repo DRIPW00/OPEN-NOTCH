@@ -33,12 +33,41 @@ impl App {
 
     /// Room for the lyric lines on the Music page, while the song has them.
     pub(crate) fn lyrics_h(&self) -> f32 {
-        if self.lyric_lines().is_some() { LYRICS_H } else { 0.0 }
+        match self.lyric_lines() {
+            Some(_) if self.lyrics_tall && self.staged() => LYRICS_TALL_H,
+            Some(_) => LYRICS_H,
+            None => 0.0,
+        }
     }
 
     /// The closed notch's content box (across × down). On a side edge it's a tall pill, and
     /// the thin bar runs along the edge; the new-song pop-up slides out sideways as is.
     pub(crate) fn closed_size(&self) -> (f32, f32) {
+        let (w, h) = self.closed_box();
+        // In the top bar everything closed is the bar's own height, so nothing hangs below it.
+        (w, if self.in_bar() { h.min(desk::BAR_H) } else { h })
+    }
+
+    /// Is the notch sitting in our own top bar?
+    pub(crate) fn in_bar(&self) -> bool {
+        self.desk.is_some() && self.prefs.edge == Edge::Top && !self.prefs.bar_hides
+    }
+
+    /// Settings opens from the top bar: the notch needs no gear. Classic keeps its own.
+    pub(crate) fn gear_in_bar(&self) -> bool {
+        self.fancy() && self.desk.is_some()
+    }
+
+    /// How much of its shadow the notch shows: none in the new look, and in Classic none while
+    /// it's no taller than the top bar, or it'd fall on the windows below.
+    pub(crate) fn halo(&self) -> f32 {
+        if self.fancy() {
+            return 0.0;
+        }
+        self.off_bar() * if self.in_bar() { below_bar(self.height.value) } else { 1.0 }
+    }
+
+    fn closed_box(&self) -> (f32, f32) {
         let side = self.prefs.edge.sideways();
         if self.hud == Some(Hud::Track) {
             if side { SIDE_TRACK_HUD } else { TRACK_HUD }
@@ -48,6 +77,8 @@ impl App {
             if side { (BAR.1, BAR.0) } else { BAR }
         } else if side {
             SIDE_CLOSED
+        } else if self.fancy() && self.music && !self.claude_shown() && self.lyric_lines().is_some() {
+            LYRIC_CLOSED // room for the line being sung
         } else if !self.shelf.is_empty() {
             (CLOSED.0 + SHELF_CLOSED_EXTRA, CLOSED.1)
         } else {
@@ -60,28 +91,30 @@ impl App {
             return (self.card_w(), self.settings_height());
         }
         if self.side_strip() {
-            return (strip::STRIP_W, strip::strip_height(self.page_kind()));
+            return (strip::STRIP_W, self.strip_h(self.page_kind()));
         }
         if self.prefs.edge.sideways() {
             let h = match self.page_kind() {
-                Page::Home => SIDE_HOME_H,
+                Page::Home => SIDE_HOME_H + self.cal_h(),
                 Page::Music => SIDE_MUSIC_H + self.lyrics_h(),
                 Page::Shelf => SIDE_SHELF_H,
-                Page::Controls => SIDE_CONTROLS_H + self.device_list_height().map_or(0.0, |h| h + 8.0),
+                Page::Controls => SIDE_CONTROLS_H + self.quick_h() + self.device_list_height().map_or(0.0, |h| h + 8.0),
                 Page::Network => SIDE_NET_H + self.net_list_height().map_or(0.0, |h| h + 8.0),
                 Page::System => SIDE_SYSTEM_H,
                 Page::Claude => CLAUDE_H,
+                Page::Clipboard => self.clip_page_h(),
             };
             return (self.side_card_w(), h);
         }
         let h = match self.page_kind() {
-            Page::Home => HOME_H,
-            Page::Music => MUSIC_H + self.lyrics_h(),
+            Page::Home => self.cal_h() + if self.staged() { stage::NEW_HOME_H } else { HOME_H },
+            Page::Music => self.lyrics_h() + if self.staged() { stage::NEW_MUSIC_H } else { MUSIC_H },
             Page::Shelf => SHELF_H,
-            Page::Controls => CONTROLS_H + self.device_list_height().map_or(0.0, |h| h + 8.0),
+            Page::Controls => CONTROLS_H + self.quick_h() + self.device_list_height().map_or(0.0, |h| h + 8.0),
             Page::Network => NET_H + self.net_list_height().map_or(0.0, |h| h + 8.0),
             Page::System => SYSTEM_H,
             Page::Claude => CLAUDE_H,
+            Page::Clipboard => self.clip_page_h(),
         };
         (CARD_W, h)
     }
@@ -96,6 +129,7 @@ impl App {
                 Page::Music => self.has_media(),
                 Page::Shelf => !self.shelf.is_empty(),
                 Page::Claude => self.claude_present,
+                Page::Clipboard => !self.clips.is_empty(),
                 _ => true,
             };
             if has_content && !self.prefs.hidden.contains(&page) {
@@ -199,3 +233,12 @@ impl App {
         ((depth - BAR.1) / (closed - BAR.1)).clamp(0.0, 1.0)
     }
 }
+
+/// 0 while the notch is no taller than the top bar, 1 from 24 px below it.
+fn below_bar(height: f32) -> f32 {
+    ((height - desk::BAR_H) / 24.0).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+#[path = "tests/sizes.rs"]
+mod tests;

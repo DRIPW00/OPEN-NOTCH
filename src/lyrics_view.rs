@@ -5,16 +5,24 @@
 //! is timed by the song's position, so it pauses and seeks with the music. A line too long
 //! for the width wraps onto two rows (broken at the space nearest its middle) instead of
 //! shrinking; lines are spaced by how many rows they take.
+//!
+//! The new look adds a soft-edged fill, words that lift as they're sung, higher on held notes,
+//! dots that count an intro or a break down, a taller view, and clicking a line to go there.
 
 use super::*;
+use look::mix;
 use windows::Win32::Graphics::DirectWrite::{IDWriteTextLayout, DWRITE_HIT_TEST_METRICS, DWRITE_TEXT_METRICS};
 
 /// How long the slide to the next line takes, in song seconds.
 const SLIDE_S: f64 = 0.25;
 /// Room per row (design px): one-row lines are this far apart, two-row lines take twice.
 const ROW: f32 = 25.0;
-/// The middle line's centre in the block (design px from its top).
-const MID: f32 = LYRICS_H / 2.0;
+/// The new look's fill has a soft edge this wide, and the word being sung rises this much at
+/// most (design px).
+const SOFT: f32 = 14.0;
+const LIFT: f32 = 2.2;
+/// A word held longer than this lifts higher, s.
+const HELD_S: f64 = 0.9;
 /// Size of the lines around the middle one, against the middle one.
 const SMALL: f32 = 0.68;
 /// Height of a lyric row's box (design px).
@@ -46,12 +54,6 @@ fn smooth(x: f64) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// A colour between `a` (k = 0) and `b` (k = 1).
-fn mix(a: u32, b: u32, k: f32) -> u32 {
-    let ch = |c: u32, shift: u32| ((c >> shift) & 0xFF) as f32;
-    [16, 8, 0].iter().fold(0, |out, &sh| out | (((ch(a, sh) + (ch(b, sh) - ch(a, sh)) * k).round() as u32) << sh))
-}
-
 /// Px sung of a row holding the line's positions `start .. start + len`; `x(i)` is the x of
 /// position i within the row.
 pub(crate) fn row_sung(sung: Sung, start: usize, len: usize, x: impl Fn(usize) -> f32) -> f32 {
@@ -67,10 +69,11 @@ pub(crate) fn row_sung(sung: Sung, start: usize, len: usize, x: impl Fn(usize) -
     }
 }
 
-/// How visible a row is `dist` design px from the block's middle: fully up to EDGE_FADE short
-/// of the edge, gone at the edge, so rows near it fade instead of being cut through.
-pub(crate) fn edge_fade(dist: f32) -> f32 {
-    ((MID - 4.0 - dist) / EDGE_FADE).clamp(0.0, 1.0)
+/// How visible a row is `dist` design px from the middle of a block `half` px deep each way:
+/// fully up to EDGE_FADE short of the edge, gone at the edge, so rows near it fade instead of
+/// being cut through.
+pub(crate) fn edge_fade(dist: f32, half: f32) -> f32 {
+    ((half - 4.0 - dist) / EDGE_FADE).clamp(0.0, 1.0)
 }
 
 /// Where to break a too-long line: the space (byte index) whose x is nearest the middle of a
@@ -83,11 +86,23 @@ impl App {
     /// The lyrics block (LYRICS_H tall), `top` in design pixels from the page top, across
     /// `ox`..`ox + w_box`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_lyrics(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, lines: &lyrics::Lines, position: f64, top: f32, ox: f32, w_box: f32, alpha: f32) {
+    pub(crate) unsafe fn draw_lyrics(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, lines: &lyrics::Lines, position: f64, top: f32, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
+        let mut hits = Vec::new();
+        let plain;
+        let lines = if self.fancy() {
+            lines
+        } else {
+            plain = lyrics::without_breaks(lines);
+            &plain
+        };
+        // The tall view shows more lines either side.
+        let block = self.lyrics_h();
+        let half = block / 2.0;
+        let reach = if block > LYRICS_H { 4.0 } else { 2.0 };
         let (x0, x1) = (ox, ox + w_box * s);
         let (cx, room) = ((x0 + x1) / 2.0, x1 - x0);
-        let mid = (top + MID) * s;
+        let mid = (top + half) * s;
         let now = lyrics::line_at(lines, position);
         // Which line the middle slot holds; between two while sliding. The slide ends as the
         // line arrives (it's in place for its first word), so it's worked out SLIDE_S ahead.
@@ -101,7 +116,8 @@ impl App {
         let m = scroll.floor() as i64;
         let f = scroll - m as f32;
         // The lines around the middle, laid out in rows.
-        let (lo, hi) = ((m - 1).max(0), (m + 3).min(lines.len() as i64 - 1));
+        let span = reach as i64;
+        let (lo, hi) = ((m - span + 1).max(0), (m + span + 1).min(lines.len() as i64 - 1));
         let laid: Vec<(i64, Vec<Row>)> = (lo..=hi)
             .filter_map(|k| {
                 let line = &lines[k as usize];
@@ -122,13 +138,13 @@ impl App {
         let mut outer = Matrix3x2::identity();
         t.GetTransform(&mut outer);
         // Lines sliding out past the rows above and below are cut off at the block's edges.
-        t.PushAxisAlignedClip(&rect(x0, (top - 2.0) * s, x1, (top + LYRICS_H) * s), D2D1_ANTIALIAS_MODE_ALIASED);
-        if let (None, Some(note)) = (shown, self.lyric_layout("♪")) {
+        t.PushAxisAlignedClip(&rect(x0, (top - 2.0) * s, x1, (top + block) * s), D2D1_ANTIALIAS_MODE_ALIASED);
+        if let (None, Some(note), false) = (shown, self.lyric_layout("♪"), self.fancy()) {
             self.draw_lyric_row(t, brush, &note, 0.0, cx, mid, 1.0, 1.0, room, alpha, &outer);
         }
         for (k, rows) in &laid {
             let d = *k as f32 - scroll; // -1 = the line above, 0 = the middle, +1 = the line below
-            if d.abs() >= 2.0 {
+            if d.abs() >= reach {
                 continue;
             }
             let line = &lines[*k as usize];
@@ -150,20 +166,121 @@ impl App {
                 _ => Sung::None,
             };
             let near = 1.0 - d.abs().min(1.0); // 1 in the middle, 0 a row away
-            let fade = (2.0 - d.abs()).min(1.0); // a row away and further: fading out
+            let fade = ((reach - d.abs()) / (reach - 1.0)).clamp(0.0, 1.0); // fading out from a row away
             let size = SMALL + (1.0 - SMALL) * near;
             // The line being sung is white wherever it is (even mid-slide); finished ones dim.
             let lit = if now == Some(*k as usize) { 1.0 } else { near };
             let cy = mid + offset(*k) * s;
             let count = rows.len() as f32;
+            if self.fancy() && line.is_break() {
+                let until = lines.get(*k as usize + 1).map_or(line.end.unwrap_or(line.start + 1.0), |n| n.start);
+                self.draw_break(t, brush, ((position - line.start) / (until - line.start).max(0.1)).clamp(0.0, 1.0) as f32, position, cx, cy, size, alpha * fade * edge_fade((cy - mid).abs() / s, half));
+                continue;
+            }
+            // Click a line to go there.
+            let tall = count * ROW / 2.0;
+            if self.fancy() && self.current().is_some_and(|c| c.can_seek) {
+                hits.push((rect(x0, cy - tall * s, x1, cy + tall * s), Action::LyricSeek((line.start * 1000.0) as u32)));
+            }
+            let hot = if self.fancy() { self.hot(&Action::LyricSeek((line.start * 1000.0) as u32)) } else { 0.0 };
+            let fade = fade + (1.0 - fade) * hot;
+            // How long the word being sung lasts: held notes lift higher.
+            let held = match (sung, now) {
+                (Sung::Word { part, .. }, Some(i)) if self.fancy() => lyrics::word_at(line, lines.get(i + 1).map(|n| n.start), position).map_or(0.0, |(w, _)| {
+                    let ends = line.words.get(w + 1).map(|n| n.0).or(line.end).unwrap_or(line.words[w].0);
+                    let long = ((ends - line.words[w].0 - HELD_S) / 0.8).clamp(0.0, 1.0) as f32;
+                    long * (part * std::f32::consts::PI).sin()
+                }),
+                _ => 0.0,
+            };
             for (r, (start, len, row)) in rows.iter().enumerate() {
                 let row_cy = cy + (r as f32 - (count - 1.0) / 2.0) * WRAP_STEP * size * s;
                 let px = row_sung(sung, *start, *len, |i| x_at(&row.0, i));
-                let edge = edge_fade((row_cy - mid).abs() / s);
-                self.draw_lyric_row(t, brush, row, px, cx, row_cy, size, lit, room, alpha * fade * edge, &outer);
+                let edge = edge_fade((row_cy - mid).abs() / s, half);
+                if self.fancy() {
+                    let word = match sung {
+                        Sung::Word { start: a, end: b, part } if a >= *start && a < start + len => Some((x_at(&row.0, a - start), x_at(&row.0, (b - start).min(*len)), part)),
+                        _ => None,
+                    };
+                    let base = mix(UNSUNG, 0xFFFFFF, 0.45 * hot);
+                    self.draw_lyric_soft(t, row, px, word, held, base, cx, row_cy, size, lit, room, alpha * fade * edge, &outer);
+                } else {
+                    self.draw_lyric_row(t, brush, row, px, cx, row_cy, size, lit, room, alpha * fade * edge, &outer);
+                }
             }
         }
         t.PopAxisAlignedClip();
+        hits
+    }
+
+    /// An intro or a break: three dots that fill one after the other until the singing comes
+    /// (`k` 0-1), breathing with the song, and swell away at the end.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_break(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, k: f32, position: f64, cx: f32, cy: f32, size: f32, alpha: f32) {
+        let s = self.dpi_scale * size;
+        let breath = 1.0 + 0.10 * (position as f32 * 2.2).sin();
+        let end = ((k - 0.94) / 0.06).clamp(0.0, 1.0);
+        for i in 0..3 {
+            let fill = (k * 3.0 / 0.94 - i as f32).clamp(0.0, 1.0);
+            self.brush.SetColor(&rgb(mix(0x3A3A3E, 0xFFFFFF, fill), 1.0));
+            self.brush.SetOpacity(alpha * (1.0 - end));
+            let r = (3.6 + 1.4 * fill) * breath * (1.0 + 0.5 * end) * s;
+            let x = cx + (i as f32 - 1.0) * 17.0 * s;
+            t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: cy }, radiusX: r, radiusY: r }, brush);
+        }
+    }
+
+    /// A row in the new look: the white runs in with a soft edge, the word being sung lifts a
+    /// little and settles, a long-held one higher (`held` 0-1).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_lyric_soft(&self, t: &ID2D1RenderTarget, laid: &(IDWriteTextLayout, f32), sung: f32, word: Option<(f32, f32, f32)>, held: f32, base: u32, cx: f32, cy: f32, size: f32, near: f32, room: f32, alpha: f32, outer: &Matrix3x2) {
+        let (layout, width) = laid;
+        let k = size.min(room / width);
+        let place = Matrix3x2::scale_around(k, k, Vector2 { X: cx, Y: cy }) * *outer;
+        t.SetTransform(&place);
+        let s = self.dpi_scale;
+        let half_h = LINE_H / 2.0 * s;
+        let origin = Vector2 { X: cx - width / 2.0, Y: cy - half_h };
+        let white = mix(0xFFFFFF, AWAY, 1.0 - near);
+        // White up to where the singing is, then fading to grey. A row that's all one or the
+        // other needs no gradient, which costs more to draw.
+        let front = origin.X + sung.min(width + SOFT * s);
+        let fill: ID2D1Brush = if word.is_none() && (sung <= 0.0 || sung >= width + SOFT * s) {
+            self.brush.SetColor(&rgb(if sung <= 0.0 { base } else { white }, 1.0));
+            self.brush.SetOpacity(alpha);
+            self.brush.clone().into()
+        } else {
+            let stop = |position: f32, hex: u32| D2D1_GRADIENT_STOP { position, color: rgb(hex, 1.0) };
+            let from = if sung <= 0.0 { base } else { white };
+            let Ok(stops) = t.CreateGradientStopCollection(&[stop(0.0, from), stop(1.0, base)], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: front - SOFT * s * 0.6, Y: cy }, endPoint: Vector2 { X: front + SOFT * s * 0.4, Y: cy } };
+            let Ok(fill) = t.CreateLinearGradientBrush(&props, None, &stops) else { return };
+            fill.SetOpacity(alpha);
+            fill.into()
+        };
+        let Some((a, b, part)) = word else {
+            return self.row_part(t, layout, origin, &fill, None, half_h, outer);
+        };
+        let (a, b) = (origin.X + a, origin.X + b);
+        self.row_part(t, layout, origin, &fill, Some((origin.X - 20.0 * s, a)), half_h, &place);
+        self.row_part(t, layout, origin, &fill, Some((b, origin.X + width + 20.0 * s)), half_h, &place);
+        // Up quickly as the word begins, back down as it ends.
+        let up = LIFT * (1.0 + 0.8 * held) * s * (part.clamp(0.0, 1.0).powf(0.6) * std::f32::consts::PI).sin();
+        t.SetTransform(&(Matrix3x2::translation(0.0, -up) * place));
+        self.row_part(t, layout, origin, &fill, Some((a, b)), half_h, outer);
+    }
+
+    /// The slice `x` of a laid-out row (None: all of it), then back to `outer`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn row_part(&self, t: &ID2D1RenderTarget, layout: &IDWriteTextLayout, origin: Vector2, brush: &ID2D1Brush, x: Option<(f32, f32)>, half_h: f32, outer: &Matrix3x2) {
+        if let Some((a, b)) = x {
+            t.PushAxisAlignedClip(&rect(a, origin.Y - 6.0, b, origin.Y + 2.0 * half_h + 6.0), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        t.DrawTextLayout(origin, layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        if x.is_some() {
+            t.PopAxisAlignedClip();
+        }
+        t.SetTransform(outer);
     }
 
     /// One row (laid out, with its width) centred on (cx, cy) at `size` × the full lyric size

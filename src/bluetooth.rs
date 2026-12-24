@@ -2,26 +2,31 @@
 //!
 //! - Lists the devices paired with this PC and which are connected (Windows' Bluetooth API).
 //! - Connects / disconnects Bluetooth audio devices (headphones, earbuds, speakers): their
-//!   Windows audio driver accepts a "reconnect" / "disconnect" request. This is the same
-//!   trick audio-switcher tools use, since Windows has no public "connect this device" call.
+//!   Windows audio drivers accept a "reconnect" / "disconnect" request, since Windows has no
+//!   public "connect this device" call. The drivers are asked directly, not through the
+//!   device's sound output: Windows may not have made one until the device connects.
 //! - Other devices (mice, keyboards, phones) connect on their own; clicking one does nothing.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows::core::GUID;
+use windows::core::{GUID, HSTRING};
 use windows::Win32::Devices::Bluetooth::*;
+use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+use windows::Win32::Devices::Properties::{DEVPKEY_Device_ContainerId, DEVPKEY_Device_FriendlyName, DEVPROPTYPE};
 use windows::Win32::Foundation::*;
-use windows::Win32::Media::Audio::*;
-use windows::Win32::Media::KernelStreaming::{IKsControl, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0, KSPROPERTY_TYPE_GET};
-use windows::Win32::System::Com::*;
+use windows::Win32::Media::KernelStreaming::{IOCTL_KS_PROPERTY, KSCATEGORY_AUDIO, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0, KSPROPERTY_TYPE_GET};
+use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-
-use crate::audio::{friendly_name, take_string};
 
 /// Posted to the notch window when the list changes.
 pub const WM_BLUETOOTH_UPDATE: u32 = WM_APP + 9;
+
+/// Seconds a device gets to connect: Windows alone needs up to 13 to give up on one that's
+/// off. It's asked again halfway, for one that was just being switched on.
+const PATIENCE: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -36,6 +41,7 @@ pub struct Device {
     pub name: String,
     pub connected: bool,
     pub kind: Kind,
+    pub address: u64,
 }
 
 #[derive(Clone, Default)]
@@ -43,13 +49,23 @@ pub struct State {
     /// False if Bluetooth is off or missing.
     pub available: bool,
     pub devices: Vec<Device>,
-    /// Name of a device we're connecting / disconnecting.
-    pub busy: Option<String>,
+    /// Address of the device we're connecting / disconnecting.
+    pub busy: Option<u64>,
+    /// (device address, what was asked: connect or disconnect) after a request that failed.
+    pub failed: Option<(u64, bool)>,
+}
+
+impl State {
+    /// What to say about a failed request, until the device gets there after all.
+    pub fn error(&self, device: &Device) -> Option<&'static str> {
+        let (address, connect) = self.failed?;
+        (address == device.address && device.connected != connect).then_some(if connect { "Couldn't connect. Is it switched on?" } else { "Couldn't disconnect" })
+    }
 }
 
 enum Command {
     List,
-    Toggle(String, bool),
+    Toggle(Device),
 }
 
 pub struct Bluetooth {
@@ -73,21 +89,29 @@ impl Bluetooth {
         self.state.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
+    /// Re-read the list, and forget an old error.
     pub fn refresh(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.failed = None;
+        }
+        self.reread();
+    }
+
+    pub fn reread(&self) {
         let _ = self.commands.send(Command::List);
     }
 
     /// Connect (or disconnect, if connected) an audio device.
     pub fn toggle(&self, device: &Device) {
         if let Ok(mut s) = self.state.lock() {
-            s.busy = Some(device.name.clone());
+            s.busy = Some(device.address);
+            s.failed = None;
         }
-        let _ = self.commands.send(Command::Toggle(device.name.clone(), device.connected));
+        let _ = self.commands.send(Command::Toggle(device.clone()));
     }
 }
 
 unsafe fn run(state: Arc<Mutex<State>>, commands: Receiver<Command>, notify: isize) {
-    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     let post = || {
         let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_BLUETOOTH_UPDATE, WPARAM(0), LPARAM(0));
     };
@@ -102,19 +126,24 @@ unsafe fn run(state: Arc<Mutex<State>>, commands: Receiver<Command>, notify: isi
     while let Ok(command) = commands.recv() {
         match command {
             Command::List => update(&state),
-            Command::Toggle(name, connected) => {
-                let done = set_connected(&name, !connected);
-                // Connecting takes a few seconds; watch for it.
-                for _ in 0..(if done { 8 } else { 1 }) {
-                    std::thread::sleep(Duration::from_millis(1000));
-                    update(&state);
-                    let now = state.lock().ok().and_then(|s| s.devices.iter().find(|d| d.name == name).map(|d| d.connected));
-                    if now == Some(!connected) {
+            Command::Toggle(device) => {
+                let connect = !device.connected;
+                let mut asked = request(device.address, &device.name, connect);
+                let mut done = false;
+                for second in 1..=PATIENCE {
+                    if !asked || done {
                         break;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                    update(&state);
+                    done = state.lock().is_ok_and(|s| s.devices.iter().any(|d| d.address == device.address && d.connected == connect));
+                    if !done && second == PATIENCE / 2 {
+                        asked = request(device.address, &device.name, connect);
                     }
                 }
                 if let Ok(mut s) = state.lock() {
                     s.busy = None;
+                    s.failed = (!done).then_some((device.address, connect));
                 }
                 update(&state);
             }
@@ -145,9 +174,7 @@ unsafe fn paired() -> Option<Vec<Device>> {
     loop {
         let len = info.szName.iter().position(|&c| c == 0).unwrap_or(info.szName.len());
         let name = String::from_utf16_lossy(&info.szName[..len]);
-        if !name.is_empty() && !out.iter().any(|d: &Device| d.name == name) {
-            out.push(Device { name, connected: info.fConnected.as_bool(), kind: kind(info.ulClassofDevice) });
-        }
+        add(&mut out, Device { name, connected: info.fConnected.as_bool(), kind: kind(info.ulClassofDevice), address: info.Address.Anonymous.ullLong });
         info = BLUETOOTH_DEVICE_INFO { dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32, ..Default::default() };
         if BluetoothFindNextDevice(find, &mut info).is_err() {
             break;
@@ -156,6 +183,13 @@ unsafe fn paired() -> Option<Vec<Device>> {
     let _ = BluetoothFindDeviceClose(find);
     out.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Some(out)
+}
+
+/// Each device once, by its address: two headphones can have the same name.
+fn add(list: &mut Vec<Device>, device: Device) {
+    if !device.name.is_empty() && !list.iter().any(|d| d.address == device.address) {
+        list.push(device);
+    }
 }
 
 /// The "major device class" in a Bluetooth class-of-device number.
@@ -168,48 +202,86 @@ fn kind(class: u32) -> Kind {
     }
 }
 
-/// Ask the Bluetooth audio driver(s) for `name` to connect or disconnect.
-/// Returns false if no Bluetooth audio driver matched.
-unsafe fn set_connected(name: &str, connect: bool) -> bool {
+/// One Bluetooth audio driver Windows has loaded: stereo or hands-free.
+struct Driver {
+    /// Its device path, lower case. Stereo ones have the device's address in it.
+    path: String,
+    /// Windows' id for the physical device: the same for all of one headphone's drivers.
+    container: Option<GUID>,
+    name: String,
+}
+
+/// Which of `drivers` belong to the device: the ones with its address, and the others of the
+/// same physical device. A headset with hands-free only is found by its name.
+fn drivers_of(drivers: &[Driver], address: u64, name: &str) -> Vec<usize> {
+    let address = format!("{address:012x}");
+    let container = drivers.iter().find(|d| d.path.contains(&address)).and_then(|d| d.container);
+    let mine = |d: &Driver| match container {
+        Some(_) => d.container == container,
+        None => d.path.contains(&address) || names_match(&d.name, name),
+    };
+    (0..drivers.len()).filter(|&i| mine(&drivers[i])).collect()
+}
+
+/// A property of a device Windows knows, as raw bytes.
+unsafe fn property(device: u32, key: &DEVPROPKEY) -> Vec<u8> {
+    let (mut kind, mut size) = (DEVPROPTYPE::default(), 0u32);
+    let _ = CM_Get_DevNode_PropertyW(device, key, &mut kind, None, &mut size, 0);
+    let mut bytes = vec![0u8; size as usize];
+    if size == 0 || CM_Get_DevNode_PropertyW(device, key, &mut kind, Some(bytes.as_mut_ptr()), &mut size, 0) != CR_SUCCESS {
+        return Vec::new();
+    }
+    bytes
+}
+
+/// The Bluetooth audio drivers that are loaded. They stay loaded while a device is paired,
+/// connected or not (unlike its sound output, which some devices only have once connected).
+unsafe fn drivers() -> Vec<Driver> {
+    let mut len = 0;
+    if CM_Get_Device_Interface_List_SizeW(&mut len, &KSCATEGORY_AUDIO, None, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
+        return Vec::new();
+    }
+    let mut paths = vec![0u16; len as usize];
+    if CM_Get_Device_Interface_ListW(&KSCATEGORY_AUDIO, None, &mut paths, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
+        return Vec::new();
+    }
+    let paths = paths.split(|&c| c == 0).map(|p| String::from_utf16_lossy(p).to_lowercase());
+    paths.filter(|p| p.contains("bthenum") || p.contains("bthhfenum")).map(|path| {
+        // The path is "\\?\<device id, # for \>#{interface}\name".
+        let id = path.trim_start_matches("\\\\?\\").split("#{6994ad04").next().unwrap_or_default().replace('#', "\\");
+        let mut device = 0;
+        let found = CM_Locate_DevNodeW(&mut device, &HSTRING::from(id), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS;
+        let read = |key| if found { property(device, key) } else { Vec::new() };
+        let container = <[u8; 16]>::try_from(read(&DEVPKEY_Device_ContainerId)).ok().map(|b| {
+            GUID::from_values(u32::from_le_bytes([b[0], b[1], b[2], b[3]]), u16::from_le_bytes([b[4], b[5]]), u16::from_le_bytes([b[6], b[7]]), [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]])
+        });
+        let name: Vec<u16> = read(&DEVPKEY_Device_FriendlyName).as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|&c| c != 0).collect();
+        Driver { path, container, name: String::from_utf16_lossy(&name) }
+    }).collect()
+}
+
+/// Ask a device's audio drivers to connect or disconnect it. False if none took the request.
+/// True only means they'll try: whether it worked shows in the device list.
+unsafe fn request(address: u64, name: &str, connect: bool) -> bool {
     // KSPROPSETID_BtAudio: KSPROPERTY_ONESHOT_RECONNECT = 0, KSPROPERTY_ONESHOT_DISCONNECT = 1
     const BT_AUDIO: GUID = GUID::from_u128(0x7fa06c40_b8f6_4c7e_8556_e8c33a12e54d);
-    let Ok(devices) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return false };
-    let mut done = false;
-    let mut seen: Vec<String> = Vec::new();
-    for flow in [eRender, eCapture] {
-        let Ok(endpoints) = devices.EnumAudioEndpoints(flow, DEVICE_STATE(DEVICE_STATEMASK_ALL)) else { continue };
-        for i in 0..endpoints.GetCount().unwrap_or(0) {
-            // Endpoint -> the driver ("KS filter") behind it.
-            let Ok(endpoint) = endpoints.Item(i) else { continue };
-            let Ok(topology) = endpoint.Activate::<IDeviceTopology>(CLSCTX_ALL, None) else { continue };
-            let Ok(connector) = topology.GetConnector(0) else { continue };
-            let Some(filter_id) = connector.GetDeviceIdConnectedTo().ok().and_then(|p| take_string(p)) else { continue };
-            if seen.contains(&filter_id) {
-                continue;
-            }
-            seen.push(filter_id.clone());
-            let wide: Vec<u16> = filter_id.encode_utf16().chain(Some(0)).collect();
-            let Ok(filter) = devices.GetDevice(windows::core::PCWSTR(wide.as_ptr())) else { continue };
-            let Some(filter_name) = friendly_name(&filter) else { continue };
-            if !names_match(&filter_name, name) {
-                continue;
-            }
-            let Ok(control) = filter.Activate::<IKsControl>(CLSCTX_ALL, None) else { continue };
-            let property = KSIDENTIFIER {
-                Anonymous: KSIDENTIFIER_0 {
-                    Anonymous: KSIDENTIFIER_0_0 { Set: BT_AUDIO, Id: if connect { 0 } else { 1 }, Flags: KSPROPERTY_TYPE_GET },
-                },
-            };
-            let mut returned = 0;
-            if control
-                .KsProperty(&property, std::mem::size_of::<KSIDENTIFIER>() as u32, std::ptr::null_mut(), 0, &mut returned)
-                .is_ok()
-            {
-                done = true;
-            }
-        }
+    let property = KSIDENTIFIER {
+        Anonymous: KSIDENTIFIER_0 {
+            Anonymous: KSIDENTIFIER_0_0 { Set: BT_AUDIO, Id: if connect { 0 } else { 1 }, Flags: KSPROPERTY_TYPE_GET },
+        },
+    };
+    let drivers = drivers();
+    let mut taken = false;
+    for i in drivers_of(&drivers, address, name) {
+        let path = HSTRING::from(drivers[i].path.as_str());
+        let access = GENERIC_READ.0 | GENERIC_WRITE.0;
+        let Ok(driver) = CreateFileW(&path, access, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) else { continue };
+        let mut returned = 0;
+        let size = std::mem::size_of::<KSIDENTIFIER>() as u32;
+        taken |= DeviceIoControl(driver, IOCTL_KS_PROPERTY, Some(&property as *const _ as *const _), size, None, 0, Some(&mut returned), None).is_ok();
+        let _ = CloseHandle(driver);
     }
-    done
+    taken
 }
 
 /// "AirPods Pro" matches drivers named "AirPods Pro", "AirPods Pro Stereo", "AirPods Pro Hands-Free",

@@ -29,28 +29,54 @@
 // No console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod action;
 mod animation;
+mod apps;
 mod audio;
 mod bluetooth;
 mod brightness;
+mod calendar;
+mod ear;
 mod edge;
 mod frame;
 mod claude;
 mod claude_view;
+mod clip;
+mod desk;
+mod dock;
+mod dock_view;
 mod downloads;
+mod finder;
+mod games;
 mod gfx;
 mod keys;
+mod look;
 mod lyrics;
 mod lyrics_view;
 mod media;
+mod menu;
+mod meter;
+mod jump;
+mod missing;
+mod prefs_view;
 mod music;
 mod network_page;
+mod pics;
 mod privacy;
+mod quick;
 mod radios;
+mod retry;
+mod sheet;
 mod shelf;
 mod strip;
+mod songclock;
+mod spectrum;
 mod spring;
 mod startup;
+mod stage;
+mod start;
+mod windhawk;
+mod winsettings;
 mod stats;
 mod settings;
 mod settings_card;
@@ -67,6 +93,7 @@ mod shelf_ui;
 mod sizes;
 mod sysinfo;
 mod tray;
+mod tray_host;
 mod typing;
 mod wifi;
 
@@ -74,6 +101,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use action::Action;
 use edge::{Edge, EDGES};
 use gfx::{rect, rgb, Gfx, Icon};
 use media::{Command, Media, MediaSnapshot, Repeat, Session, Status, WM_MEDIA_UPDATE};
@@ -100,10 +128,12 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 // ---- Layout, in logical pixels (scaled by the monitor's DPI) ----
 const CANVAS_W: f32 = 700.0; // window size: big enough for the open card + spring overshoot
-const CANVAS_H: f32 = 420.0; // tall enough for the Controls page with a device list open
+const CANVAS_H: f32 = 440.0; // tall enough for Settings and for Controls with a list open
 
 // Notch sizes (width, height). Flush with the top edge of the screen.
 const CLOSED: (f32, f32) = (270.0, 32.0); // closed: always the Home view (time, day, battery)
+/// Closed while a song with lyrics is loaded (new look).
+const LYRIC_CLOSED: (f32, f32) = (390.0, 32.0);
 /// The open card: one width for every page, so switching pages only slides the content.
 const CARD_W: f32 = 604.0;
 const HOME_H: f32 = 112.0; // Home page (clock card, design 6A) incl. the page dots
@@ -148,7 +178,7 @@ const TAB_GENERAL: usize = 0;
 const TAB_MOTION: usize = 1;
 const TAB_PAGES: usize = 2;
 /// Shown under About in Settings.
-const ABOUT_VERSION: &str = "V-R1.06";
+const ABOUT_VERSION: &str = "V-R1.07";
 const ABOUT_AUTHOR: &str = "DRIPWOO";
 /// The notch while files are dragged over it (the drop zone).
 const DROP: (f32, f32) = (CARD_W, 140.0);
@@ -207,6 +237,8 @@ const HELD_NOTE_FOR: Duration = Duration::from_secs(10);
 /// The music timer while lyrics move on screen (see update_ticker).
 const LYRICS_TICK_MS: u32 = 15;
 /// Extra Music page height for the lyrics block (line before, line sung, next line).
+/// ...and in the tall view.
+const LYRICS_TALL_H: f32 = 224.0;
 const LYRICS_H: f32 = 96.0; // room for a two-row middle line between its neighbours
 /// When the pointer leaves the open notch, wait this long before closing (it may come back).
 const LEAVE_TIMER: usize = 7;
@@ -219,6 +251,10 @@ const BAR_POLL_TIMER: usize = 8;
 const BAR_POLL_MS: u32 = 100;
 /// Posted (by the window-event hooks) to re-check whether an app covers the screen.
 const WM_CHECK_COVER: u32 = WM_APP + 11;
+/// Re-reads the keyboard language after the bar switched it.
+const LANG_TIMER: usize = 14; // 13 is clip.rs's
+/// Watches the windows' edges for the strips, after something happened to them (desk.rs).
+const STRIP_TIMER: usize = 15;
 /// Blinks the caret in the Wi-Fi password field.
 const CARET_TIMER: usize = 9;
 
@@ -238,70 +274,6 @@ const WM_MOUSEHWHEEL: u32 = 0x020E;
 /// Wheel/touchpad distance that switches one page (120 = one wheel notch).
 const SCROLL_STEP: i32 = 60;
 
-/// Something clickable in the open card.
-#[derive(Clone, PartialEq)]
-enum Action {
-    Tab(String),
-    Previous,
-    PlayPause,
-    Next,
-    Shuffle,
-    Repeat,
-    Seek { x0: f32, x1: f32 },
-    /// Hovering the camera (privacy::CAMERA) or mic (privacy::MIC) indicator: show who's using it.
-    Privacy(u8),
-    /// The click strips at the card's left / right edges.
-    PagePrev,
-    PageNext,
-    /// Controls page: the sliders (press and drag), mute, the device pickers and their rows.
-    /// A slider from x0 to x1 (left → right; bottom → top when `vertical`).
-    Volume { x0: f32, x1: f32, vertical: bool },
-    Brightness { x0: f32, x1: f32, vertical: bool },
-    Mute,
-    Picker { input: bool },
-    Device { id: String, input: bool },
-    /// Network page: open/close the Wi-Fi (bt = false) or Bluetooth list; rescan; pick one.
-    NetList { bt: bool },
-    WifiRefresh,
-    Wifi(String),
-    Bt(String),
-    /// The on/off switch on the Wi-Fi (bt = false) or Bluetooth tile.
-    Radio { bt: bool },
-    /// The pin in the card's top-right corner: keeps the notch open.
-    Pin,
-    /// Shelf page: a file tile (press and drag it out), its remove button, "Clear all".
-    ShelfItem(usize),
-    ShelfRemove(usize),
-    ShelfClear,
-    /// Wi-Fi password row: the text field, show/hide, Join.
-    PwField,
-    PwShow,
-    PwJoin,
-    /// The gear on Home (opens Settings) and Settings' Done button.
-    OpenSettings,
-    CloseSettings,
-    SettingsTab(usize),
-    Startup,
-    AlwaysShow,
-    /// Settings > General > Replace Windows pop-ups.
-    ReplaceFlyouts,
-    Lyrics,
-    MusicFull,
-    /// Settings > Motion > Animation speed option.
-    Speed(usize),
-    /// Settings > General > Paused music option (index into PAUSED_HIDE).
-    PausedHide(usize),
-    /// Settings > Motion > Hover delay box (click to type in it).
-    DelayBox,
-    /// Settings > Motion > Open on: Hover / Click / Both.
-    OpenMode(usize),
-    /// Settings > General > Position: index into EDGES.
-    Edge(usize),
-    /// Settings: a page's show/hide switch, and its drag handle (press and drag to reorder).
-    TabToggle(Page),
-    TabGrip(usize),
-}
-
 /// The pages of the open card, left to right.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -312,6 +284,7 @@ pub enum Page {
     Network,
     System,
     Claude,
+    Clipboard,
 }
 
 /// What the closed notch's slider shows after a key press.
@@ -335,13 +308,6 @@ struct Note {
     colour: u32,
     text: String,
     short: String,
-}
-
-impl Action {
-    /// Buttons you can click (hand cursor); the privacy indicators are hover-only.
-    fn clickable(&self) -> bool {
-        !matches!(self, Action::Privacy(_))
-    }
 }
 
 struct App {
@@ -373,6 +339,36 @@ struct App {
     last_frame: Option<Instant>,
     animating: bool,
     hovered: bool,
+    /// The new look's animations (look.rs).
+    fx: RefCell<look::Fx>,
+    /// The sound's level, for the waveform (meter.rs).
+    meter: RefCell<meter::Meter>,
+    /// The redesigned desktop: the bar along the top and the dock (desk.rs), while it's on.
+    desk: Option<desk::Desk>,
+    /// What's dropped down from its top bar.
+    menu: Option<menu::Menu>,
+    /// Start, or search (start.rs), while it's open.
+    start: Option<start::Start>,
+    /// Settings (prefs_view.rs), while it's open.
+    prefs_view: Option<prefs_view::PrefsView>,
+    /// Windhawk is on this PC.
+    has_windhawk: bool,
+    /// The day picked in the calendar: (year, month, day).
+    cal_day: Option<(i32, i32, i32)>,
+    /// What Home shows under the time: 0 the date, then calendar::facts.
+    fact: usize,
+    /// Starts ahead of other startup apps (read when Settings opens).
+    first: bool,
+    /// Home's calendar: the month shown, counted from this one (None: closed).
+    cal: Option<i32>,
+    /// Clipboard history (clip.rs), newest first; first row shown; the top row was just copied.
+    clips: Vec<clip::Clip>,
+    clip_scroll: usize,
+    clip_done: bool,
+    /// Quick row (quick.rs): app volumes open, keeping the PC awake, Windows in dark mode.
+    mixer: bool,
+    awake: bool,
+    dark: bool,
     // Now Playing
     media: Media,
     sessions: Vec<Session>,
@@ -385,6 +381,10 @@ struct App {
     // Mouse
     hits: Vec<(D2D_RECT_F, Action)>,
     hover_action: Option<Action>,
+    /// What the mouse button went down on: only letting go of that one is a click.
+    pressed: Option<Action>,
+    /// The pointer on the open card, in the content's pixels.
+    pointer: Option<(f32, f32)>,
     /// A short message shown in place of the artist, e.g. "Apple Music doesn't let…".
     notice: Option<String>,
     // Idle info
@@ -430,10 +430,27 @@ struct App {
     music_mix: Spring,
     /// Music is playing or paused (keeps the notch out of the thin bar).
     music: bool,
+    /// Hears Apple Music start and stop (ear.rs).
+    ear: ear::Ear,
+    ears: songclock::Ears,
+    /// When a song played to its end, until the next one's title arrives.
+    ended: Option<Instant>,
+    /// Where we last sent a player, until it reports back: (session, title, seconds, when).
+    sought: Option<(String, String, f64, Instant)>,
+    /// Clocks for players that report whole seconds, by session (songclock.rs).
+    clocks: HashMap<String, songclock::SongClock>,
+    /// How precisely each player reports its position (music::only_whole).
+    whole: HashMap<String, Option<f64>>,
+    /// The Music page shows the tall lyrics view (new look, top and bottom).
+    lyrics_tall: bool,
     /// Synced lyrics: (song key, lines) for the song playing; empty lines = none found.
     lyrics: Option<(String, lyrics::Lines)>,
     /// The song lyrics were last asked for (asked the moment it starts).
     lyrics_asked: Option<String>,
+    /// The length it was last asked with, how many times, and when the song came up (ask_lyrics).
+    lyrics_len: Option<f64>,
+    lyrics_tries: u8,
+    lyrics_since: Instant,
     /// Lyric lines laid out once (lyrics_view.rs): key "height|text" -> (layout, width px).
     lyric_layouts: RefCell<HashMap<String, (windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, f32)>>,
     /// The song the new-song pop-up last announced (see `announce`).
@@ -456,6 +473,14 @@ struct App {
     covered: bool,
     /// A full-screen app is in front: the notch is hidden, its drawing surfaces freed.
     fullscreen: bool,
+    /// The full-screen window in front, and whether it's a game: then everything is Windows'.
+    full_app: isize,
+    game: bool,
+    /// Shown for a moment over a full-screen app: a key changed the volume or the brightness.
+    peeking: bool,
+    /// The bar and the dock are shown over a full-screen app, with Start: true. On their way
+    /// out again: false.
+    over_full: Option<bool>,
     /// When the pointer arrived on the bar (it opens after the hover delay).
     dwell_since: Option<Instant>,
     /// The window lets clicks through (bar mode).
@@ -583,6 +608,23 @@ impl App {
             last_frame: None,
             animating: false,
             hovered: false,
+            fx: RefCell::new(look::Fx::new()),
+            meter: RefCell::new(meter::Meter::new()),
+            desk: None,
+            menu: None,
+            start: None,
+            prefs_view: None,
+            has_windhawk: windhawk::here(),
+            cal_day: None,
+            fact: 0,
+            first: false,
+            cal: None,
+            clips: Vec::new(),
+            clip_scroll: 0,
+            clip_done: false,
+            mixer: false,
+            awake: false,
+            dark: false,
             media: Media::start(hwnd),
             sessions: Vec::new(),
             selected: None,
@@ -591,6 +633,8 @@ impl App {
             tick_ms: 0,
             hits: Vec::new(),
             hover_action: None,
+            pressed: None,
+            pointer: None,
             notice: None,
             clock: sysinfo::clock(),
             battery: sysinfo::battery(),
@@ -618,8 +662,18 @@ impl App {
             hud_mix: Spring::new(0.0),
             music_mix: Spring::new(0.0),
             music: false,
+            ear: ear::Ear::start(hwnd),
+            ears: Default::default(),
+            ended: None,
+            sought: None,
+            clocks: HashMap::new(),
+            whole: HashMap::new(),
+            lyrics_tall: false,
             lyrics: None,
             lyrics_asked: None,
+            lyrics_len: None,
+            lyrics_tries: 0,
+            lyrics_since: Instant::now(),
             lyric_layouts: RefCell::new(HashMap::new()),
             last_song: None,
             media_seen: false,
@@ -631,6 +685,10 @@ impl App {
             pinned: false,
             covered: false,
             fullscreen: false,
+            full_app: 0,
+            game: false,
+            peeking: false,
+            over_full: None,
             dwell_since: None,
             click_through: false,
             wifi: wifi::Wifi::start(hwnd),
@@ -724,7 +782,11 @@ impl App {
             ..Default::default()
         };
         let _ = GetMonitorInfoW(monitor, &mut info);
-        let (x, y) = self.prefs.edge.place(info.rcMonitor, info.rcWork, self.px_w, self.px_h);
+        let mut work = info.rcWork;
+        if self.desk.is_some() {
+            work.top = info.rcMonitor.top; // in our own bar, not under it
+        }
+        let (x, y) = self.prefs.edge.place(info.rcMonitor, work, self.px_w, self.px_h);
         let _ = SetWindowPos(
             self.hwnd,
             Some(HWND_TOPMOST),
@@ -773,6 +835,9 @@ impl Drop for App {
 }
 
 fn main() -> Result<()> {
+    if dock::guarding() {
+        return Ok(());
+    }
     window::run()
 }
 

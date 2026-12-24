@@ -119,7 +119,7 @@ impl App {
             }
             0x16 => {
                 // Ctrl+V
-                if let Some(text) = shelf::clipboard_text(self.hwnd) {
+                if let Some(text) = clip::clipboard_text(self.hwnd) {
                     self.pw_text.extend(text.chars().filter(|c| !c.is_control()));
                 }
             }

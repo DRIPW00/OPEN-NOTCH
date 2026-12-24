@@ -137,7 +137,8 @@ impl App {
         if self.shadow_hwnd.is_invalid() {
             return;
         }
-        let key = ((self.width.value * 2.0).round() as i32, (self.height.value * 2.0).round() as i32);
+        // The new look has none: cleared once.
+        let key = if self.fancy() { (0, 0) } else { ((self.width.value * 2.0).round() as i32, (self.height.value * 2.0).round() as i32) };
         if key == self.shadow_key {
             return;
         }
@@ -162,7 +163,7 @@ impl App {
         };
         // No shadow on the thin bar; full shadow once the notch is its normal size. A little
         // deeper and softer when open.
-        let strength = self.off_bar();
+        let strength = self.halo();
         let open = self.openness().clamp(0.0, 1.0);
         let (w, h) = self.shape_size(self.width.value, self.height.value);
         let notch = Outline {

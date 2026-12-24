@@ -35,6 +35,11 @@ pub fn now() -> SYSTEMTIME {
     unsafe { GetLocalTime() }
 }
 
+/// How long Windows has been running.
+pub fn uptime_secs() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() / 1000 }
+}
+
 /// Milliseconds until the next minute starts (plus a little margin).
 pub fn ms_to_next_minute() -> u32 {
     let t = now();
@@ -99,4 +104,31 @@ pub fn battery() -> Option<Battery> {
         seconds_left: (status.ACLineStatus != 1 && status.BatteryLifeTime != u32::MAX && status.BatteryLifeTime > 0)
             .then_some(status.BatteryLifeTime),
     })
+}
+
+/// Windows' first day of the week, 0 = Sunday.
+pub fn first_weekday() -> i32 {
+    let mut buffer = [0u16; 4];
+    let n = unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_IFIRSTDAYOFWEEK, Some(&mut buffer)) };
+    // Windows counts from Monday = 0.
+    text(&buffer, n).parse::<i32>().map_or(0, |d| (d + 1) % 7)
+}
+
+/// A date formatted in Windows' language.
+fn date_text(year: i32, month: i32, day: i32, format: PCWSTR) -> String {
+    let date = SYSTEMTIME { wYear: year as u16, wMonth: month as u16, wDay: day as u16, ..Default::default() };
+    let mut buffer = [0u16; 64];
+    let n = unsafe { GetDateFormatEx(PCWSTR::null(), ENUM_DATE_FORMATS_FLAGS(0), Some(&date), format, Some(&mut buffer), PCWSTR::null()) };
+    text(&buffer, n)
+}
+
+/// "December"
+pub fn month_name(year: i32, month: i32) -> String {
+    date_text(year, month, 1, w!("MMMM"))
+}
+
+/// A weekday's first letter (0 = Sunday).
+pub fn weekday_letter(day: i32) -> String {
+    // 2 January 2000 was a Sunday.
+    date_text(2000, 1, 2 + day, w!("ddd")).chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default()
 }

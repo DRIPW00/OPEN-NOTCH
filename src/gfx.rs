@@ -42,6 +42,7 @@ pub enum Icon {
     ChevronDown,
     Check,
     Wifi,
+    WifiPart(u32),
     Bluetooth,
     Refresh,
     Lock,
@@ -52,11 +53,22 @@ pub enum Icon {
     Gear,
     Grip,
     CapsLock,
+    Moon,
+    Cup,
+    Mixer,
+    MicOff,
+    Clip,
+    Power,
+    SignOut,
+    Search,
+    Apps,
+    Info,
 }
 
 /// Icons as 24×24 SVG-style paths (same shapes as the design).
 /// `true` = filled, `false` = drawn as a 2px line.
-const ICONS: [(Icon, bool, &str); 29] = [
+const ICONS: [(Icon, bool, &str); 43] = [
+    (Icon::Info, false, "M12 3 A9 9 0 1 1 12 21 A9 9 0 1 1 12 3 Z M12 11 V16.5 M12 7.4 V7.8"),
     (Icon::Previous, true, "M19 20 L9 12 L19 4 Z M4 4 H6.5 V20 H4 Z"),
     (Icon::Next, true, "M5 4 L15 12 L5 20 Z M17.5 4 H20 V20 H17.5 Z"),
     (Icon::Play, true, "M7 4 L20 12 L7 20 Z"),
@@ -104,6 +116,11 @@ const ICONS: [(Icon, bool, &str); 29] = [
         false,
         "M2 9 A15 15 0 0 1 22 9 M5.5 12.5 A10 10 0 0 1 18.5 12.5 M8.8 16 A5 5 0 0 1 15.2 16 M11.9 19.5 L12.1 19.5",
     ),
+    // The same in parts, from the dot outwards.
+    (Icon::WifiPart(0), false, "M11.9 19.5 L12.1 19.5"),
+    (Icon::WifiPart(1), false, "M8.8 16 A5 5 0 0 1 15.2 16"),
+    (Icon::WifiPart(2), false, "M5.5 12.5 A10 10 0 0 1 18.5 12.5"),
+    (Icon::WifiPart(3), false, "M2 9 A15 15 0 0 1 22 9"),
     (Icon::Bluetooth, false, "M7 7 L17 17 L12 22 V2 L17 7 L7 17"),
     (Icon::Refresh, false, "M21 12 A9 9 0 1 1 18.4 5.6 M21 3 V9 H15"),
     (Icon::Lock, false, "M8 11 V7 A4 4 0 0 1 16 7 V11 M5 11 H19 V21 H5 Z"),
@@ -121,6 +138,15 @@ const ICONS: [(Icon, bool, &str); 29] = [
     (Icon::Grip, false, "M9 6 L9 6.1 M15 6 L15 6.1 M9 12 L9 12.1 M15 12 L15 12.1 M9 18 L9 18.1 M15 18 L15 18.1"),
     // Caps Lock: an outlined up arrow over a bar.
     (Icon::CapsLock, false, "M12 3.5 L20 12 H15.5 V16 H8.5 V12 H4 Z M8.5 20 H15.5"),
+    (Icon::Moon, false, "M20 14.5 A8.5 8.5 0 1 1 9.5 4 A7 7 0 0 0 20 14.5 Z"),
+    (Icon::Cup, false, "M4 9 H16 V14 A5 5 0 0 1 11 19 H9 A5 5 0 0 1 4 14 Z M16 10 H18 A2.5 2.5 0 0 1 18 15 H16 M8 3 V6 M12 3 V6"),
+    (Icon::Mixer, false, "M6 4 V9 M6 13 V20 M12 4 V5 M12 9 V20 M18 4 V13 M18 17 V20 M4 11 H8 M10 7 H14 M16 15 H20"),
+    (Icon::MicOff, false, "M12 2 A3 3 0 0 0 9 5 V12 A3 3 0 0 0 15 12 V5 A3 3 0 0 0 12 2 Z M19 10 V12 A7 7 0 0 1 5 12 V10 M12 19 V22 M4 4 L20 20"),
+    (Icon::Clip, false, "M9 3.5 H15 V7 H9 Z M9 5 H6 V21 H18 V5 H15"),
+    (Icon::Power, false, "M12 3 V12 M7 6.8 A8 8 0 1 0 17 6.8"),
+    (Icon::SignOut, false, "M13 4 H5 V20 H13 M10 12 H21 M17 8 L21 12 L17 16"),
+    (Icon::Search, false, "M10.5 4 A6.5 6.5 0 1 1 10.5 17 A6.5 6.5 0 1 1 10.5 4 Z M15.3 15.3 L20.5 20.5"),
+    (Icon::Apps, false, "M4 4 H10 V10 H4 Z M14 4 H20 V10 H14 Z M4 14 H10 V20 H4 Z M14 14 H20 V20 H14 Z"),
 ];
 
 pub struct Fonts {
@@ -136,6 +162,8 @@ pub struct Fonts {
     pub clock: IDWriteTextFormat,
     pub clock_day: IDWriteTextFormat,
     pub clock_big: IDWriteTextFormat,
+    /// The new look's Home clock.
+    pub clock_huge: IDWriteTextFormat,
     pub marker: IDWriteTextFormat,
     pub date: IDWriteTextFormat,
     pub date_day: IDWriteTextFormat,
@@ -235,6 +263,28 @@ impl Gfx {
             target.DrawGeometry(geometry, brush, 2.0, &self.round);
         }
         target.SetTransform(&outer);
+    }
+
+    /// The Wi-Fi icon with `lit` of its four parts bright and the rest dim.
+    pub unsafe fn wifi(&self, target: &ID2D1RenderTarget, lit: u32, cx: f32, cy: f32, size: f32, brush: &ID2D1Brush) {
+        let full = brush.GetOpacity();
+        for part in 0..4 {
+            brush.SetOpacity(if part < lit { full } else { full * 0.28 });
+            self.icon(target, Icon::WifiPart(part), cx, cy, size, brush);
+        }
+        brush.SetOpacity(full);
+    }
+
+    /// A line through `points` with round ends and joints.
+    pub unsafe fn polyline(&self, target: &ID2D1RenderTarget, start: Vector2, points: &[Vector2], width: f32, brush: &ID2D1Brush) {
+        let Ok(geometry) = self.factory.CreatePathGeometry() else { return };
+        let Ok(sink) = geometry.Open() else { return };
+        sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddLines(points);
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        if sink.Close().is_ok() {
+            target.DrawGeometry(&geometry, brush, width, &self.round);
+        }
     }
 
     /// A dashed rounded outline (drop zones).
@@ -380,6 +430,7 @@ unsafe fn make_fonts(dwrite: &IDWriteFactory, family: &HSTRING, s: f32) -> Resul
         clock: make(15.0, DWRITE_FONT_WEIGHT_BOLD, leading)?,
         clock_day: make(15.0, DWRITE_FONT_WEIGHT_BOLD, leading)?,
         clock_big: make(34.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, leading)?,
+        clock_huge: make(48.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, leading)?,
         marker: make(13.0, DWRITE_FONT_WEIGHT_MEDIUM, leading)?,
         date: make(13.0, DWRITE_FONT_WEIGHT_NORMAL, leading)?,
         date_day: make(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, leading)?,

@@ -14,6 +14,10 @@ const STRIP_BOTTOM: f32 = 44.0;
 const RING_R: f32 = 24.0;
 const RING_W: f32 = 5.0;
 const BUTTON_R: f32 = 19.0;
+/// Extra height on Controls for the new look's quick toggles.
+pub(crate) const QUICK_ROWS: f32 = 54.0;
+/// Entrance (look.rs): things this far apart down the strip come in one after the other.
+const ITEM_PX: f32 = 58.0;
 
 /// Each page's column on the strip, page arrows included (design pixels).
 pub(crate) fn strip_height(page: Page) -> f32 {
@@ -23,11 +27,16 @@ pub(crate) fn strip_height(page: Page) -> f32 {
         Page::Controls => 592.0,
         Page::Shelf => 590.0,
         Page::Network => 322.0,
-        Page::System | Page::Claude => 470.0,
+        Page::System | Page::Claude | Page::Clipboard => 470.0,
     }
 }
 
 impl App {
+    /// A page's column on the strip in the current look.
+    pub(crate) fn strip_h(&self, page: Page) -> f32 {
+        strip_height(page) + if page == Page::Controls && self.fancy() { QUICK_ROWS } else { 0.0 }
+    }
+
     /// Curve where the notch meets its edge: bigger on a side edge, so the strip flows out of it.
     pub(crate) fn shoulder(&self) -> f32 {
         if self.prefs.edge.sideways() { SIDE_SHOULDER } else { SHOULDER }
@@ -38,10 +47,11 @@ impl App {
         self.prefs.edge.sideways()
             && !self.in_settings
             && match self.page_kind() {
-                Page::Controls => self.picker.is_none(),
+                Page::Home => self.cal.is_none(), // the month needs the wider side card
+                Page::Controls => self.picker.is_none() && !self.mixer,
                 Page::Music => self.lyric_lines().is_none(), // lyrics need the wider side card
                 Page::Network => self.net_list.is_none(),
-                Page::Claude => false,
+                Page::Claude | Page::Clipboard => false,
                 _ => true,
             }
     }
@@ -54,13 +64,14 @@ impl App {
             Page::Controls => self.strip_controls(t, brush, alpha),
             Page::Shelf => self.strip_shelf(t, brush, alpha),
             Page::Network => self.strip_network(t, brush, alpha),
-            Page::System | Page::Claude => self.strip_system(t, brush, alpha),
+            Page::System | Page::Claude | Page::Clipboard => self.strip_system(t, brush, alpha),
         }
     }
 
     /// A line of text centred on the strip, `top`..`bottom` (design pixels).
     unsafe fn strip_text(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, text: &str, font: &IDWriteTextFormat, top: f32, bottom: f32) {
         let (s, cx) = (self.dpi_scale, self.px_w as f32 / 2.0);
+        self.stagger(t, (top / ITEM_PX) as usize);
         self.centred_text(text, font, cx - (STRIP_W / 2.0 - 6.0) * s, cx + (STRIP_W / 2.0 - 6.0) * s, top * s, bottom * s, t, brush);
     }
 
@@ -69,7 +80,8 @@ impl App {
     unsafe fn strip_button(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, cy: f32, icon: Icon, fill: u32, icon_colour: u32, action: Option<Action>, alpha: f32, hits: &mut Vec<(D2D_RECT_F, Action)>) {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
-        let r = BUTTON_R;
+        self.stagger(t, (cy / ITEM_PX) as usize);
+        let r = BUTTON_R * action.as_ref().map_or(1.0, |a| self.give(a));
         let hot = action.is_some() && self.hover_action == action;
         self.brush.SetOpacity(alpha * if hot { 0.85 } else { 1.0 });
         self.brush.SetColor(&rgb(if hot && fill == 0x1C1C1E { 0x2C2C2E } else { fill }, 1.0));
@@ -87,7 +99,10 @@ impl App {
     unsafe fn strip_ring(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, cy: f32, value: Option<f32>, colour: u32, inside: std::result::Result<Icon, &str>, under: &str, alpha: f32) {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
-        let (r, width) = (RING_R * s, RING_W * s);
+        let hot = self.over(("strip", cy as i32), &rect(cx - 40.0 * s, (cy - RING_R - 4.0) * s, cx + 40.0 * s, (cy + RING_R + 25.0) * s));
+        let (r, width) = ((RING_R + 1.5 * hot) * s, (RING_W + 1.5 * hot) * s);
+        self.stagger(t, (cy / ITEM_PX) as usize);
+        let value = value.map(|v| self.fx_fill(look::fx_id(("strip", cy as i32)), v));
         self.brush.SetOpacity(alpha);
         self.brush.SetColor(&rgb(0x2C2C2E, 1.0));
         t.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy * s }, radiusX: r, radiusY: r }, brush, width, None);
@@ -123,6 +138,8 @@ impl App {
         self.strip_text(t, brush, &self.clock.day, &fonts.tile_number, 128.0, 158.0);
         self.brush.SetColor(&rgb(0x98989F, 1.0));
         self.strip_text(t, brush, &self.clock.month, &fonts.date, 158.0, 174.0);
+        let half = (STRIP_W / 2.0 - 8.0) * s;
+        hits.push((rect(cx - half, 112.0 * s, cx + half, 176.0 * s), Action::CalToggle));
         if let Some(b) = &self.battery {
             let inside = if b.charging { Ok(Icon::Bolt) } else { Err("") };
             self.strip_ring(t, brush, 214.0, Some(b.percent as f32 / 100.0), Self::battery_colour(b), inside, &format!("{}%", b.percent), alpha);
@@ -303,6 +320,22 @@ impl App {
         self.brush.SetOpacity(alpha);
         self.brush.SetColor(&rgb(0x98989F, 1.0));
         self.strip_text(t, brush, &input, &self.gfx.fonts.caption, 516.0, 529.0);
+        if self.fancy() {
+            // The quick toggles, two by two (the app list opens in the side card).
+            for (i, (action, icon, _, on)) in self.quick_items().into_iter().enumerate() {
+                self.stagger(t, 9 + i / 2);
+                let (x, y) = (cx + if i % 2 == 0 { -17.0 } else { 17.0 } * s, (551.0 + (i / 2) as f32 * 31.0) * s);
+                let r = 13.5 * s * self.give(&action);
+                let lit = self.fx_val(look::kept(("strip-quick", i)), if on { 1.0 } else { 0.0 }, if on { 1.0 } else { 0.0 }).clamp(0.0, 1.0);
+                self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+                self.brush.SetOpacity(alpha * (0.1 + 0.08 * self.hot(&action) + 0.8 * lit));
+                t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: r, radiusY: r }, brush);
+                self.brush.SetOpacity(alpha);
+                self.brush.SetColor(&rgb(look::mix(0xFFFFFF, 0x000000, lit), 1.0));
+                self.gfx.icon(t, icon, x, y, 13.0 * s, brush);
+                hits.push((rect(x - 15.0 * s, y - 15.0 * s, x + 15.0 * s, y + 15.0 * s), action));
+            }
+        }
         hits
     }
 
@@ -314,7 +347,7 @@ impl App {
         let hovered = |a: &Action| self.hover_action.as_ref() == Some(a);
         let clear = Action::ShelfClear;
         self.brush.SetOpacity(alpha);
-        self.brush.SetColor(&rgb(if hovered(&clear) { 0x3A3A3C } else { 0x1C1C1E }, 1.0));
+        self.brush.SetColor(&rgb(look::mix(0x1C1C1E, 0x3A3A3C, self.hot(&clear)), 1.0));
         t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: 38.0 * s }, radiusX: 13.0 * s, radiusY: 13.0 * s }, brush);
         self.brush.SetColor(&rgb(0x98989F, 1.0));
         self.gfx.icon(t, Icon::Close, cx, 38.0 * s, 11.0 * s, brush);
@@ -336,7 +369,7 @@ impl App {
                 t.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(x, top * s, x + thumb * s, (top + thumb) * s), radiusX: 12.0 * s, radiusY: 12.0 * s }, brush, 1.5 * s, None);
                 let (rx, ry) = (x + (thumb - 2.0) * s, (top + 2.0) * s);
                 self.brush.SetOpacity(alpha);
-                self.brush.SetColor(&rgb(if hovered(&remove) { 0x636366 } else { 0x3A3A3C }, 1.0));
+                self.brush.SetColor(&rgb(look::mix(0x3A3A3C, 0x636366, self.hot(&remove)), 1.0));
                 t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: rx, Y: ry }, radiusX: 9.0 * s, radiusY: 9.0 * s }, brush);
                 self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
                 self.gfx.icon(t, Icon::Close, rx, ry, 9.0 * s, brush);
@@ -403,7 +436,7 @@ impl App {
             t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy * s }, radiusX: r * s, radiusY: r * s }, brush);
             self.brush.SetOpacity(alpha);
             self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
-            self.gfx.icon(t, icon, cx, cy * s, 22.0 * s, brush);
+            self.draw_net_icon(t, icon, on, cx, cy * s, 22.0 * s, brush);
             hits.push((rect(cx - (r + 4.0) * s, (cy - r - 4.0) * s, cx + (r + 4.0) * s, (cy + r + 4.0) * s), action));
             self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
             self.strip_text(t, brush, name, &self.gfx.fonts.small_center, cy + r + 6.0, cy + r + 22.0);
@@ -447,7 +480,6 @@ impl App {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let h = self.layout.1 * s;
-        let hovered = |a: &Action| self.hover_action.as_ref() == Some(a);
         let set = |hex: u32, a: f32| {
             self.brush.SetColor(&rgb(hex, 1.0));
             self.brush.SetOpacity(a * alpha);
@@ -455,16 +487,16 @@ impl App {
         // Pin, in the top corner away from the edge.
         let pin = Action::Pin;
         let px = cx + (STRIP_W / 2.0 - 16.0) * s * if self.prefs.edge == Edge::Left { 1.0 } else { -1.0 };
-        set(if self.pinned || hovered(&pin) { 0xFFFFFF } else { 0x636366 }, 1.0);
+        set(if self.pinned { 0xFFFFFF } else { look::mix(0x636366, 0xFFFFFF, self.hot(&pin)) }, 1.0);
         self.gfx.icon(t, if self.pinned { Icon::PinSolid } else { Icon::Pin }, px, 14.0 * s, 12.0 * s, brush);
         hits.insert(0, (rect(px - 13.0 * s, 0.0, px + 13.0 * s, 26.0 * s), pin));
 
         // Settings, on Home (fades with the slide).
         let home_near = (1.0 - ring_offset(0, pos, count.max(1)).abs()).clamp(0.0, 1.0);
-        if home_near > 0.01 {
+        if home_near > 0.01 && !self.gear_in_bar() {
             let gear = Action::OpenSettings;
             let cy = h - 68.0 * s;
-            set(if hovered(&gear) { 0x3A3A3C } else { 0x1C1C1E }, home_near);
+            set(look::mix(0x1C1C1E, 0x3A3A3C, self.hot(&gear)), home_near);
             t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 17.0 * s, radiusY: 17.0 * s }, brush);
             set(0xFFFFFF, home_near);
             self.gfx.icon(t, Icon::Gear, cx, cy, 16.0 * s, brush);
@@ -490,8 +522,8 @@ impl App {
         let cy = h - 15.0 * s;
         for (action, dx) in [(Action::PagePrev, -16.0), (Action::PageNext, 16.0)] {
             let ix = cx + dx * s;
-            let hot = hovered(&action);
-            set(if hot { 0xFFFFFF } else { 0x636366 }, if hot { 1.0 } else { 0.8 });
+            let hot = self.hot(&action);
+            set(look::mix(0x636366, 0xFFFFFF, hot), 0.8 + 0.2 * hot);
             if action == Action::PagePrev {
                 t.SetTransform(&(Matrix3x2::rotation_around(180.0, Vector2 { X: ix, Y: cy }) * self.view));
             }

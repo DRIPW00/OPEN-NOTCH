@@ -254,6 +254,8 @@ impl App {
         self.gfx.text(t, &day, &fonts.date_day, rect(at(x), y(56.0), at(x + day_w + 1.0), y(74.0)), brush);
         set(0x98989F, 1.0);
         self.gfx.text(t, &self.clock.month, &fonts.date, rect(at(x + day_w), y(56.0), at(x + day_w + month_w + 1.0), y(74.0)), brush);
+        hits.push((rect(at(0.0), y(54.0), at(w_box), y(76.0)), Action::CalToggle));
+        hits.extend(self.draw_calendar(t, brush, SIDE_HOME_H - 24.0, ox, w_box, alpha));
 
         // Camera / mic in use: centred circles with an "IN USE" caption.
         let items = self.privacy_colours();
@@ -281,16 +283,7 @@ impl App {
         if let Some(b) = &self.battery {
             let colour = Self::battery_colour(b);
             let (r, width) = (22.0, 4.5);
-            let status = if b.charging {
-                "Charging".to_string()
-            } else if b.saver {
-                "Battery saver".to_string()
-            } else if let Some(secs) = b.seconds_left {
-                let (h, m) = (secs / 3600, (secs / 60) % 60);
-                if h > 0 { format!("{h}h {m}m left") } else { format!("{m}m left") }
-            } else {
-                "On battery".to_string()
-            };
+            let status = battery_status(b);
             let percent = format!("{}%", b.percent);
             let text_w = (self.gfx.measure(&percent, &fonts.battery_big).max(self.gfx.measure(&status, &fonts.battery_status))) / s;
             let group = 2.0 * r + 14.0 + text_w;
@@ -333,7 +326,10 @@ impl App {
         let (left, right) = (cx - w / 2.0, cx + w / 2.0);
         let h = 32.0 * s;
         let size = 22.0 * s;
-        self.draw_art(t, brush, session, left + 12.0 * s, (h - size) / 2.0, size, 6.0 * s, alpha, false);
+        let flying = self.hero().is_some(); // the art and title are drawn by draw_hero
+        if !flying {
+            self.draw_art(t, brush, session, left + 12.0 * s, (h - size) / 2.0, size, 6.0 * s, alpha, false);
+        }
         let wave_right = right - 14.0 * s;
         self.draw_waveform(t, brush, wave_right, h / 2.0, 2.5 * s, 2.0 * s, 16.0 * s, alpha);
         let wave_w = WAVE_BARS as f32 * 4.5 * s;
@@ -342,10 +338,19 @@ impl App {
         // The song between the art and the waveform: title, then the artist if there's room.
         let dots_w = self.privacy_colours().len() as f32 * 11.0 * s;
         let (text_left, text_right) = (left + 42.0 * s, dots_right - dots_w - 6.0 * s);
-        if text_right - text_left < 20.0 * s {
+        if flying || text_right - text_left < 20.0 * s {
             return; // the notch is mid-animation and too narrow for text
         }
         let fonts = &self.gfx.fonts;
+        if let (true, Some((up_for, words))) = (self.fancy(), self.lyric_now()) {
+            // The line being sung, rising into place as it changes.
+            let p = 1.0 - (1.0 - (up_for / 0.3).clamp(0.0, 1.0) as f32).powi(3);
+            self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+            self.brush.SetOpacity(alpha * p);
+            let dy = (1.0 - p) * 10.0 * s;
+            self.gfx.text(t, words, &fonts.closed_song, rect(text_left, dy, text_right, h + dy), brush);
+            return;
+        }
         self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
         self.brush.SetOpacity(alpha);
         self.gfx.text(t, &session.title, &fonts.closed_song, rect(text_left, 0.0, text_right, h), brush);
@@ -462,6 +467,8 @@ impl App {
         self.gfx.text(t, &self.clock.weekday_short, &self.gfx.fonts.tile_day, rect(at(tile_x), y(mid - 22.0), at(tile_x + tile), y(mid - 8.0)), brush);
         set(0xFFFFFF, 1.0);
         self.gfx.text(t, &self.clock.day, &self.gfx.fonts.tile_number, rect(at(tile_x), y(mid - 9.0), at(tile_x + tile), y(mid + 21.0)), brush);
+        hits.push((rect(at(tile_x), y(mid - tile / 2.0), at(tile_x + tile), y(mid + tile / 2.0)), Action::CalToggle));
+        hits.extend(self.draw_calendar(t, brush, HOME_H - 16.0, ox, OPEN_IDLE.0, alpha));
 
         // Time (with a small AM/PM) and "Thursday, November"
         let text_x = tile_x + tile + 14.0;
@@ -572,6 +579,15 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn draw_pill(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, r: D2D_RECT_F, level: f32, fill: u32, icon: Icon, label: &str, alpha: f32) {
         let s = self.dpi_scale;
+        let id = (label, icon == Icon::Sun);
+        let level = if label.is_empty() { self.fx_grip(look::kept(id), level, level) } else { self.fx_grip(look::fx_id(id), level, 0.0) };
+        // Swells a little under the pointer (new look, Controls).
+        let hot = match label {
+            "Volume" => self.hot_where(|a| matches!(a, Action::Volume { .. })),
+            "Brightness" => self.hot_where(|a| matches!(a, Action::Brightness { .. })),
+            _ => 0.0,
+        } * 2.0 * s;
+        let r = rect(r.left - hot, r.top - hot, r.right + hot, r.bottom + hot);
         let h = r.bottom - r.top;
         let shape = D2D1_ROUNDED_RECT { rect: r, radiusX: h / 2.0, radiusY: h / 2.0 };
         self.brush.SetOpacity(alpha);
@@ -677,3 +693,18 @@ impl App {
         self.gfx.text(t, &text, &self.gfx.fonts.ring_value, rect(cx - 22.0 * s, h - 28.0 * s, cx + 22.0 * s, h - 10.0 * s), brush);
     }
 }
+
+/// "Charging", "2h 10m left"…
+pub(crate) fn battery_status(b: &sysinfo::Battery) -> String {
+    if b.charging {
+        "Charging".to_string()
+    } else if b.saver {
+        "Battery saver".to_string()
+    } else if let Some(secs) = b.seconds_left {
+        let (h, m) = (secs / 3600, (secs / 60) % 60);
+        if h > 0 { format!("{h}h {m}m left") } else { format!("{m}m left") }
+    } else {
+        "On battery".to_string()
+    }
+}
+

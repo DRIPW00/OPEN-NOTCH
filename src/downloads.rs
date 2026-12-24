@@ -9,7 +9,6 @@ use std::time::Duration;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -37,9 +36,7 @@ pub fn watch(notify: HWND) {
 }
 
 unsafe fn run(notify: isize) {
-    let Ok(path) = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) else { return };
-    let dir = path.to_string().unwrap_or_default();
-    CoTaskMemFree(Some(path.0 as *const _));
+    let Some(dir) = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok().and_then(|p| crate::audio::take_string(p)) else { return };
     let wide: Vec<u16> = dir.encode_utf16().chain([0]).collect();
     let Ok(handle) = CreateFileW(
         PCWSTR(wide.as_ptr()),

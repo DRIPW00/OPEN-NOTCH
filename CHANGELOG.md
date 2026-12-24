@@ -1,5 +1,66 @@
 # Changelog
 
+## R1.07
+
+### New
+- **A new look.** The notch pours open and everything on a page glides into place one after another. The card is pure black and its edge glows inwards in the album's colours (or the page's own), brighter near the pointer; there's no shadow around it. Changing pages is a short glide and cross-fade, with the page's items following from the side you're heading to. **Prefer the original? Settings > Motion > Look > Classic** brings it back exactly as it was, straight away.
+- **Redesigned desktop** (Settings > General, off until you turn it on). OpenNotch's own bar, dock, Start and search, all in the notch's black shape:
+  - **The bar** is two pieces in the top corners, as tall as the closed notch, with your wallpaper between them. Over a maximised window the strip between them takes on the colours along that window's edge, gradients too, so the window seems to reach up around the notch; the strip beside the dock does the same.
+  - **You choose what's in it** in Settings > Top bar: the app in front, Start, search, tray icons, keyboard language, battery, date and time, and the power menu.
+  - **The arrow drops down your tray icons**, live, including those of apps that don't announce theirs. Left, right and double clicks go to the app as usual.
+  - **The power menu**: Lock, Sleep, Sign out, Restart and Shut down (the last three ask once more).
+  - **The dock** has your taskbar's apps. Icons rise under the pointer, starting apps hop, and over an icon pops up its name or a live picture of each of its windows, to switch to or close. Ctrl+click goes through an app's windows one by one. Right-click for the app's own tasks and recent files, opening another window and closing them all; its last line opens Windows' menu, to pin and unpin.
+  - **Windhawk**: if you use it, the dock follows its taskbar mods: Middle click to close (with its keys to end a program), Taskbar height and icon size, and Taskbar Dock Animation. Settings > Dock shows it and can switch it off. Its other mods go on working in Windows itself.
+  - **Start** takes shape in the middle of the screen when you press the Windows key: your pinned apps, all the others, and the power buttons. Right-click an app to pin or unpin it. Type to find apps, files, and every Windows setting by any of the names Windows knows it by, in your language.
+  - **Windows+S** opens the search on its own.
+  - **They can hide**, each by itself (Settings > Top bar, Settings > Dock): they come out when the pointer reaches their edge, and windows get the whole screen.
+  - **In full screen** the Windows key, Windows+S and the volume and brightness slider go on being OpenNotch's, over videos and presentations; the bar, the notch and the dock come in with Start. In games everything stays Windows' own, and OpenNotch doesn't listen to the keyboard at all.
+
+  While the notch sits in the bar, everything it shows closed is exactly the bar's height, so nothing hangs over the windows below. A new song shows in the notch itself, without the larger pop-up.
+
+  Windows' own settings aren't changed: turn it off or quit and the taskbar and the Windows key are as they were. If Windows is set to hide the taskbar automatically, the taskbar stays and there's no dock.
+- **Settings has a window of its own** (new look). The gear in the top bar opens it, in the middle of the screen; drag it anywhere, and leave it open while you try things. Without the top bar the gear is on the notch's Home page, and the tray icon's menu has Settings too.
+- **Start before other apps** (Settings > General): starts OpenNotch at sign-in through Windows' Task Scheduler, which doesn't wait like ordinary startup apps do. No administrator rights needed.
+- **Settings > About > Quit OpenNotch.**
+- **It reacts to the pointer** (new look): one highlight glides from button to button, the album art, sliders and rings swell, the battery says how long is left, the gear turns, and the seek bar shows the time you'd jump to. The page dots are clickable.
+- **New Home** (new look, top and bottom): a large clock whose digits roll, this week with today lit, and the battery.
+- **New Music page** (new look, top and bottom): the art and title fly out of the closed notch to their places, the seek bar is a wave in the album art's average colour that moves with the song and lies flat when paused, and play/pause changes shape. Other apps with music are listed right beside the one showing; click one to switch.
+- **The waveform follows the real sound** (new look): each bar has its own part of it, bass in the middle and treble at the ends, leaping up and dropping back. The bars run through the album's colours instead of one flat colour. Click it on the Music page to change its style: bars, dots or a line. The sound is only measured as it plays, never recorded.
+- **Livelier lyrics** (new look): the white runs through each word with a soft edge, words lift as they're sung, long notes higher, and three dots count down an intro or a long break. The small arrow by the controls opens a taller view, top and bottom. Click a line to jump to it, in players that allow it (Apple Music doesn't).
+- **Lyrics on the closed notch** (new look, top and bottom): with Synced lyrics on, the line being sung shows in place of the title.
+- **Calendar.** Click the date on Home for the month; the arrows or the wheel step through months. In the new look, point at a day to see how far away it is and its week number. Click a day to keep it marked, and the title to come back to today.
+- **Click Home's clock** (new look) for the week and day of the year, the days left in it, or how long the PC has been on.
+- **Clipboard page.** The last 20 things you copied, text or files: click one to copy it again, or remove it. Kept in memory only and gone when OpenNotch closes. Anything an app marks private, as password managers do, is never kept. Switch the page off in Settings > Pages and nothing is read, and what it had kept is forgotten.
+- **Controls** (new look): a volume slider for each app, microphone on/off, Keep awake (the screen and PC stay on while it's lit), and Windows' dark mode. On the top and bottom edges also Lock, Screen off, Screenshot (saved in Pictures > Screenshots) and Desktop.
+- **Wi-Fi signal strength** (new look): the Wi-Fi icon lights one to four parts by how strong the signal is, for each network in the list and for the one you're on.
+- **Low battery pop-up** at 20% and 10%, and a pop-up naming the device when sound moves to another one, such as headphones.
+- **Settings > Motion > Lyrics timing:** move the lyrics sooner or later by ear, separately for each player. It changes the one that's showing. **This song's lyrics** below it does the same for one song and is remembered.
+
+### Fixed
+- **Connecting Bluetooth headphones and speakers.** OpenNotch looked for a device through its Windows sound output, which some only have once they're connected, so for those nothing was ever sent. It now asks the device's own drivers, for music and for calls, gives it longer to answer and asks again halfway. If it still doesn't connect, the list says so instead of just going quiet.
+- **Lyrics timing with Apple Music.** Its reported time runs one to two seconds behind its own sound, by a different amount each time, so the lyrics could never line up. OpenNotch now goes by the sound itself: it notices when Apple Music starts and stops, and works out the rest from the reports. Lyrics are within about a third of a second as a song starts, closer as it plays, and right after a pause or a jump. It reads only how loud Apple Music is, only with Synced lyrics on; nothing is recorded.
+- Jumping within a song no longer flicks back to the old place for a moment with players that are slow to report the new one.
+- **More songs find their lyrics.** If LRCLIB doesn't know a song by its full name, OpenNotch asks with the plain one, without extras such as "(feat. ...)", "- Remastered" or "(Official Video)", then searches. It reads video titles too, and only takes a song whose title and artist (or album) match, at the same length, so a music video gets lyrics timed to the video and a cover or karaoke version doesn't count.
+- **Lyrics for the wrong version, or none, in browsers.** When a video's title came before its length, or an ad ran first, OpenNotch asked LRCLIB with the wrong length and never again. It now asks again once the right one is known.
+- **Lyrics from the very album you're playing.** LRCLIB answers a title and artist with its oldest file for them, which can be another release, timed differently. OpenNotch now asks for the album too, when the player gives it, and otherwise takes the file closest in length.
+- **Word-by-word lyrics for more songs:** if the album's own file has line timing only, OpenNotch looks for one with words and uses it when their timings agree. The lines show in the meantime.
+- When LRCLIB is busy, OpenNotch leaves it alone for as long as it asks.
+- Lyrics run in players that never report a position, counted from when the song starts.
+- Lyrics and the seek bar keep up with videos played faster or slower, in players that report their speed.
+- Lyrics could run half a second early in a browser after it reported a time in exact seconds.
+- The charger pop-up could be missed when the charger was plugged in just as the minute changed.
+- **The Claude page's "Sign in to Claude Code"** now says what's wrong: Claude Code's sign-in has expired, and the Claude app's own is a separate one. A new sign-in is noticed within seconds instead of minutes.
+- **Claude Code could lose its sign-in** if OpenNotch had just renewed it and couldn't save it. It's now kept and saved as soon as possible. When both renew at the same moment, the page no longer says the sign-in has expired.
+- The Claude page appears when you sign in to Claude Code, without restarting OpenNotch.
+- Album covers were decoded again on every update while music was loaded.
+- Settings can't be lost any more if the PC crashes or the disk is full while they're saved.
+- Music, Wi-Fi and the Wi-Fi and Bluetooth switches come up by themselves if Windows wasn't ready when OpenNotch started, and an adapter plugged in later gets its switch.
+- Two Bluetooth devices with the same name are both listed.
+- Pressing one button on the notch and letting go over another no longer clicks the other one.
+
+### Under the hood
+- The new look animates at the screen's full refresh rate, evenly, and drops to every second refresh only if a PC can't keep up. Pages that aren't moving still cost nothing. With lyrics showing, its Music page uses about 40% more processor time than Classic's while it's open.
+
 ## R1.06
 
 ### New

@@ -30,6 +30,16 @@ pub struct Network {
     pub security: Security,
 }
 
+/// How many of the Wi-Fi icon's four parts (the dot and three arcs) are lit, 1 to 4.
+pub fn arcs(signal: u32) -> u32 {
+    match signal {
+        0..=24 => 1,
+        25..=49 => 2,
+        50..=74 => 3,
+        _ => 4,
+    }
+}
+
 /// What joining a new network needs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Security {
@@ -141,10 +151,14 @@ unsafe fn run(state: Arc<Mutex<State>>, commands: Receiver<Command>, notify: isi
     };
     let mut version = 0;
     let mut handle = HANDLE::default();
-    if WlanOpenHandle(2, None, &mut version, &mut handle) != 0 {
-        post(); // available stays false
-        return;
-    }
+    crate::retry::until_ready(|| {
+        // Until then there are no networks to join, only lists to read: that's done after.
+        while commands.try_recv().is_ok() {}
+        if let Ok(mut s) = state.lock() {
+            s.scanning = false;
+        }
+        (WlanOpenHandle(2, None, &mut version, &mut handle) == 0).then_some(())
+    });
     let update = |state: &Arc<Mutex<State>>| {
         let (available, networks) = match interface(handle) {
             Some(guid) => (true, list(handle, &guid)),
@@ -160,6 +174,7 @@ unsafe fn run(state: Arc<Mutex<State>>, commands: Receiver<Command>, notify: isi
         post();
     };
 
+    update(&state);
     while let Ok(command) = commands.recv() {
         match command {
             Command::List => update(&state),
