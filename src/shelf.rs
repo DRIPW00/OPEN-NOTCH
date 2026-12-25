@@ -9,7 +9,6 @@
 //!   made on a background thread.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 
 use windows::core::{implement, Ref, HSTRING};
@@ -133,33 +132,35 @@ pub unsafe fn drag_out(hwnd: HWND, paths: &[String]) {
     }
 }
 
-/// Makes thumbnails on a background thread; results are collected here.
+/// Makes thumbnails on a background thread, there only for that; results are collected here.
 pub struct Thumbs {
     ready: Arc<Mutex<HashMap<String, Vec<u8>>>>,
-    requests: Sender<String>,
+    notify: isize,
 }
 
 impl Thumbs {
-    pub fn start(notify: HWND) -> Thumbs {
-        let ready = Arc::new(Mutex::new(HashMap::new()));
-        let (tx, rx) = channel::<String>();
-        let out = ready.clone();
-        let notify = notify.0 as isize;
+    pub fn new(notify: HWND) -> Thumbs {
+        Thumbs { ready: Default::default(), notify: notify.0 as isize }
+    }
+
+    pub fn request(&self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        let (out, notify) = (self.ready.clone(), self.notify);
         let _ = std::thread::Builder::new().name("shelf-thumbs".into()).spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            while let Ok(path) = rx.recv() {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            for path in paths {
                 let pixels = thumbnail(&path).unwrap_or_default();
                 if let Ok(mut r) = out.lock() {
                     r.insert(path, pixels);
                 }
                 let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_SHELF_THUMB, WPARAM(0), LPARAM(0));
             }
+            if com.is_ok() {
+                CoUninitialize();
+            }
         });
-        Thumbs { ready, requests: tx }
-    }
-
-    pub fn request(&self, path: &str) {
-        let _ = self.requests.send(path.to_string());
     }
 
     /// Finished thumbnails (THUMB × THUMB premultiplied BGRA; empty if none could be made).
@@ -242,3 +243,7 @@ unsafe fn read_bitmap(bitmap: HBITMAP) -> Option<(usize, usize, Vec<u8>)> {
 pub fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())
 }
+
+#[cfg(test)]
+#[path = "tests/shelf.rs"]
+mod tests;

@@ -43,6 +43,11 @@ impl Edge {
         if self.sideways() { (h, w) } else { (w, h) }
     }
 
+    /// The same in whole pixels; and back.
+    pub fn along_depth_px(self, (w, h): (i32, i32)) -> (i32, i32) {
+        if self.sideways() { (h, w) } else { (w, h) }
+    }
+
     /// The shape is built as if hanging from the top of an (along × depth) canvas; this puts
     /// it on the `w`×`h` window.
     pub fn shape_transform(self, w: f32, h: f32) -> Matrix3x2 {

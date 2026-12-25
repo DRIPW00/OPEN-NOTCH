@@ -10,9 +10,10 @@ use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPRO
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
+use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::helper::Helper;
 use crate::pics::{Pic, Pics};
 use crate::tray_host::TrayIcon;
 
@@ -153,8 +154,12 @@ unsafe fn there(hwnd: HWND, id: u32, guid: GUID) -> bool {
 }
 
 /// The picture Windows kept, or the app's own.
-unsafe fn picture(pics: &Pics, r: &Record) -> Option<Pic> {
-    pics.png(&r.png).or_else(|| crate::apps::picture(pics, &SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(crate::apps::real_path(&r.exe)?), None).ok()?))
+unsafe fn picture(pics: &Pics, helper: &mut Helper, r: &Record) -> Option<Arc<Pic>> {
+    let mut own = || helper.picture(&crate::apps::real_path(&r.exe)?);
+    match pics.png(&r.png) {
+        Some(small) => Some(own().filter(|big| small.is_small(big)).unwrap_or_else(|| Arc::new(small))),
+        None => own(),
+    }
 }
 
 /// The icons in Windows' tray that nobody `said` anything about.
@@ -163,6 +168,7 @@ pub(crate) unsafe fn find(said: &[TrayIcon], pics: &Pics) -> Vec<TrayIcon> {
     let windows = windows();
     let us = running.iter().find(|p| p.0 == std::process::id()).map(|p| p.1.clone()).unwrap_or_default();
     let mut out: Vec<TrayIcon> = Vec::new();
+    let mut helper = Helper::default();
     for r in records() {
         let exe = file(&r.exe);
         if exe == us || !running.iter().any(|p| p.1 == exe) {
@@ -178,7 +184,7 @@ pub(crate) unsafe fn find(said: &[TrayIcon], pics: &Pics) -> Vec<TrayIcon> {
             None
         };
         if let Some((hwnd, id, guid)) = at {
-            let pic = picture(pics, &r).map(Arc::new);
+            let pic = picture(pics, &mut helper, &r);
             let tip = if let Some(name) = guid.and_then(|g| WINDOWS.iter().find(|w| bytes(&GUID::from_u128(w.0)) == g)) {
                 name.1.to_string()
             } else if r.tip.is_empty() { crate::apps::real_path(&r.exe).and_then(|p| crate::privacy::file_description(&p)).unwrap_or_else(|| exe.trim_end_matches(".exe").to_string()) } else { r.tip };

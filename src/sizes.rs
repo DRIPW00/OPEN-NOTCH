@@ -2,13 +2,68 @@
 
 use super::*;
 
+/// A pill floats this far from the screen's edge, design px...
+pub(crate) const FLOAT: f32 = 6.0;
+/// ...and in our top bar this far from the bar's own edges.
+pub(crate) const INSET: f32 = 3.0;
+
 impl App {
+    /// The whole canvas, px: the open notch's window.
+    pub(crate) fn canvas(&self) -> (i32, i32) {
+        let more = if self.pill() { FLOAT } else { 0.0 };
+        let (w, h) = if self.prefs.edge.sideways() { (CANVAS_H + more, CANVAS_W) } else { (CANVAS_W, CANVAS_H + more) };
+        ((w * self.dpi_scale).round() as i32, (h * self.dpi_scale).round() as i32)
+    }
+
+    /// How large the window has to be for what's shown now, px: all of the canvas for the card,
+    /// closed or with a pop-up only the middle of it.
+    pub(crate) fn room(&self) -> (i32, i32) {
+        let whole = self.canvas();
+        if self.card_out || self.hovered || self.dropping || self.in_settings {
+            return whole;
+        }
+        let (w, h) = self.closed_size();
+        let (along, depth) = self.shape_size(w.max(self.width.value), h.max(self.height.value));
+        let edge = self.prefs.edge;
+        edge.along_depth_px(snug(edge.along_depth_px(whole), (along, depth), self.dpi_scale))
+    }
+
+    /// Settings > Appearance > Shape (the new look's).
+    pub(crate) fn pill(&self) -> bool {
+        self.fancy() && self.prefs.pill
+    }
+
+    /// How far in from the edge a pill's content is moved, design px. In the top bar it stays in
+    /// line with the bar's own.
+    pub(crate) fn float(&self) -> f32 {
+        if !self.pill() || self.in_bar() { 0.0 } else { 2.0 + (FLOAT - 2.0) * self.off_bar() }
+    }
+
+    /// The shape as it is this frame, px: along its edge, in from it, and how far it's away from it.
+    pub(crate) fn shape_now(&self) -> (f32, f32, f32) {
+        let (along, depth) = self.shape_size(self.width.value, self.height.value);
+        if !self.pill() {
+            return (along, depth, 0.0);
+        }
+        let s = self.dpi_scale;
+        let inset = if self.in_bar() { INSET * s } else { 0.0 };
+        let below = inset * (1.0 - ((depth / s - CLOSED.1) / 30.0).clamp(0.0, 1.0));
+        (along, (depth - inset - below).max(1.0), self.float() * s + inset)
+    }
+
+    /// From the shape's own canvas (hanging from the top) to the window.
+    pub(crate) fn shape_at(&self) -> Matrix3x2 {
+        Matrix3x2::translation(0.0, self.shape_now().2) * self.prefs.edge.shape_transform(self.px_w as f32, self.px_h as f32)
+    }
+
     /// The open card's width: narrow on a left/right edge.
     pub(crate) fn card_w(&self) -> f32 {
         if self.side_strip() {
             strip::STRIP_W
         } else if self.prefs.edge.sideways() {
             self.side_card_w()
+        } else if self.staged() {
+            head::PAGE_W + 2.0 * head::PAD
         } else {
             CARD_W
         }
@@ -27,7 +82,7 @@ impl App {
         } else if self.prefs.edge.sideways() {
             self.side_card_w() - 2.0 * SIDE_PAD
         } else {
-            CARD_W - 2.0 * MUSIC_PAD
+            CARD_W - 2.0 * MUSIC_PAD // as wide as head::PAGE_W
         }
     }
 
@@ -44,6 +99,12 @@ impl App {
     /// the thin bar runs along the edge; the new-song pop-up slides out sideways as is.
     pub(crate) fn closed_size(&self) -> (f32, f32) {
         let (w, h) = self.closed_box();
+        if self.hud == Some(Hud::Toast) {
+            return self.pop_size();
+        }
+        // Room for the timer beside the clock or the song.
+        let idle = self.hud.is_none() && h > BAR.1 && !self.prefs.edge.sideways() && !self.claude_shown();
+        let w = if idle && self.fancy() && self.timer.on() { w + timer::CHIP_W } else { w };
         // In the top bar everything closed is the bar's own height, so nothing hangs below it.
         (w, if self.in_bar() { h.min(desk::BAR_H) } else { h })
     }
@@ -67,6 +128,12 @@ impl App {
         self.off_bar() * if self.in_bar() { below_bar(self.height.value) } else { 1.0 }
     }
 
+    /// The next song's lyrics are being looked up, and the notch still has the width for the last
+    /// one's: it keeps it for a moment, or it would shrink and grow again between two songs.
+    fn awaits_lyrics(&self) -> bool {
+        self.lyrics.is_none() && self.lyrics_asked.is_some() && self.lyrics_since.elapsed() < Duration::from_secs(4) && self.width.target >= LYRIC_CLOSED.0
+    }
+
     fn closed_box(&self) -> (f32, f32) {
         let side = self.prefs.edge.sideways();
         if self.hud == Some(Hud::Track) {
@@ -77,7 +144,7 @@ impl App {
             if side { (BAR.1, BAR.0) } else { BAR }
         } else if side {
             SIDE_CLOSED
-        } else if self.fancy() && self.music && !self.claude_shown() && self.lyric_lines().is_some() {
+        } else if self.fancy() && self.music && !self.claude_shown() && (self.lyric_lines().is_some() || self.awaits_lyrics()) && self.current().is_some_and(|s| s.status == Status::Playing) {
             LYRIC_CLOSED // room for the line being sung
         } else if !self.shelf.is_empty() {
             (CLOSED.0 + SHELF_CLOSED_EXTRA, CLOSED.1)
@@ -98,23 +165,30 @@ impl App {
                 Page::Home => SIDE_HOME_H + self.cal_h(),
                 Page::Music => SIDE_MUSIC_H + self.lyrics_h(),
                 Page::Shelf => SIDE_SHELF_H,
-                Page::Controls => SIDE_CONTROLS_H + self.quick_h() + self.device_list_height().map_or(0.0, |h| h + 8.0),
+                Page::Controls => SIDE_CONTROLS_H - if self.fancy() { 2.0 * quick::SLIDER_LESS } else { 0.0 } + self.quick_h() + self.device_list_height().map_or(0.0, |h| h + 8.0),
                 Page::Network => SIDE_NET_H + self.net_list_height().map_or(0.0, |h| h + 8.0),
                 Page::System => SIDE_SYSTEM_H,
-                Page::Claude => CLAUDE_H,
+                Page::Claude if self.ai_together() => self.ai_h() + head::PAD + 32.0,
+                Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity => CLAUDE_H,
                 Page::Clipboard => self.clip_page_h(),
+                Page::Timer => timer::SIDE_TIMER_H,
+                Page::Todo => self.todo_h() + head::PAD + 32.0,
             };
             return (self.side_card_w(), h);
         }
+        if self.staged() {
+            return (self.card_w(), self.staged_h(self.page_kind()));
+        }
         let h = match self.page_kind() {
-            Page::Home => self.cal_h() + if self.staged() { stage::NEW_HOME_H } else { HOME_H },
-            Page::Music => self.lyrics_h() + if self.staged() { stage::NEW_MUSIC_H } else { MUSIC_H },
+            Page::Home => HOME_H + self.cal_h(),
+            Page::Music => MUSIC_H + self.lyrics_h(),
             Page::Shelf => SHELF_H,
-            Page::Controls => CONTROLS_H + self.quick_h() + self.device_list_height().map_or(0.0, |h| h + 8.0),
+            Page::Controls => CONTROLS_H + self.device_list_height().map_or(0.0, |h| h + 8.0),
             Page::Network => NET_H + self.net_list_height().map_or(0.0, |h| h + 8.0),
             Page::System => SYSTEM_H,
-            Page::Claude => CLAUDE_H,
+            Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity => CLAUDE_H,
             Page::Clipboard => self.clip_page_h(),
+            Page::Timer | Page::Todo => HOME_H, // the new look's only
         };
         (CARD_W, h)
     }
@@ -129,10 +203,17 @@ impl App {
                 Page::Music => self.has_media(),
                 Page::Shelf => !self.shelf.is_empty(),
                 Page::Claude => self.claude_present,
-                Page::Clipboard => !self.clips.is_empty(),
+                Page::Clipboard => !self.clips.is_empty() || !self.pins.is_empty(),
+                Page::Timer | Page::Todo => self.fancy(),
+                Page::Codex | Page::Copilot | Page::Antigravity => false, // beside Claude
                 _ => true,
             };
-            if has_content && !self.prefs.hidden.contains(&page) {
+            if self.prefs.hidden.contains(&page) {
+                continue;
+            }
+            if page == Page::Claude && self.fancy() {
+                pages.extend(self.ai_pages());
+            } else if has_content {
                 pages.push(page);
             }
         }
@@ -163,9 +244,11 @@ impl App {
     }
 
     /// The System page samples CPU/GPU only while it's on screen.
-    pub(crate) fn update_stats_wanted(&self) {
+    pub(crate) unsafe fn update_stats_wanted(&mut self) {
+        self.in_use();
         self.stats.set_wanted(self.hovered && self.page_kind() == Page::System);
         self.claude.set_fast(self.claude_focus || (self.hovered && self.page_kind() == Page::Claude));
+        self.ai.set_fast(self.hovered && (matches!(self.page_kind(), Page::Codex | Page::Copilot | Page::Antigravity) || self.page_kind() == Page::Claude && self.ai_together()));
     }
 
     pub(crate) fn page_count(&self) -> usize {
@@ -197,6 +280,9 @@ impl App {
     /// How open the notch is: 0 = closed, 1 = open. Measured against the shortest page, so
     /// sliding to a taller page never fades the content.
     pub(crate) fn openness(&self) -> f32 {
+        if !self.card_out {
+            return 0.0; // it's a pop-up that makes it this large
+        }
         let closed = self.closed_size();
         if self.prefs.edge.sideways() {
             // The pill grows out from the side and along it: open once both are (nearly)
@@ -212,7 +298,13 @@ impl App {
     pub(crate) fn view_for(&self, layout: (f32, f32)) -> Matrix3x2 {
         let s = self.dpi_scale;
         let (dx, dy) = self.prefs.edge.content_offset(self.px_w as f32, self.px_h as f32, layout.0 * s, layout.1 * s);
-        Matrix3x2::translation(dx, dy)
+        let float = self.float() * s;
+        match self.prefs.edge {
+            Edge::Top => Matrix3x2::translation(dx, dy + float),
+            Edge::Bottom => Matrix3x2::translation(dx, dy - float),
+            Edge::Left => Matrix3x2::translation(dx + float, dy),
+            Edge::Right => Matrix3x2::translation(dx - float, dy),
+        }
     }
 
     pub(crate) fn drop_size(&self) -> (f32, f32) {
@@ -232,6 +324,17 @@ impl App {
         let closed = if self.prefs.edge.sideways() { SIDE_CLOSED.0 } else { CLOSED.1 };
         ((depth - BAR.1) / (closed - BAR.1)).clamp(0.0, 1.0)
     }
+}
+
+/// The part of the canvas (along × depth) that a closed notch of this shape needs, with its
+/// curves, its shadow and where its springs take it. As much is left out at one end as at the
+/// other, so the middle stays on the same pixel; the depth stays odd or even for the same reason.
+fn snug(whole: (i32, i32), shape: (f32, f32), s: f32) -> (i32, i32) {
+    const AROUND: f32 = 24.0;
+    let along = shape.0 + 2.0 * (SIDE_SHOULDER + AROUND) * s;
+    let out = ((whole.0 as f32 - along) / 2.0).floor().max(0.0) as i32;
+    let deep = whole.1.min((shape.1 + (FLOAT + AROUND) * s).ceil() as i32);
+    (whole.0 - 2 * out, whole.1 - (whole.1 - deep) / 2 * 2)
 }
 
 /// 0 while the notch is no taller than the top bar, 1 from 24 px below it.

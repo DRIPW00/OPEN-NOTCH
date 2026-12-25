@@ -40,6 +40,37 @@ pub fn uptime_secs() -> u64 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() / 1000 }
 }
 
+/// What time it will be after `wait`, as Windows writes it.
+pub fn time_in(wait: std::time::Duration) -> String {
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime};
+    let (from, mut file, mut to) = (now(), Default::default(), SYSTEMTIME::default());
+    unsafe {
+        if SystemTimeToFileTime(&from, &mut file).is_err() {
+            return String::new();
+        }
+        let ticks = ((file.dwHighDateTime as u64) << 32 | file.dwLowDateTime as u64) + (wait.as_nanos() / 100) as u64;
+        (file.dwHighDateTime, file.dwLowDateTime) = ((ticks >> 32) as u32, ticks as u32);
+        let _ = FileTimeToSystemTime(&file, &mut to);
+        time_of(&to)
+    }
+}
+
+/// That time of day, as Windows writes it.
+pub fn time_of(t: &SYSTEMTIME) -> String {
+    let mut buffer = [0u16; 64];
+    // SAFETY: fills the buffer it's given.
+    let n = unsafe { GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(t), PCWSTR::null(), Some(&mut buffer)) };
+    text(&buffer, n)
+}
+
+/// A date in Windows' words, by one of its patterns.
+pub fn date_of(t: &SYSTEMTIME, pattern: PCWSTR) -> String {
+    let mut buffer = [0u16; 64];
+    // SAFETY: fills the buffer it's given.
+    let n = unsafe { GetDateFormatEx(PCWSTR::null(), ENUM_DATE_FORMATS_FLAGS(0), Some(t), pattern, Some(&mut buffer), PCWSTR::null()) };
+    text(&buffer, n)
+}
+
 /// Milliseconds until the next minute starts (plus a little margin).
 pub fn ms_to_next_minute() -> u32 {
     let t = now();
@@ -104,6 +135,14 @@ pub fn battery() -> Option<Battery> {
         seconds_left: (status.ACLineStatus != 1 && status.BatteryLifeTime != u32::MAX && status.BatteryLifeTime > 0)
             .then_some(status.BatteryLifeTime),
     })
+}
+
+/// Is Windows set up for a country that measures in miles and Fahrenheit?
+pub fn uses_fahrenheit() -> bool {
+    let mut buffer = [0u16; 4];
+    // SAFETY: fills the buffer it's given.
+    let n = unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_IMEASURE, Some(&mut buffer)) };
+    text(&buffer, n) == "1"
 }
 
 /// Windows' first day of the week, 0 = Sunday.

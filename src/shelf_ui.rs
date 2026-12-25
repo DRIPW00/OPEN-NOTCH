@@ -25,16 +25,14 @@ impl App {
                 self.dropping = false;
                 self.drop_mix.set_target(0.0, self.going());
                 let before = self.page_kind();
-                for path in files {
-                    if !self.shelf.contains(&path) {
-                        self.thumbs.request(&path);
-                        self.shelf.push(path);
-                    }
-                }
+                let new: Vec<String> = files.into_iter().filter(|f| !self.shelf.contains(f)).collect();
+                self.thumbs.request(new.clone());
+                self.shelf.extend(new);
                 self.after_shelf_change(before);
                 // Show what was dropped: open on the Shelf page (closes when the pointer leaves).
                 if let Some(i) = self.pages().iter().position(|p| *p == Page::Shelf) {
                     self.hovered = true;
+                    (self.mirror, self.layouts_open, self.mixer) = (None, false, false); // Controls is left
                     self.hide_hud();
                     self.page = i;
                     self.page_pos = Ease::new(i as f32);
@@ -65,14 +63,11 @@ impl App {
         self.redraw();
     }
 
-    /// Upload finished thumbnails to Direct2D.
+    /// Take finished thumbnails.
     pub(crate) unsafe fn take_thumbnails(&mut self) {
-        let t: ID2D1RenderTarget = self.target.clone().into();
         for (path, pixels) in self.thumbs.take() {
             if pixels.len() == (shelf::THUMB * shelf::THUMB * 4) as usize {
-                if let Ok(image) = gfx::bitmap(&t, &pixels, shelf::THUMB) {
-                    self.shelf_art.insert(path, image);
-                }
+                self.shelf_art.insert(path, pics::Pic::new(shelf::THUMB, pixels));
             }
         }
         self.redraw();

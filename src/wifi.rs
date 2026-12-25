@@ -376,6 +376,11 @@ unsafe fn list(handle: HANDLE, guid: &GUID) -> Vec<Network> {
     out
 }
 
+impl crate::App {
+    /// What's open now needs this much of it, and nothing more.
+    pub(crate) unsafe fn needs_net(&mut self, _open: crate::rest::Open) {}
+}
+
 #[cfg(test)]
 #[path = "tests/wifi.rs"]
 mod tests;

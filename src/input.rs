@@ -78,10 +78,12 @@ impl App {
             Action::TabToggle(page) => {
                 if page == Page::Clipboard && !self.prefs.hidden.contains(&page) {
                     let _ = KillTimer(Some(self.hwnd), clip::CLIP_TIMER);
-                    self.drop_clips(None); // switched off: nothing is kept either
+                    self.drop_clips(None); // switched off: only what you pinned is kept
                 }
                 self.prefs.toggle(page);
                 self.prefs.save();
+                self.update_key_catcher(); // Windows+V goes with the page
+                self.todo_tick(); // and reminders with theirs
                 return self.redraw();
             }
             Action::TabGrip(_) => return, // dragged, not clicked
@@ -110,14 +112,59 @@ impl App {
             Action::InBar(item) => {
                 self.prefs.toggle_bar(item);
                 self.prefs.save();
+                self.update_key_catcher();
                 self.refresh_bar();
                 return self.redraw();
             }
-            Action::Windhawk => {
-                self.prefs.windhawk = !self.prefs.windhawk;
+            Action::Weather => {
+                self.prefs.weather = !self.prefs.weather;
                 self.prefs.save();
-                self.follow_mods();
+                self.update_weather();
                 return self.redraw();
+            }
+            Action::CityBox => return, // typed in Settings
+            Action::Rates => {
+                self.prefs.rates = !self.prefs.rates;
+                self.prefs.save();
+                return self.redraw();
+            }
+            Action::ScreenTime => {
+                self.prefs.screen_time = !self.prefs.screen_time;
+                self.prefs.save();
+                if self.hovered {
+                    self.set_expanded(true);
+                }
+                return self.redraw();
+            }
+            Action::Shortcut(i) => {
+                match self.prefs.keys_off.iter().position(|k| *k == i) {
+                    Some(at) => drop(self.prefs.keys_off.remove(at)),
+                    None => self.prefs.keys_off.push(i),
+                }
+                self.prefs.save();
+                self.update_key_catcher();
+                return self.redraw();
+            }
+            Action::MiddleCloses => {
+                self.prefs.middle_closes = !self.prefs.middle_closes;
+                self.prefs.save();
+                return self.prefs_changed();
+            }
+            Action::Ai(who) => {
+                match self.prefs.ai.iter().position(|w| *w == who) {
+                    Some(i) => drop(self.prefs.ai.remove(i)),
+                    None => self.prefs.ai.push(who),
+                }
+                return self.ai_chosen();
+            }
+            Action::AiTabs(k) => {
+                self.prefs.ai_one = k == 1;
+                return self.ai_chosen();
+            }
+            Action::Peeks => {
+                self.prefs.peeks = !self.prefs.peeks;
+                self.prefs.save();
+                return self.prefs_changed();
             }
             Action::BarHides => {
                 self.prefs.bar_hides = !self.prefs.bar_hides;
@@ -129,7 +176,8 @@ impl App {
                 self.prefs.save();
                 return self.update_hiding();
             }
-            Action::Quit => return PostQuitMessage(0),
+            Action::Quit => return self.leave(),
+            Action::Update => return update::click(self.hwnd),
             Action::EqStyle => {
                 self.prefs.eq = (self.prefs.eq + 1) % settings::EQ_STYLES;
                 self.prefs.save();
@@ -143,6 +191,7 @@ impl App {
                 self.prefs.replace_flyouts = !self.prefs.replace_flyouts;
                 self.prefs.save();
                 self.update_key_catcher();
+                self.update_banner();
                 return self.redraw();
             }
             Action::Lyrics => {
@@ -160,8 +209,23 @@ impl App {
                 return self.redraw();
             }
             Action::Clip(i) => return self.copy_clip(i),
+            Action::ClipPin(i) => return self.pin_clip(i),
+            Action::ClipFind => return self.focus_on(field::Focus::Find),
             Action::ClipRemove(i) => return self.drop_clips(Some(i)),
             Action::ClipClear => return self.drop_clips(None),
+            Action::TimerSet(_) | Action::TimerPart(_) | Action::TimerToggle | Action::TimerMore | Action::TimerStop => return self.on_timer(&action),
+            Action::Toast | Action::ToastButton(_) | Action::ToastClose | Action::ToastField | Action::ToastSend => return self.on_pop(&action),
+            Action::GoTodo => return self.show_page(Page::Todo),
+            Action::TaskBox | Action::TaskTick(_) | Action::TaskGone(_) | Action::TaskClear => return self.on_todo(&action),
+            Action::GrabText => return self.start_grab(grab::What::Text),
+            Action::GrabColour => return self.start_grab(grab::What::Colour),
+            Action::Mirror => return self.toggle_mirror(),
+            Action::Layouts | Action::LayoutSave | Action::LayoutBring(_) | Action::LayoutGone(_) => return self.on_layout(&action),
+            Action::Usage => {
+                self.usage.open = !self.usage.open;
+                self.usage_icons();
+                return self.set_expanded(true);
+            }
             Action::Mixer | Action::MicMute | Action::Awake | Action::Dark | Action::Lock | Action::ScreenOff | Action::Screenshot | Action::ShowDesktop => return self.on_quick(&action),
             Action::LyricsMore => {
                 self.lyrics_tall = !self.lyrics_tall;
@@ -198,9 +262,34 @@ impl App {
                 self.cal_day = if self.cal_day == day { None } else { day };
                 return self.redraw();
             }
+            Action::Material(k) => {
+                self.prefs.material = k;
+                self.prefs.save();
+                return self.follow_looks();
+            }
+            Action::Shape(k) => {
+                self.prefs.pill = k == 1;
+                self.prefs.save();
+                if !self.fullscreen {
+                    let _ = self.resize_surface(); // a pill needs a little more room
+                    self.position_window();
+                    let _ = self.render(); // or the old picture shows where the window is now
+                }
+                return self.follow_looks();
+            }
+            Action::Accent(k) => {
+                self.prefs.accent = k;
+                self.prefs.save();
+                return self.follow_looks();
+            }
             Action::Look(k) => {
                 self.prefs.classic = k == 1;
                 self.prefs.save();
+                self.follow_looks();
+                self.update_banner();
+                self.update_key_catcher();
+                self.update_weather();
+                self.update_ai();
                 self.shadow_key = (-1, -1);
                 self.fx_enter(false);
                 return self.set_expanded(self.hovered);
@@ -389,6 +478,7 @@ impl App {
     }
 
     pub(crate) unsafe fn redraw(&mut self) {
+        self.stale = true;
         if !self.animating {
             let _ = self.render();
         }
@@ -537,6 +627,7 @@ impl App {
         self.fx_enter(true);
         self.set_expanded(true);
         self.update_stats_wanted();
+        self.settle_pop();
     }
 
     /// A page came on screen: read afresh what it shows.
@@ -546,6 +637,7 @@ impl App {
                 self.wifi.refresh_list();
                 self.bt.refresh();
             }
+            Page::System => self.usage_icons(),
             Page::Controls => {
                 self.dark = quick::dark_mode();
                 self.audio.reload(); // the microphone may have been muted elsewhere
@@ -554,8 +646,23 @@ impl App {
         }
     }
 
+    /// Open the card on that page, or go there.
+    pub(crate) unsafe fn show_page(&mut self, page: Page) {
+        let Some(i) = self.pages().iter().position(|p| *p == page) else { return };
+        if self.hovered {
+            return self.slide_to(i, None);
+        }
+        self.prefs.last = page;
+        self.open_card();
+        self.track_leave();
+    }
+
     /// Close the card (pointer gone, or unpinned with the pointer away).
     pub(crate) unsafe fn close_card(&mut self) {
+        self.unfocus(GetForegroundWindow() == self.hwnd);
+        self.key_at = None;
+        self.clip_find.clear();
+        self.clip_paste = false;
         self.close_password();
         self.end_delay_edit(true);
         self.in_settings = false;
@@ -565,12 +672,17 @@ impl App {
         self.net_list = None;
         (self.cal, self.cal_day) = (None, None);
         self.mixer = false;
+        (self.mirror, self.layouts_open) = (None, false);
         self.clip_done = false;
         self.update_stats_wanted();
         self.set_pointer(None);
         self.set_hover_action(None);
         self.set_expanded(false);
         self.set_bar_mode(self.covered);
+        self.settle_pop();
+        if self.peeking {
+            SetTimer(Some(self.hwnd), HUD_TIMER, screen::PEEK_END_MS, None); // opened by key over a film
+        }
         self.show_held_note();
     }
 
@@ -606,7 +718,7 @@ impl App {
         let (a, d) = self.prefs.edge.to_edge((p.x - win.left) as f32, (p.y - win.top) as f32, canvas_w, canvas_h);
         let middle = self.prefs.edge.along_depth(canvas_w, canvas_h).0 / 2.0;
         let (along, depth) = self.shape_size(self.width.target.max(self.width.value), self.height.target.max(self.height.value));
-        (a - middle).abs() <= along / 2.0 && d >= 0.0 && d <= depth
+        (a - middle).abs() <= along / 2.0 && d >= 0.0 && d <= depth + self.float() * self.dpi_scale
     }
 
     /// A point in the window → where it falls on the content as drawn (edge.rs).
@@ -654,7 +766,10 @@ impl App {
         let on_bar = (a - middle).abs() <= BAR.0 / 2.0 * s && d >= 0.0 && d <= (BAR.1 + 4.0) * s;
         match (on_bar, self.dwell_since) {
             (false, _) => self.dwell_since = None,
-            (true, None) => self.dwell_since = Some(Instant::now()),
+            (true, None) => {
+                self.dwell_since = Some(Instant::now());
+                self.make_ready();
+            }
             (true, Some(since)) if since.elapsed() >= Duration::from_millis(self.prefs.hover_ms as u64) => {
                 self.open_card();
                 self.track_leave();

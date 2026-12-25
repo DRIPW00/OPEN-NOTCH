@@ -1,7 +1,10 @@
 //! The installed apps, for Start (start.rs), and turning the PC off: Windows' own list (shell:AppsFolder, what Start
-//! shows), read on a thread, names first and pictures after.
+//! shows). Another copy of OpenNotch reads it (helper.rs), and stays only while Start does.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, Weak};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, HSTRING};
@@ -9,16 +12,21 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW, ASFW_ANY, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL};
 
 use crate::audio::take_string;
 use crate::gfx::Icon;
+use crate::helper::Helper;
+use crate::jump;
 use crate::pics::{Pic, Pics};
 
 /// Big enough for the dock's icons when they swell.
-pub(crate) const PIC_PX: i32 = 48;
-/// Tell the menu after this many pictures.
-const TELL_EVERY: usize = 12;
+static PIC_PX: AtomicI32 = AtomicI32::new(48);
+
+/// The largest any is drawn is about this much, on a screen of that scale.
+pub(crate) fn set_scale(s: f32) {
+    PIC_PX.store(((48.0 * s).round() as i32).clamp(48, 192), Ordering::Relaxed);
+}
 
 #[derive(Clone)]
 pub(crate) struct InstalledApp {
@@ -30,44 +38,148 @@ pub(crate) struct InstalledApp {
 
 pub(crate) type Apps = Arc<Mutex<Vec<InstalledApp>>>;
 
-/// Read the list anew. `tell` gets `msg` whenever there's more to show.
-pub(crate) fn load(apps: &Apps, tell: HWND, msg: u32) {
+/// Tell about new pictures after this many.
+const TELL_EVERY: usize = 12;
+
+/// What Start wants from the copy that reads the list.
+enum Ask {
+    /// The list again.
+    List,
+    /// These pictures before the others.
+    Sooner(Vec<String>),
+    /// What can be done with an app: its ID and program. Not if nobody wants to know any more.
+    Offers(String, Option<String>, Weak<()>, Sender<jump::Found>),
+}
+
+/// While Start is open, and a moment longer.
+static ASK: Mutex<Option<Sender<Ask>>> = Mutex::new(None);
+
+/// Read the list anew, names first and pictures after, beginning with those Start shows first.
+/// `tell` gets `msg` whenever there's more to show. `open`: for Start, with all the pictures and
+/// whatever else it asks until `leave`; otherwise only what it will show first.
+pub(crate) fn load(apps: &Apps, pins: Vec<String>, open: bool, tell: HWND, msg: u32) {
+    let mut asked = None;
+    if open {
+        let Ok(mut ask) = ASK.lock() else { return };
+        if ask.as_ref().is_some_and(|a| a.send(Ask::List).is_ok()) {
+            return; // the last one is still there
+        }
+        let (to, from) = channel();
+        (*ask, asked) = (Some(to), Some(from));
+    }
     let (apps, tell) = (apps.clone(), tell.0 as isize);
-    let _ = std::thread::Builder::new().name("apps".into()).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let done = || {
-            let _ = PostMessageW(Some(HWND(tell as *mut _)), msg, WPARAM(0), LPARAM(0));
-        };
-        let old = apps.lock().map(|a| a.clone()).unwrap_or_default();
-        let mut found = list().unwrap_or_default();
-        found.sort_by_cached_key(|(app, _)| app.name.to_lowercase());
-        let (mut list, items): (Vec<_>, Vec<_>) = found.into_iter().unzip();
-        for app in &mut list {
-            app.pic = old.iter().find(|o| o.id == app.id).and_then(|o| o.pic.clone());
-        }
-        let missing: Vec<usize> = (0..list.len()).filter(|i| list[*i].pic.is_none()).collect();
-        if let Ok(mut apps) = apps.lock() {
-            *apps = list;
-        }
-        done();
-        if let Ok(pics) = Pics::new() {
-            for (n, i) in missing.into_iter().enumerate() {
-                let pic = picture(&pics, &items[i]).map(Arc::new);
-                if let Some(app) = apps.lock().ok().as_mut().and_then(|a| a.get_mut(i)) {
-                    app.pic = pic;
-                }
-                if n % TELL_EVERY == TELL_EVERY - 1 {
-                    done();
-                }
-            }
-            done();
-        }
-        drop(items);
-        CoUninitialize();
+    let _ = std::thread::Builder::new().name("apps".into()).spawn(move || {
+        // SAFETY: COM for this thread, should it have to look itself; and a plain message.
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        read(&apps, &pins, asked, || {
+            let _ = unsafe { PostMessageW(Some(HWND(tell as *mut _)), msg, WPARAM(0), LPARAM(0)) };
+        });
+        // SAFETY: what COM gave is gone.
+        unsafe { CoUninitialize() };
     });
 }
 
-unsafe fn list() -> windows::core::Result<Vec<(InstalledApp, IShellItem)>> {
+/// Start has been closed for a while: the copy may go.
+pub(crate) fn leave() {
+    if let Ok(mut ask) = ASK.lock() {
+        *ask = None;
+    }
+}
+
+/// These apps are on the screen without their pictures.
+pub(crate) fn sooner(ids: Vec<String>) {
+    if let Some(ask) = ASK.lock().ok().as_ref().and_then(|a| a.as_ref()).filter(|_| !ids.is_empty()) {
+        let _ = ask.send(Ask::Sooner(ids));
+    }
+}
+
+/// What can be done with an app, from the copy. None: there's none, or it can't say.
+pub(crate) fn offers(id: &str, target: Option<String>, wanted: Weak<()>) -> Option<jump::Found> {
+    let (to, from) = channel();
+    ASK.lock().ok()?.as_ref()?.send(Ask::Offers(id.to_string(), target, wanted, to)).ok()?;
+    from.recv().ok()
+}
+
+fn read(apps: &Apps, pins: &[String], asked: Option<Receiver<Ask>>, done: impl Fn()) {
+    let mut helper = Helper::default();
+    // Pictures still to get: their places in the copy's list, and whose.
+    let mut todo: VecDeque<(usize, String)> = VecDeque::new();
+    // How many of the first ones somebody is waiting for.
+    let mut hurry = 0usize;
+    let mut next = Some(Ask::List);
+    loop {
+        match next.take() {
+            Some(Ask::List) => {
+                todo = names(apps, pins, asked.is_some(), &mut helper);
+                done();
+            }
+            Some(Ask::Sooner(ids)) => {
+                let (first, rest): (VecDeque<_>, VecDeque<_>) = todo.into_iter().partition(|t| ids.contains(&t.1));
+                hurry = first.len();
+                todo = first.into_iter().chain(rest).collect();
+            }
+            Some(Ask::Offers(id, target, wanted, to)) => {
+                let [found] = if wanted.strong_count() > 0 { helper.ask('J', &format!("{id}\t{}", target.unwrap_or_default())) } else { [jump::nothing()] };
+                // Without an answer they look themselves.
+                if let Some(found) = jump::unpacked(&found) {
+                    let _ = to.send(found);
+                }
+            }
+            None => {
+                if let Some((i, id)) = todo.pop_front() {
+                    let pic = helper.picture(&format!("shell:AppsFolder\\{id}"));
+                    // The list may have been read again meanwhile.
+                    if let Some(app) = apps.lock().ok().as_mut().and_then(|a| a.get_mut(i)).filter(|a| a.id == id) {
+                        app.pic = pic;
+                    }
+                    let waited = hurry > 0;
+                    hurry = hurry.saturating_sub(1);
+                    if hurry == 0 && (waited || todo.len().is_multiple_of(TELL_EVERY)) {
+                        done();
+                    }
+                }
+            }
+        }
+        next = match &asked {
+            None if todo.is_empty() => return,
+            None => None,
+            Some(a) if todo.is_empty() => match a.recv() {
+                Ok(ask) => Some(ask),
+                Err(_) => return,
+            },
+            Some(a) => match a.try_recv() {
+                Ok(ask) => Some(ask),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => return,
+            },
+        };
+    }
+}
+
+/// The names, and which pictures are missing.
+fn names(apps: &Apps, pins: &[String], all: bool, helper: &mut Helper) -> VecDeque<(usize, String)> {
+    let [mut list] = helper.ask('L', "");
+    if list.is_empty() {
+        [list] = helper.ask('L', ""); // from another copy
+    }
+    let found: Vec<(String, String)> = String::from_utf8_lossy(&list).lines().filter_map(|l| l.split_once('\t').map(|(id, name)| (id.into(), name.into()))).collect();
+    let Ok(mut apps) = apps.lock() else { return VecDeque::new() };
+    // No answer: what we know stays.
+    if found.is_empty() {
+        return VecDeque::new();
+    }
+    let old = std::mem::take(&mut *apps);
+    *apps = found.into_iter().map(|(id, name)| InstalledApp { pic: old.iter().find(|o| o.id == id).and_then(|o| o.pic.clone()), name, id }).collect();
+    let mut order = crate::start::first_view(&apps, pins);
+    if all {
+        order.extend(0..apps.len());
+    }
+    let mut had = vec![false; apps.len()];
+    order.into_iter().filter(|i| !std::mem::replace(&mut had[*i], true) && apps[*i].pic.is_none()).map(|i| (i, apps[i].id.clone())).collect()
+}
+
+/// Windows' list, with what a picture of each is made from. Only for the copy that looks it up (helper.rs).
+pub(crate) unsafe fn list() -> windows::core::Result<Vec<(InstalledApp, IShellItem)>> {
     let folder: IShellItem = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None)?;
     let all: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
     let mut out = Vec::new();
@@ -92,11 +204,34 @@ pub(crate) unsafe fn real_path(id: &str) -> Option<String> {
     Some(take_string(SHGetKnownFolderPath(&folder, KF_FLAG_DEFAULT, None).ok()?)? + &id[end + 1..])
 }
 
+/// The program behind an app's shortcut.
+pub(crate) unsafe fn target_of(app: &IShellItem) -> Option<String> {
+    const LINK_TARGET: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xB9B4B3FC_2B51_4A42_B5D8_324146AFCF25), pid: 2 };
+    take_string(app.cast::<IShellItem2>().ok()?.GetString(&LINK_TARGET).ok()?)
+}
+
+/// How large to ask for icons, px.
+pub(crate) fn pic_px() -> i32 {
+    PIC_PX.load(Ordering::Relaxed)
+}
+
 pub(crate) unsafe fn picture(pics: &Pics, item: &IShellItem) -> Option<Pic> {
-    let bitmap = item.cast::<IShellItemImageFactory>().ok()?.GetImage(SIZE { cx: PIC_PX, cy: PIC_PX }, SIIGBF_ICONONLY).ok()?;
+    let px = pic_px();
+    let bitmap = item.cast::<IShellItemImageFactory>().ok()?.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).ok()?;
     let pic = pics.bitmap(bitmap);
     let _ = DeleteObject(bitmap.into());
     pic
+}
+
+/// An installed app's name, by its ID.
+pub(crate) unsafe fn name_of(id: &str) -> Option<String> {
+    let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(format!("shell:AppsFolder\\{id}")), None).ok()?;
+    crate::audio::take_string(item.GetDisplayName(windows::Win32::UI::Shell::SIGDN_NORMALDISPLAY).ok()?)
+}
+
+/// The icon of the program at `path`.
+pub(crate) unsafe fn picture_of(pics: &Pics, path: &str) -> Option<Pic> {
+    picture(pics, &SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(path), None).ok()?)
 }
 
 /// Start a program without making the notch wait for it.
@@ -124,7 +259,7 @@ pub(crate) fn start(id: &str) {
 
 /// One of Windows' own programs, by its full path: by its name alone, a program of that name in
 /// the folder we were started from would run instead.
-fn system_tool(name: &str) -> String {
+pub(crate) fn system_tool(name: &str) -> String {
     let mut folder = [0u16; 260];
     // SAFETY: fills the buffer, whose length it's given.
     let n = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut folder)) } as usize;
@@ -170,20 +305,24 @@ impl Power {
 }
 
 /// What was clicked once and has to be clicked again to happen, and when that was.
-#[derive(Default)]
-pub(crate) struct Asked(Option<(Power, Instant)>);
+pub(crate) struct Asked<T = Power>(Option<(T, Instant)>);
 
-impl Asked {
-    pub(crate) fn is(&self, what: Power) -> bool {
-        self.0.is_some_and(|a| a.0 == what)
+impl<T> Default for Asked<T> {
+    fn default() -> Self {
+        Asked(None)
+    }
+}
+
+impl<T: PartialEq> Asked<T> {
+    pub(crate) fn is(&self, what: &T) -> bool {
+        self.0.as_ref().is_some_and(|a| a.0 == *what)
     }
 
     /// `what` is clicked at `now`: may it go ahead? Not on the second half of a double click
     /// (`double`: how long one takes at most).
-    pub(crate) fn go_ahead(&mut self, what: Power, now: Instant, double: Duration) -> bool {
-        match self.0 {
-            _ if !what.asks() => true,
-            Some((asked, at)) if asked == what => now.saturating_duration_since(at) >= double,
+    pub(crate) fn go_ahead(&mut self, what: T, now: Instant, double: Duration) -> bool {
+        match &self.0 {
+            Some((asked, at)) if *asked == what => now.saturating_duration_since(*at) >= double,
             _ => {
                 self.0 = Some((what, now));
                 false

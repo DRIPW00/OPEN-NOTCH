@@ -13,10 +13,36 @@ fn main() {
     let res = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("icon.res");
     std::fs::write(&res, res_from_ico(&ico)).unwrap();
     println!("cargo:rustc-link-arg-bins={}", res.display());
+    // Windows' DLLs that load at the first call of something in them, not as the exe starts: what's
+    // never used costs nothing, and the copy on guard (dock.rs) needs next to none. src/late.rs has
+    // what happens if one is missing.
+    for dll in LATE {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
+    }
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800"); // the others: only from System32
+    println!("cargo:rustc-link-arg-bins=/IGNORE:4199"); // one that's no longer used at all
 }
 
+const LATE: [&str; 30] = [
+    "advapi32.dll", "api-ms-win-core-winrt-l1-1-0.dll", "api-ms-win-shcore-stream-winrt-l1-1-0.dll",
+    "bcrypt.dll", "bluetoothapis.dll", "cfgmgr32.dll", "combase.dll", "coremessaging.dll",
+    "crypt32.dll", "d2d1.dll", "dwmapi.dll", "dwrite.dll", "dxgi.dll", "magnification.dll",
+    "mf.dll", "mfplat.dll", "mfreadwrite.dll", "mfsensorgroup.dll", "ole32.dll", "oleaut32.dll",
+    "pdh.dll", "powrprof.dll", "propsys.dll", "shell32.dll", "shlwapi.dll", "version.dll",
+    "winhttp.dll", "winmm.dll", "winsqlite3.dll", "wlanapi.dll",
+];
+
+/// Windows' newer heap, which gives back what's freed sooner. And setup never asks for
+/// administrator rights. The rest (sharpness on each screen) is set as the app starts.
+const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo>
+<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType></windowsSettings></application>
+</assembly>"#;
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
+const RT_MANIFEST: u16 = 24;
 const ICON_ID: u16 = 1;
 
 /// .ico -> .res: each image becomes an RT_ICON (ids 1, 2, …), plus one RT_GROUP_ICON
@@ -42,6 +68,7 @@ fn res_from_ico(ico: &[u8]) -> Vec<u8> {
         group.extend_from_slice(&id.to_le_bytes()); // GRPICONDIRENTRY ends with the id
     }
     entry(&mut res, RT_GROUP_ICON, ICON_ID, 0x1030, &group);
+    entry(&mut res, RT_MANIFEST, 1, 0x1030, MANIFEST.as_bytes());
     res
 }
 

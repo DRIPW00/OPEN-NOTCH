@@ -61,10 +61,19 @@ pub(crate) enum Action {
     /// Settings > Top bar, Dock: they hide until the pointer comes to their edge.
     BarHides,
     DockHides,
-    /// Settings > Dock: it follows Windhawk's taskbar mods.
-    Windhawk,
+    /// Settings > Extras: the weather and its city, currency rates, screen time.
+    Weather,
+    CityBox,
+    Rates,
+    ScreenTime,
+    /// Settings > Shortcuts: one of them, by its place in shortcuts::SHORTCUTS.
+    Shortcut(usize),
+    /// Settings > Dock: a middle click closes.
+    MiddleCloses,
     StartFirst,
     Quit,
+    /// Settings > About: look for a newer version, or get it.
+    Update,
     /// Home: open or close the month calendar; step its month.
     CalToggle,
     CalMonth(i32),
@@ -78,6 +87,8 @@ pub(crate) enum Action {
     /// Clipboard page: copy a row again, forget it, forget them all.
     Clip(usize),
     ClipRemove(usize),
+    ClipPin(usize),
+    ClipFind,
     ClipClear,
     /// Controls' quick row (quick.rs), and an app's volume slider in its list.
     Mixer,
@@ -88,7 +99,44 @@ pub(crate) enum Action {
     ScreenOff,
     Screenshot,
     ShowDesktop,
+    /// Settings > AI: show one or stop; a tab each (0) or one for all (1).
+    Ai(crate::ai::Who),
+    AiTabs(usize),
+    /// Settings > Dock: resting on a window's picture shows the window.
+    Peeks,
+    /// Copy text off the screen, pick a colour there, the camera mirror.
+    GrabText,
+    GrabColour,
+    Mirror,
+    /// Window layouts: the list, keep the windows as they are, put one back, forget it.
+    Layouts,
+    LayoutSave,
+    LayoutBring(usize),
+    LayoutGone(usize),
+    /// The System page's screen time: the list.
+    Usage,
     AppVolume { pid: u32, x0: f32, x1: f32 },
+    /// A notification popping up: itself, one of its buttons, its cross, the box to answer in
+    /// and the button that sends it.
+    Toast,
+    ToastButton(usize),
+    ToastClose,
+    ToastField,
+    ToastSend,
+    /// To-do: its box, a task's circle and its cross, and away with those done.
+    TaskBox,
+    TaskTick(u32),
+    TaskGone(u32),
+    TaskClear,
+    /// Home's box with the next task.
+    GoTodo,
+    /// Timer page: start one of so many minutes; start, pause or go on; a minute more; end it.
+    TimerSet(u32),
+    /// Its time while it's off: the part that counts so many seconds (1, 60, 3600).
+    TimerPart(u32),
+    TimerToggle,
+    TimerMore,
+    TimerStop,
     /// Lyrics a tenth of a second sooner (+1) or later (-1).
     LyricsNudge(i32),
     /// The same for the song showing.
@@ -98,6 +146,10 @@ pub(crate) enum Action {
     LyricsMore,
     /// Settings > Motion > Look: index into LOOKS.
     Look(usize),
+    /// Settings > Appearance: index into MATERIALS, ACCENTS.
+    Material(usize),
+    Shape(usize),
+    Accent(usize),
     /// Settings > Motion > Animation speed option.
     Speed(usize),
     /// Settings > General > Paused music option (index into PAUSED_HIDE).
@@ -116,7 +168,7 @@ pub(crate) enum Action {
 impl Action {
     /// The gliding highlight stops here. Sliders, page arrows and lines of lyrics have their own.
     pub(crate) fn glides(&self) -> bool {
-        !matches!(self, Action::Privacy(_) | Action::Tab(_) | Action::PagePrev | Action::PageNext | Action::PageDot(_) | Action::Seek { .. } | Action::Volume { .. } | Action::Brightness { .. } | Action::AppVolume { .. } | Action::LyricSeek(_) | Action::ShelfItem(_) | Action::ShelfRemove(_) | Action::EqStyle | Action::Fact)
+        !matches!(self, Action::Privacy(_) | Action::Tab(_) | Action::PagePrev | Action::PageNext | Action::PageDot(_) | Action::Seek { .. } | Action::Volume { .. } | Action::Brightness { .. } | Action::AppVolume { .. } | Action::LyricSeek(_) | Action::ShelfItem(_) | Action::ShelfRemove(_) | Action::EqStyle | Action::Fact | Action::TimerSet(_) | Action::TimerPart(_) | Action::TimerToggle | Action::TimerMore | Action::TimerStop | Action::Toast | Action::ToastButton(_) | Action::ToastClose | Action::ToastField | Action::ToastSend | Action::TaskTick(_) | Action::TaskGone(_) | Action::TaskClear | Action::TaskBox)
     }
 
     /// What a click does that went down on `pressed` and came up here: nothing if that was

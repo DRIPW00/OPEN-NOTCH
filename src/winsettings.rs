@@ -1,37 +1,58 @@
 //! Windows' own index of its settings, for Start's search: every setting by the name and the
-//! other words it has in Windows' language. Read once, on a thread, when search first opens.
+//! other words it has in Windows' language. Read once, by another copy (helper.rs), when Start first opens.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::*;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub(crate) struct Setting {
-    pub(crate) name: String,
+use crate::helper::Helper;
+
+pub(crate) struct Setting<'a> {
+    pub(crate) name: &'a str,
     /// Other words for it, in lower case, with ";" between them.
-    words: String,
+    words: &'a str,
     /// Its address after "ms-settings:".
-    pub(crate) page: String,
+    pub(crate) page: &'a str,
 }
 
-static ALL: OnceLock<Vec<Setting>> = OnceLock::new();
+/// A line for each: name, address and words, with tabs between. It stays, as it's 0.2 MB and takes Windows a
+/// second to read.
+static ALL: OnceLock<String> = OnceLock::new();
 
 /// Empty until it has been read, or if Windows has none.
-pub(crate) fn all() -> &'static [Setting] {
-    ALL.get().map_or(&[], |a| a)
+pub(crate) fn all() -> Vec<Setting<'static>> {
+    ALL.get().map(|a| listed(a)).unwrap_or_default()
+}
+
+fn listed(all: &str) -> Vec<Setting<'_>> {
+    all.lines().filter_map(|l| {
+        let mut parts = l.splitn(3, '\t');
+        Some(Setting { name: parts.next()?, page: parts.next()?, words: parts.next()? })
+    }).collect()
 }
 
 /// Read it, if that hasn't been done. `tell` gets `msg` when it's there.
 pub(crate) fn load(tell: HWND, msg: u32) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if ALL.get().is_some() || BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let tell = tell.0 as isize;
-    ONCE.call_once(|| {
-        let _ = std::thread::Builder::new().name("settings".into()).spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let _ = ALL.set(read().unwrap_or_default());
+    let _ = std::thread::Builder::new().name("settings".into()).spawn(move || {
+        // SAFETY: COM for this thread, should it have to look itself; and a plain message.
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let [all] = Helper::default().ask('S', "");
+        if let Some(all) = String::from_utf8(all).ok().filter(|a| !a.is_empty()) {
+            let _ = ALL.set(all);
+        }
+        BUSY.store(false, Ordering::SeqCst); // without an answer: again the next time
+        unsafe {
+            CoUninitialize();
             let _ = PostMessageW(Some(HWND(tell as *mut _)), msg, WPARAM(0), LPARAM(0));
-        });
+        }
     });
 }
 
@@ -50,26 +71,28 @@ fn entries(xml: &str) -> impl Iterator<Item = (&str, Option<&str>, &str)> {
     })
 }
 
-unsafe fn read() -> Option<Vec<Setting>> {
+pub(crate) unsafe fn read() -> Option<String> {
     let folder = std::path::PathBuf::from(std::env::var_os("SystemRoot")?).join(r"ImmersiveControlPanel\Settings");
     // Several files say much the same; the one with the most addresses is enough.
     let files = std::fs::read_dir(folder).ok()?.flatten().filter_map(|f| std::fs::read_to_string(f.path()).ok());
     let xml = files.max_by_key(|x| x.matches("<PolicyIds>").count())?;
-    let mut out: Vec<Setting> = Vec::new();
+    let mut out = String::new();
+    let line = |t: &str| t.replace(['\t', '\r', '\n'], " ");
     let mut seen = std::collections::HashSet::new();
     for (name, words, page) in entries(&xml) {
         let Some(name) = crate::jump::resolved(name) else { continue };
         if seen.insert((name.to_lowercase(), page.to_string())) {
             let words = words.and_then(|w| crate::jump::resolved(w)).unwrap_or_default().to_lowercase();
-            out.push(Setting { name, words, page: page.to_string() });
+            out += &format!("{}\t{}\t{}\n", line(&name), line(page), line(&words));
         }
     }
+    out.shrink_to_fit();
     Some(out)
 }
 
 /// The settings matching what's typed, best first: by name, then by their other words.
 pub(crate) fn find(all: &[Setting], typed: &str) -> Vec<usize> {
-    let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
+    let names: Vec<&str> = all.iter().map(|s| s.name).collect();
     let mut found = crate::apps::find(&names, typed);
     let typed = typed.trim().to_lowercase();
     if typed.is_empty() {

@@ -21,18 +21,69 @@ impl App {
         } else {
             (self.closed_size(), self.going())
         };
-        let (cw, ch) = if self.fancy() && (expanded || self.dropping) { if self.prefs.edge.sideways() { (look::POUR_SIDE, look::POUR_SIDE) } else { (look::POUR_W, look::POUR_H) } } else { (config, config) };
+        let (cw, ch) = if self.fancy() && (expanded || self.dropping) { if self.prefs.edge.sideways() { (look::POUR_SIDE, look::POUR_SIDE) } else { (look::POUR_W, look::POUR_H) } } else if self.fancy() && !self.prefs.edge.sideways() { (spring::MOVE, config) } else { (config, config) };
+        self.card_out |= expanded || self.dropping;
         self.width.set_target(w, cw);
         self.height.set_target(h, ch);
+        let room = self.room();
+        let _ = self.fit_surface((room.0.max(self.px_w), room.1.max(self.px_h))); // fails only if Windows is out of memory
+        if room != (self.px_w, self.px_h) {
+            self.rest_later(); // then it's made smaller
+        }
         self.start_animation();
         self.update_ticker();
     }
 
+    /// What's on the closed notch decides its size: whatever changed that, it's on its way to the
+    /// right one by the next frame drawn. (It used to stay as wide as the last song's lyrics.)
+    pub(crate) unsafe fn keep_size(&mut self) {
+        let now = (self.width.target, self.height.target);
+        if !self.hovered && !self.dropping && !self.in_settings && self.quitting.is_none() && now != self.closed_size() {
+            self.set_expanded(false);
+        }
+    }
+
+    /// Out of the screen's edge, to its place (new look).
+    pub(crate) unsafe fn come_in(&mut self) {
+        if !self.fancy() {
+            return;
+        }
+        let side = self.prefs.edge.sideways();
+        let (w, h) = self.closed_size();
+        (self.width, self.height) = if side { (Spring::new(0.0), Spring::new(h * 0.4)) } else { (Spring::new(w * 0.4), Spring::new(0.0)) };
+        self.width.set_target(w, spring::APPEAR);
+        self.height.set_target(h, spring::APPEAR);
+        self.start_animation();
+    }
+
+    /// Quit: everything flows back into the edges it came from first.
+    pub(crate) unsafe fn leave(&mut self) {
+        if !self.fancy() || self.fullscreen || self.quitting.is_some() {
+            return PostQuitMessage(0);
+        }
+        self.close_card();
+        self.close_menu(false);
+        self.close_start(false);
+        self.close_prefs(false);
+        self.quitting = Some(Instant::now());
+        let side = self.prefs.edge.sideways();
+        let (w, h) = self.closed_size();
+        self.width.set_target(if side { 0.0 } else { w * 0.4 }, spring::VANISH);
+        self.height.set_target(if side { h * 0.4 } else { 0.0 }, spring::VANISH);
+        if let Some(desk) = &mut self.desk {
+            desk.hiding.slide(false);
+            desk.dock.hiding.slide(false);
+        }
+        self.start_animation();
+    }
+
     /// The message loop sees this and draws one frame per refresh until everything settles.
     pub(crate) fn start_animation(&mut self) {
+        self.stale = true;
         if !self.animating {
             self.animating = true;
             self.last_frame = None;
+            self.ready_drawing();
         }
     }
 
@@ -96,6 +147,20 @@ impl App {
         }
     }
 
+    /// Nothing on the notch is moving.
+    fn still(&self) -> bool {
+        self.width.is_settled()
+            && self.height.is_settled()
+            && self.page_pos.is_settled()
+            && self.bubble.is_settled()
+            && self.hud_mix.is_settled()
+            && self.music_mix.is_settled()
+            && self.drop_mix.is_settled()
+            && self.song_in.is_settled()
+            && self.row_y.iter().all(|(_, r)| r.is_settled())
+            && self.fx.borrow().settled()
+    }
+
     /// Draw one animation frame. Called once per screen refresh while animating.
     pub(crate) unsafe fn tick(&mut self) {
         let now = Instant::now();
@@ -105,9 +170,11 @@ impl App {
             Some(previous) => look::even_dt((now - previous).as_secs_f32(), self.refresh_hz).min(0.05),
             None => 1.0 / self.refresh_hz,
         };
-        self.last_frame = Some(now);
+        let first = self.last_frame.replace(now).is_none();
         let dt = dt * settings::SPEEDS[self.prefs.speed].1; // Settings > Motion > Animation speed
 
+        // Other windows are often all that moves.
+        let draw = std::mem::take(&mut self.stale) || !self.still();
         self.width.step(dt);
         self.height.step(dt);
         self.page_pos.step(dt);
@@ -115,24 +182,19 @@ impl App {
         self.hud_mix.step(dt);
         self.music_mix.step(dt);
         self.drop_mix.step(dt);
+        self.song_in.step(dt);
         self.fx.get_mut().step(dt);
         for (_, row) in self.row_y.iter_mut() {
             row.step(dt);
         }
-        let _ = self.render();
-        let bar_moving = self.step_bar(dt) | self.step_dock(dt) | self.step_menu(dt) | self.step_start(dt) | self.step_prefs(dt);
+        if draw {
+            let _ = self.render();
+        }
+        self.frames = self.frames.wrapping_add(1);
+        let bar_moving = self.step_bar(dt) | self.step_dock(dt) | self.step_peek(dt) | self.step_menu(dt) | self.step_start(dt) | self.step_prefs(dt) | self.step_grab(dt);
 
-        if !bar_moving
-            && self.width.is_settled()
-            && self.height.is_settled()
-            && self.page_pos.is_settled()
-            && self.bubble.is_settled()
-            && self.hud_mix.is_settled()
-            && self.music_mix.is_settled()
-            && self.drop_mix.is_settled()
-            && self.row_y.iter().all(|(_, r)| r.is_settled())
-            && self.fx.get_mut().settled()
-        {
+        self.card_out &= self.hovered || self.dropping || self.in_settings || !(self.width.is_settled() && self.height.is_settled());
+        if !bar_moving && !self.stale && self.still() {
             if self.bubble.target == 0.0 {
                 self.bubble_flag = None;
             }
@@ -142,11 +204,19 @@ impl App {
             }
             self.animating = false;
         }
+        // After a rest the first frame takes longer: it moves on from here, not from before it.
+        if first && now.elapsed().as_secs_f32() > 1.0 / self.refresh_hz {
+            self.last_frame = Some(Instant::now());
+        }
+        // Gone, or something in it won't stop moving.
+        if self.quitting.is_some_and(|since| !self.animating || since.elapsed() > Duration::from_millis(700)) {
+            PostQuitMessage(0);
+        }
     }
 
     pub(crate) unsafe fn on_dpi_changed(&mut self, dpi: u32) {
         self.dpi_scale = dpi as f32 / 96.0;
-        let _ = self.gfx.set_scale(self.dpi_scale);
+        self.drop_drawing(); // text sizes follow the scaling
         let _ = self.resize_surface();
         self.place_bar(false);
         self.position_window();

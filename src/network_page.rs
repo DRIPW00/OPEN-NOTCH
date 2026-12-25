@@ -29,7 +29,8 @@ impl App {
 
         // ---- Tiles: side by side, or stacked on the narrow side card.
         let side = self.prefs.edge.sideways();
-        let tile_w = if side { w_box } else { (w_box - 12.0) / 2.0 };
+        let (gap, round, listed) = if self.staged() { (head::GAP, head::TILE, head::TILE) } else { (12.0, 18.0, 14.0) };
+        let tile_w = if side { w_box } else { (w_box - gap) / 2.0 };
         let wifi_on = self.radio_state.wifi.unwrap_or(self.wifi_state.available);
         let bt_on = self.radio_state.bluetooth.unwrap_or(self.bt_state.available);
         let wifi_sub = if !wifi_on || !self.wifi_state.available {
@@ -49,7 +50,7 @@ impl App {
                 n => format!("{n} devices connected"),
             }
         };
-        let (bt_x, bt_dy) = if side { (0.0, 64.0) } else { (tile_w + 12.0, 0.0) };
+        let (bt_x, bt_dy) = if side { (0.0, 64.0) } else { (tile_w + gap, 0.0) };
         let tiles = [
             (0.0, 0.0, false, Icon::Wifi, "Wi-Fi", wifi_sub, wifi_on, self.radio_state.wifi.is_some()),
             (bt_x, bt_dy, true, Icon::Bluetooth, "Bluetooth", bt_sub, bt_on, self.radio_state.bluetooth.is_some()),
@@ -61,7 +62,7 @@ impl App {
             let action = Action::NetList { bt };
             let open = self.net_list == Some(bt);
             set(if open { 0x2C2C2E } else { look::mix(0x1C1C1E, 0x2C2C2E, self.hot(&action)) }, 1.0);
-            t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(18.0), radiusY: y(18.0) }, brush);
+            t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(round), radiusY: y(round) }, brush);
             let mid = (top + bottom) / 2.0;
             set(if on { WIFI_BLUE } else { 0x3A3A3C }, 1.0);
             t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(x + 30.0), Y: y(mid) }, radiusX: y(17.0), radiusY: y(17.0) }, brush);
@@ -78,11 +79,13 @@ impl App {
                 let sx = x + tile_w - 14.0 - sw;
                 let track = rect(at(sx), y(mid - sh / 2.0), at(sx + sw), y(mid + sh / 2.0));
                 let switch = Action::Radio { bt };
-                set(if on { CAMERA_GREEN } else { 0x48484A }, if hovered(&switch) { 0.85 } else { 1.0 });
+                let k = self.slid(("radio", bt), on);
+                set(look::mix(0x48484A, CAMERA_GREEN, k), if hovered(&switch) { 0.85 } else { 1.0 });
                 t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: track, radiusX: y(sh / 2.0), radiusY: y(sh / 2.0) }, brush);
-                let knob_x = if on { sx + sw - sh / 2.0 } else { sx + sh / 2.0 };
+                let knob_x = sx + sh / 2.0 + (sw - sh) * k;
                 set(0xFFFFFF, 1.0);
-                t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(knob_x), Y: y(mid) }, radiusX: y(sh / 2.0 - 2.5), radiusY: y(sh / 2.0 - 2.5) }, brush);
+                // It stretches on its way over.
+                t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(knob_x), Y: y(mid) }, radiusX: y(sh / 2.0 - 2.5 + 8.0 * k * (1.0 - k)), radiusY: y(sh / 2.0 - 2.5) }, brush);
                 hits.push((rect(at(sx - 6.0), y(top), at(x + tile_w), y(bottom)), switch));
             } else {
                 set(0x98989F, 1.0);
@@ -96,12 +99,17 @@ impl App {
         let list_top = bottom + 8.0;
         set(0x111113, 1.0);
         let panel = rect(at(0.0), y(list_top), at(w_box), y(list_top + list_h));
-        t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: panel, radiusX: y(14.0), radiusY: y(14.0) }, brush);
+        t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: panel, radiusX: y(listed), radiusY: y(listed) }, brush);
 
         // Header: title, then refresh (Wi-Fi rescans; Bluetooth re-reads).
         set(0x6E6E73, 1.0);
-        let title = if bt { "PAIRED DEVICES" } else { "NETWORKS" };
-        self.gfx.text(t, title, &self.gfx.fonts.kind, rect(at(16.0), y(list_top + 6.0), at(200.0), y(list_top + LIST_HEADER)), brush);
+        let (title, font) = match (bt, self.fancy()) {
+            (true, true) => ("Paired devices", &self.gfx.fonts.time),
+            (false, true) => ("Networks", &self.gfx.fonts.time),
+            (true, _) => ("PAIRED DEVICES", &self.gfx.fonts.kind),
+            _ => ("NETWORKS", &self.gfx.fonts.kind),
+        };
+        self.gfx.text(t, title, font, rect(at(16.0), y(list_top + 6.0), at(200.0), y(list_top + LIST_HEADER)), brush);
         let refresh = Action::WifiRefresh;
         let (rx, ry) = (w_box - 22.0, list_top + 4.0 + (LIST_HEADER - 4.0) / 2.0);
         if self.wifi_state.scanning && !bt {
@@ -136,6 +144,7 @@ impl App {
             }
             for (i, device) in self.bt_state.devices.iter().filter(|_| bt_on).take(MAX_DEVICES).enumerate() {
                 let (row_y, r) = row_rect(i);
+                let was = self.rise(t, i);
                 let action = Action::Bt(device.address);
                 if device.connected || hovered(&action) {
                     set(look::mix(0x1C1C1E, 0x2C2C2E, self.hot(&action)), 1.0);
@@ -149,12 +158,14 @@ impl App {
                 set(0xFFFFFF, 1.0);
                 self.gfx.icon(t, icon, at(24.0), y(mid), y(14.0), brush);
                 let busy = self.bt_state.busy == Some(device.address);
+                let battery = device.battery.filter(|_| self.fancy());
+                let full = battery.map_or("Connected".to_string(), |b| format!("Connected · {b}%"));
                 let (status, colour) = if busy {
                     (if device.connected { "Disconnecting…" } else { "Connecting…" }, 0x98989F)
                 } else if let Some(message) = self.bt_state.error(device) {
                     (message, DAY_RED)
                 } else if device.connected {
-                    ("Connected", CAMERA_GREEN)
+                    (full.as_str(), if battery.is_some_and(|b| b <= 20) { DAY_RED } else { CAMERA_GREEN })
                 } else if device.kind != bluetooth::Kind::Audio && hovered(&action) {
                     ("Connects on its own", 0x6E6E73) // mice, keyboards… reconnect by themselves
                 } else {
@@ -168,11 +179,12 @@ impl App {
                     set(colour, 1.0);
                     self.gfx.text(t, status, &self.gfx.fonts.time, rect(at(42.0), y(row_y + 18.0), at(w_box - 12.0), y(row_y + 33.0)), brush);
                 } else {
-                    let status_w = if colour == DAY_RED { 230.0 } else { 120.0 };
+                    let status_w = if self.bt_state.error(device).is_some() { 230.0 } else { 120.0 };
                     self.gfx.text(t, &device.name, &self.gfx.fonts.bubble_text, rect(at(42.0), y(row_y), at(w_box - status_w), y(row_y + 34.0)), brush);
                     set(colour, 1.0);
                     self.gfx.text(t, status, &self.gfx.fonts.time_right, rect(at(w_box - status_w - 10.0), y(row_y), at(w_box - 18.0), y(row_y + 34.0)), brush);
                 }
+                t.SetTransform(&was);
                 hits.push((r, action));
             }
         } else {
@@ -183,6 +195,7 @@ impl App {
             }
             for (i, network) in self.wifi_state.networks.iter().filter(|_| wifi_on).take(MAX_DEVICES).enumerate() {
                 let (row_y, r) = row_rect(i);
+                let was = self.rise(t, i);
                 let action = Action::Wifi(network.ssid.clone());
                 if network.connected || hovered(&action) {
                     set(look::mix(0x1C1C1E, 0x2C2C2E, self.hot(&action)), 1.0);
@@ -243,6 +256,7 @@ impl App {
                     set(0x98989F, 1.0);
                     self.gfx.icon(t, Icon::Lock, at(w_box - 24.0), y(mid), y(12.0), brush);
                 }
+                t.SetTransform(&was);
                 hits.push((r, action));
 
                 // Password row for a new network: [ field  (Show) ] [Join]

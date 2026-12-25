@@ -4,25 +4,28 @@ use super::*;
 
 /// The notch's outline in pixels: a box hanging from the top edge, centred at `cx`,
 /// `w` wide and `h` tall, with round bottom corners of radius `r`. Its top corners flare
-/// out into the screen edge over `shoulder` pixels.
+/// out into the screen edge over `shoulder` pixels. With a `top` it's a box of its own from there
+/// down to `h`, round at all four corners.
+#[derive(Clone, Copy)]
 pub(crate) struct Outline {
-    cx: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    shoulder: f32,
+    pub(crate) cx: f32,
+    pub(crate) w: f32,
+    pub(crate) h: f32,
+    pub(crate) r: f32,
+    pub(crate) shoulder: f32,
+    pub(crate) top: Option<f32>,
 }
 
 impl Outline {
     /// Signed distance from (x, y) to the outline: > 0 outside, < 0 inside, so the shadow
     /// hugs the shape the same distance all the way round: round bottom corners, and the
     /// curve where each top corner flares out into the screen edge.
-    fn distance(&self, x: f32, y: f32) -> f32 {
+    pub(crate) fn distance(&self, x: f32, y: f32) -> f32 {
         let ax = (x - self.cx).abs(); // the shape is mirror-symmetric
         let half = self.w / 2.0;
         // The body: a box hanging from the top, round bottom corners.
         let qx = ax - (half - self.r);
-        let qy = y - (self.h - self.r);
+        let qy = self.top.map_or(y - (self.h - self.r), |top| (y - (top + self.h) / 2.0).abs() - ((self.h - top) / 2.0 - self.r));
         let body = length(qx.max(0.0), qy.max(0.0)) + qx.max(qy).min(0.0) - self.r;
         if self.shoulder <= 0.0 {
             return body;
@@ -58,6 +61,8 @@ pub(crate) struct ShadowLook {
     sigma: f32,
     peak: f32,
     drop: f32,
+    /// The canvas begins this many pixels further along than the whole one: the grain stays put.
+    from: usize,
 }
 
 impl ShadowLook {
@@ -112,7 +117,7 @@ pub(crate) fn paint_shadow(pixels: &mut [u32], width: usize, height: usize, notc
             // real bottom edge is `drop` further in, so allow for it (or the rim shows through).
             let d = notch.distance(x as f32 + 0.5, fy);
             if d > -(INSIDE + drop) {
-                let a = look.alpha(d) * 255.0 + dither(x, y);
+                let a = look.alpha(d) * 255.0 + dither(x + look.from, y);
                 pixels[y * width + x] = (a.clamp(0.0, 255.0) as u32) << 24;
             }
             x += 1;
@@ -137,13 +142,23 @@ impl App {
         if self.shadow_hwnd.is_invalid() {
             return;
         }
-        // The new look has none: cleared once.
-        let key = if self.fancy() { (0, 0) } else { ((self.width.value * 2.0).round() as i32, (self.height.value * 2.0).round() as i32) };
+        // The new look has none: cleared once, and nothing kept for it.
+        let none = self.fancy();
+        let key = if none { (0, 0) } else { ((self.width.value * 2.0).round() as i32, (self.height.value * 2.0).round() as i32) };
         if key == self.shadow_key {
             return;
         }
+        if none || self.shadow_bits.is_null() {
+            let Ok((bitmap, bits)) = pixels(self.shadow_dc, if none { (1, 1) } else { (self.px_w, self.px_h) }) else { return };
+            if !self.shadow_bitmap.is_invalid() {
+                let _ = DeleteObject(self.shadow_bitmap.into());
+            }
+            (self.shadow_bitmap, self.shadow_bits) = (bitmap, bits);
+        }
         self.shadow_key = key;
-        if self.shadow_bits.is_null() {
+        if none {
+            self.show_shadow(SIZE { cx: 1, cy: 1 });
+            self.shadow_bits = std::ptr::null_mut(); // too small to paint one on
             return;
         }
         let s = self.dpi_scale;
@@ -172,11 +187,13 @@ impl App {
             h,
             r: self.corner_radius(),
             shoulder: (self.shoulder() * s).min(h / 2.0),
+            top: None,
         };
         let look = ShadowLook {
             sigma: (3.0 + 1.5 * open) * s,
             peak: (0.62 + 0.08 * open) * strength,
             drop: (1.0 + 1.5 * open) * s,
+            from: (edge.along_depth_px(self.canvas()).0 as usize).saturating_sub(width) / 2,
         };
         let rows = paint_shadow(pixels, width, height, &notch, &look);
         if edge != Edge::Top {
@@ -191,11 +208,24 @@ impl App {
             }
         }
         self.shadow_canvas = canvas;
-        let size = SIZE { cx: self.px_w, cy: self.px_h };
-        let src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let _ = UpdateLayeredWindow(self.shadow_hwnd, None, None, Some(&size), Some(self.shadow_dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+        self.show_shadow(SIZE { cx: self.px_w, cy: self.px_h });
     }
+
+    /// Its pixels on the screen, where the notch's window is.
+    unsafe fn show_shadow(&self, size: SIZE) {
+        let mut r = RECT::default();
+        let _ = GetWindowRect(self.hwnd, &mut r);
+        let (at, src) = (POINT { x: r.left, y: r.top }, POINT { x: 0, y: 0 });
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let _ = UpdateLayeredWindow(self.shadow_hwnd, None, Some(&at), Some(&size), Some(self.shadow_dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+    }
+}
+
+/// The notch's window has another size, or the look changed: its shadow is painted on a new bitmap.
+pub(crate) fn drop_pixels(app: &mut App) {
+    app.shadow_bits = std::ptr::null_mut();
+    app.shadow_key = (-1, -1);
+    app.shadow_canvas = Vec::new();
 }
 
 #[cfg(test)]

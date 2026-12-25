@@ -27,7 +27,7 @@ pub(crate) fn strip_height(page: Page) -> f32 {
         Page::Controls => 592.0,
         Page::Shelf => 590.0,
         Page::Network => 322.0,
-        Page::System | Page::Claude | Page::Clipboard => 470.0,
+        Page::System | Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity | Page::Clipboard | Page::Timer | Page::Todo => 470.0,
     }
 }
 
@@ -39,7 +39,7 @@ impl App {
 
     /// Curve where the notch meets its edge: bigger on a side edge, so the strip flows out of it.
     pub(crate) fn shoulder(&self) -> f32 {
-        if self.prefs.edge.sideways() { SIDE_SHOULDER } else { SHOULDER }
+        if self.pill() { 0.0 } else if self.prefs.edge.sideways() { SIDE_SHOULDER } else { SHOULDER }
     }
 
     /// Is the open notch the strip right now (a side edge, nothing that needs room)?
@@ -51,7 +51,7 @@ impl App {
                 Page::Controls => self.picker.is_none() && !self.mixer,
                 Page::Music => self.lyric_lines().is_none(), // lyrics need the wider side card
                 Page::Network => self.net_list.is_none(),
-                Page::Claude | Page::Clipboard => false,
+                Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity | Page::Clipboard | Page::Timer | Page::Todo => false,
                 _ => true,
             }
     }
@@ -64,7 +64,7 @@ impl App {
             Page::Controls => self.strip_controls(t, brush, alpha),
             Page::Shelf => self.strip_shelf(t, brush, alpha),
             Page::Network => self.strip_network(t, brush, alpha),
-            Page::System | Page::Claude | Page::Clipboard => self.strip_system(t, brush, alpha),
+            Page::System | Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity | Page::Clipboard | Page::Timer | Page::Todo => self.strip_system(t, brush, alpha),
         }
     }
 
@@ -326,12 +326,12 @@ impl App {
                 self.stagger(t, 9 + i / 2);
                 let (x, y) = (cx + if i % 2 == 0 { -17.0 } else { 17.0 } * s, (551.0 + (i / 2) as f32 * 31.0) * s);
                 let r = 13.5 * s * self.give(&action);
-                let lit = self.fx_val(look::kept(("strip-quick", i)), if on { 1.0 } else { 0.0 }, if on { 1.0 } else { 0.0 }).clamp(0.0, 1.0);
+                let lit = self.fx_lit(look::kept(("strip-quick", i)), on);
                 self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
                 self.brush.SetOpacity(alpha * (0.1 + 0.08 * self.hot(&action) + 0.8 * lit));
                 t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: r, radiusY: r }, brush);
                 self.brush.SetOpacity(alpha);
-                self.brush.SetColor(&rgb(look::mix(0xFFFFFF, 0x000000, lit), 1.0));
+                self.brush.SetColor(&rgb(look::on_white(lit), 1.0));
                 self.gfx.icon(t, icon, x, y, 13.0 * s, brush);
                 hits.push((rect(x - 15.0 * s, y - 15.0 * s, x + 15.0 * s, y + 15.0 * s), action));
             }
@@ -507,8 +507,9 @@ impl App {
         if count < 2 {
             return;
         }
-        // Page dots: the current page a wider pill.
-        let (dot, wide, gap) = (5.0 * s, 14.0 * s, 5.0 * s);
+        // Page dots: the current page a wider pill. More than eight are smaller, to fit.
+        let k = ((STRIP_W - 8.0) / (count as f32 * 10.0 + 4.0)).min(1.0) * s;
+        let (dot, wide, gap) = (5.0 * k, 14.0 * k, 5.0 * k);
         let widths: Vec<f32> = (0..count).map(|i| dot + (wide - dot) * (1.0 - ring_offset(i, pos, count).abs()).clamp(0.0, 1.0)).collect();
         let total: f32 = widths.iter().sum::<f32>() + gap * (count - 1) as f32;
         let (mut x, y) = (cx - total / 2.0, h - (STRIP_BOTTOM - 8.0) * s);

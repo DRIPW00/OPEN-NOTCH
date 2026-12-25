@@ -21,6 +21,8 @@ const MENU_EDGE: usize = 200;
 /// Sent to the notch window to move it to another edge (wparam: index into EDGES).
 pub const WM_SET_EDGE: u32 = WM_APP + 14;
 /// Posted to the notch: open Settings.
+/// To the notch: Quit was chosen.
+pub(crate) const WM_LEAVE: u32 = WM_APP + 24;
 pub const WM_OPEN_SETTINGS: u32 = WM_APP + 21;
 
 thread_local! {
@@ -139,7 +141,8 @@ unsafe fn show_menu(hwnd: HWND) {
 
     let choice = choice.0 as usize;
     if choice == MENU_QUIT {
-        PostQuitMessage(0);
+        let notch = HWND(NOTCH.with(|n| n.get()) as *mut _);
+        let _ = PostMessageW(Some(notch), WM_LEAVE, WPARAM(0), LPARAM(0));
     } else if choice == MENU_SETTINGS {
         let notch = HWND(NOTCH.with(|n| n.get()) as *mut _);
         let _ = PostMessageW(Some(notch), WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));

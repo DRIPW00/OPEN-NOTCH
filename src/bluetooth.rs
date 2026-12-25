@@ -6,12 +6,13 @@
 //!   public "connect this device" call. The drivers are asked directly, not through the
 //!   device's sound output: Windows may not have made one until the device connects.
 //! - Other devices (mice, keyboards, phones) connect on their own; clicking one does nothing.
+//! - Shows how full their batteries are, for those that tell Windows.
 
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows::core::{GUID, HSTRING};
+use windows::core::{w, GUID, HSTRING, PCWSTR};
 use windows::Win32::Devices::Bluetooth::*;
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_ContainerId, DEVPKEY_Device_FriendlyName, DEVPROPTYPE};
@@ -27,6 +28,8 @@ pub const WM_BLUETOOTH_UPDATE: u32 = WM_APP + 9;
 /// Seconds a device gets to connect: Windows alone needs up to 13 to give up on one that's
 /// off. It's asked again halfway, for one that was just being switched on.
 const PATIENCE: u32 = 16;
+/// How often batteries are looked at.
+const LEVELS: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -42,6 +45,8 @@ pub struct Device {
     pub connected: bool,
     pub kind: Kind,
     pub address: u64,
+    /// Percent, for those that say.
+    pub battery: Option<u8>,
 }
 
 #[derive(Clone, Default)]
@@ -123,7 +128,19 @@ unsafe fn run(state: Arc<Mutex<State>>, commands: Receiver<Command>, notify: isi
         }
         post();
     };
-    while let Ok(command) = commands.recv() {
+    loop {
+        let command = match commands.recv_timeout(LEVELS) {
+            Ok(command) => command,
+            // Only the batteries are looked at by themselves; nobody is told if they're as they were.
+            Err(RecvTimeoutError::Timeout) => {
+                let before = state.lock().map(|s| s.devices.clone()).unwrap_or_default();
+                if before.iter().any(|d| d.battery.is_some()) && paired().is_some_and(|now| now != before) {
+                    update(&state);
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
         match command {
             Command::List => update(&state),
             Command::Toggle(device) => {
@@ -168,21 +185,78 @@ unsafe fn paired() -> Option<Vec<Device>> {
     let find = match BluetoothFindFirstDevice(&params, &mut info) {
         Ok(find) => find,
         // No devices is fine; no radio means Bluetooth is off or missing.
-        Err(e) if e.code() == ERROR_NO_MORE_ITEMS.to_hresult() => return Some(out),
+        Err(e) if e.code() == ERROR_NO_MORE_ITEMS.to_hresult() => {
+            add_known(&mut out);
+            return Some(out);
+        }
         Err(_) => return None,
     };
     loop {
         let len = info.szName.iter().position(|&c| c == 0).unwrap_or(info.szName.len());
         let name = String::from_utf16_lossy(&info.szName[..len]);
-        add(&mut out, Device { name, connected: info.fConnected.as_bool(), kind: kind(info.ulClassofDevice), address: info.Address.Anonymous.ullLong });
+        add(&mut out, Device { name, connected: info.fConnected.as_bool(), kind: kind(info.ulClassofDevice), address: info.Address.Anonymous.ullLong, battery: None });
         info = BLUETOOTH_DEVICE_INFO { dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32, ..Default::default() };
         if BluetoothFindNextDevice(find, &mut info).is_err() {
             break;
         }
     }
     let _ = BluetoothFindDeviceClose(find);
+    add_known(&mut out);
     out.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Some(out)
+}
+
+/// DEVPKEY_Bluetooth_Battery: what Windows' own settings show.
+const BATTERY: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x104EA319_6EE2_4701_BD47_8DDBF425BBE5), pid: 2 };
+/// DEVPKEY_Device_... "is connected", which low-energy devices have.
+const CONNECTED: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x83DA6326_97A6_4088_9453_A1923F573B29), pid: 15 };
+
+/// The Bluetooth address in the name Windows has for a device, or for a part of one.
+fn address_in(id: &str) -> Option<u64> {
+    let low = id.to_lowercase();
+    let part = |p: &str| (p.len() == 12 && p.bytes().all(|b| b.is_ascii_hexdigit())).then(|| u64::from_str_radix(p, 16).ok()).flatten().filter(|a| *a != 0);
+    low.split(['\\', '&', '_', '#']).rev().find_map(part)
+}
+
+/// Windows' names for the devices of one kind that are there.
+unsafe fn device_ids(kind: PCWSTR) -> Vec<String> {
+    let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+    let mut len = 0;
+    if CM_Get_Device_ID_List_SizeW(&mut len, kind, flags) != CR_SUCCESS {
+        return Vec::new();
+    }
+    let mut ids = vec![0u16; len as usize];
+    if CM_Get_Device_ID_ListW(kind, &mut ids, flags) != CR_SUCCESS {
+        return Vec::new();
+    }
+    ids.split(|c| *c == 0).filter(|i| !i.is_empty()).map(String::from_utf16_lossy).collect()
+}
+
+/// What Windows knows besides: low-energy devices (most mice and controllers), which the list
+/// above leaves out, and how full the batteries are of those that say.
+unsafe fn add_known(list: &mut Vec<Device>) {
+    let mut levels: Vec<(u64, u8)> = Vec::new();
+    for kind in [w!("BTHLE"), w!("BTHLEDEVICE"), w!("BTHENUM"), w!("BTHHFENUM")] {
+        for id in device_ids(kind) {
+            let Some(address) = address_in(&id) else { continue };
+            let mut device = 0;
+            if CM_Locate_DevNodeW(&mut device, &HSTRING::from(id.as_str()), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
+                continue;
+            }
+            if let [level @ 0..=100] = property(device, &BATTERY)[..] {
+                levels.push((address, level));
+            }
+            // The device itself, not one of its services.
+            if id.to_lowercase().starts_with("bthle\\dev_") {
+                let name: Vec<u16> = property(device, &DEVPKEY_Device_FriendlyName).as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|&c| c != 0).collect();
+                let connected = property(device, &CONNECTED).first().is_some_and(|b| *b != 0);
+                add(list, Device { name: String::from_utf16_lossy(&name), connected, kind: Kind::Other, address, battery: None });
+            }
+        }
+    }
+    for device in list {
+        device.battery = levels.iter().find(|l| l.0 == device.address).map(|l| l.1);
+    }
 }
 
 /// Each device once, by its address: two headphones can have the same name.

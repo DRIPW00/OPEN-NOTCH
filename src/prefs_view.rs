@@ -5,14 +5,14 @@
 //! in the notch (settings_card.rs).
 
 use super::*;
+use ai::Who;
 use settings::BAR_ITEMS;
-use sheet::{Glide, Sheet};
-use look::{ENTER_S, STAGGER_S};
-use spring::{APPEAR, MOVE, VANISH};
+use sheet::{Body, Glide, Pour, Sheet};
+use spring::MOVE;
 use std::collections::HashMap;
 
 const W: f32 = 760.0;
-const H: f32 = 560.0;
+const H: f32 = 600.0;
 const SIDEBAR: f32 = 196.0;
 const PAD: f32 = 18.0;
 const RADIUS: f32 = 24.0;
@@ -24,24 +24,33 @@ const CONTROL_H: f32 = 28.0;
 const TAB_H: f32 = 38.0;
 /// Around it, for the moment it's a little larger than itself.
 const MARGIN: f32 = 20.0;
-const SMALL: f32 = 0.6;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
     General,
+    Looks,
     Motion,
+    Music,
     Pages,
     Bar,
     Dock,
+    Ai,
+    Extras,
+    Keys,
     About,
 }
 
-const TABS: [(Tab, &str, Icon); 6] = [
+const TABS: [(Tab, &str, Icon); 11] = [
     (Tab::General, "General", Icon::Gear),
-    (Tab::Motion, "Motion", Icon::Play),
+    (Tab::Looks, "Appearance", Icon::Palette),
+    (Tab::Motion, "Opening", Icon::Bolt),
+    (Tab::Music, "Music", Icon::Note),
     (Tab::Pages, "Pages", Icon::Clip),
     (Tab::Bar, "Top bar", Icon::ChevronDown),
     (Tab::Dock, "Dock", Icon::Apps),
+    (Tab::Ai, "AI", Icon::Star),
+    (Tab::Extras, "Extras", Icon::Globe),
+    (Tab::Keys, "Shortcuts", Icon::Keyboard),
     (Tab::About, "About", Icon::Info),
 ];
 
@@ -60,8 +69,11 @@ enum Control {
     Pills(Vec<&'static str>, usize, fn(usize) -> Action),
     /// ‹ value ›
     Steps(String, [Option<Action>; 2]),
-    /// The hover delay, typed.
-    Delay,
+    /// A box to type in, wide or narrow: what's in it, what it says while it's empty, and whose
+    /// it is.
+    Text(String, &'static str, Action),
+    /// A button; none while there's nothing to do.
+    Button(Option<&'static str>, Action),
 }
 
 struct Row {
@@ -73,10 +85,7 @@ struct Row {
 pub(crate) struct PrefsView {
     pub(crate) sheet: Sheet,
     at: (i32, i32),
-    open: Spring,
-    closing: bool,
-    /// Since the tab was opened, s.
-    age: f32,
+    pour: Pour,
     front: HWND,
     tab: Tab,
     /// The sidebar's highlight, and each switch and pill on its way.
@@ -92,7 +101,7 @@ pub(crate) struct PrefsView {
     /// A page being moved: its place in the order, and how far into its row the pointer is.
     moved: Option<(usize, f32)>,
     /// The hover delay as it's typed.
-    typed: Option<String>,
+    typed: Option<(Action, field::Field)>,
 }
 
 fn tabs(redesigned: bool) -> Vec<(Tab, &'static str, Icon)> {
@@ -116,7 +125,7 @@ fn place_of(top: f32, count: usize) -> usize {
 impl App {
     /// The gear: open Settings, bring it to the front, or close it if it's there already.
     pub(crate) unsafe fn toggle_prefs(&mut self) {
-        if let Some(view) = self.prefs_view.as_ref().filter(|v| !v.closing) {
+        if let Some(view) = self.prefs_view.as_ref().filter(|v| !v.pour.closing()) {
             if GetForegroundWindow() == view.sheet.hwnd {
                 return self.close_prefs(true);
             }
@@ -128,12 +137,12 @@ impl App {
         self.close_start(false);
         self.startup = startup::enabled();
         self.first = startup::first();
-        self.follow_mods();
         let Ok(view) = self.new_prefs() else { return };
         let hwnd = view.sheet.hwnd;
         self.prefs_view = Some(view);
+        self.in_use();
         let _ = self.draw_prefs();
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        glass::show_window(hwnd, SW_SHOWNA);
         keys::nudge();
         let _ = SetForegroundWindow(hwnd);
         self.start_animation();
@@ -149,14 +158,10 @@ impl App {
         let m = info.rcMonitor;
         let size = (((W + 2.0 * MARGIN) * s) as i32, ((H + 2.0 * MARGIN) * s) as i32);
         sheet.fit(size)?;
-        let mut open = Spring::new(0.0);
-        open.set_target(100.0, APPEAR);
         Ok(PrefsView {
             sheet,
             at: ((m.left + m.right - size.0) / 2, (m.top + m.bottom - size.1) / 2),
-            open,
-            closing: false,
-            age: 0.0,
+            pour: Pour::new(),
             front: GetForegroundWindow(),
             tab: Tab::General,
             tab_at: Spring::new(0.0),
@@ -173,9 +178,10 @@ impl App {
 
     pub(crate) unsafe fn close_prefs(&mut self, back: bool) {
         self.end_typed(true);
-        let Some(view) = self.prefs_view.as_mut().filter(|v| !v.closing) else { return };
-        view.closing = true;
-        view.open.set_target(0.0, VANISH);
+        let Some(view) = self.prefs_view.as_mut().filter(|v| !v.pour.closing()) else { return };
+        view.pour.close();
+        // The window you go back to would cover it while it closes.
+        let _ = SetWindowPos(view.sheet.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         if back && !view.front.is_invalid() && IsWindowVisible(view.front).as_bool() && !IsIconic(view.front).as_bool() {
             let _ = SetForegroundWindow(view.front);
         }
@@ -193,17 +199,15 @@ impl App {
     pub(crate) unsafe fn step_prefs(&mut self, dt: f32) -> bool {
         let Some(view) = &mut self.prefs_view else { return false };
         let gliding = view.glide.step(dt);
-        let entered = ENTER_S + STAGGER_S * 12.0;
-        let still = view.open.is_settled() && view.tab_at.is_settled() && view.age > entered && view.slides.values().all(Spring::is_settled);
-        if still && !gliding && !view.closing {
+        let still = view.tab_at.is_settled() && view.slides.values().all(Spring::is_settled);
+        if !view.pour.step(dt) && still && !gliding {
             return false;
         }
-        view.age += dt;
-        view.open.step(dt);
         view.tab_at.step(dt);
         view.slides.values_mut().for_each(|s| s.step(dt));
-        if view.closing && (view.open.is_settled() || view.open.value < 2.0) {
+        if view.pour.gone() {
             self.prefs_view = None;
+            self.in_use();
             self.check_covered();
             return false;
         }
@@ -211,47 +215,97 @@ impl App {
         true
     }
 
-    /// The rows of a tab. Pages and About are drawn by themselves.
+    /// Settings, on the tab with what's online.
+    pub(crate) unsafe fn show_extras(&mut self) {
+        if self.prefs_view.is_none() {
+            self.toggle_prefs();
+        }
+        if let Some(view) = &mut self.prefs_view {
+            view.tab = Tab::Extras;
+        }
+        self.prefs_changed();
+    }
+
+    /// The rows of a tab. Pages are drawn by themselves.
     fn prefs_rows(&self, tab: Tab) -> Vec<Row> {
         let switch = |name: &str, note: &'static str, on, action| Row { name: name.to_string(), note: note.into(), control: Control::Switch(on, action) };
+        let pills = |name: &str, note: &'static str, names: &[&'static str], chosen, choose| Row { name: name.to_string(), note: note.into(), control: Control::Pills(names.to_vec(), chosen, choose) };
         let p = &self.prefs;
         match tab {
-            Tab::General => {
-                let mut rows: Vec<Row> = self.general_rows().into_iter().map(|(action, name, note, on)| switch(name, note, on, action)).collect();
+            // Classic has these in one list; here what's about music has its own tab.
+            Tab::General | Tab::Music => {
+                let about_music = |a: &Action| matches!(a, Action::Lyrics | Action::MusicFull);
+                let rows = self.general_rows().into_iter().filter(|r| about_music(&r.0) == (tab == Tab::Music));
+                let mut rows: Vec<Row> = rows.map(|(action, name, note, on)| switch(name, note, on, action)).collect();
+                if tab == Tab::Music {
+                    let (title, now, steps) = self.song_nudge();
+                    rows.push(pills("Paused music", "Back to the clock after", &settings::PAUSED_HIDE.map(|(name, _)| name), p.paused_hide, Action::PausedHide));
+                    rows.push(Row { name: "Lyrics timing".into(), note: format!("For {}, by ear", self.nudge_app()).into(), control: Control::Steps(settings::nudge_text(p.nudge_for(self.nudge_app())), [Some(Action::LyricsNudge(-1)), Some(Action::LyricsNudge(1))]) });
+                    rows.push(Row { name: "This song's lyrics".into(), note: title.into(), control: Control::Steps(now, steps) });
+                }
+                rows
+            }
+            Tab::Looks => {
                 let edge = EDGES.iter().position(|(_, e, _)| *e == p.edge).unwrap_or(0);
-                rows.push(Row { name: "Paused music".into(), note: "Back to the clock after".into(), control: Control::Pills(settings::PAUSED_HIDE.map(|(name, _)| name).to_vec(), p.paused_hide, Action::PausedHide) });
-                rows.push(Row { name: "Position".into(), note: "The screen edge the notch is on".into(), control: Control::Pills(EDGES.map(|(name, ..)| name).to_vec(), edge, Action::Edge) });
+                let mut rows = vec![pills("Look", "New and animated, or the original", &settings::LOOKS, p.classic as usize, Action::Look)];
+                if self.fancy() {
+                    rows.push(pills("Material", "What the notch, bar and dock are made of", &glass::MATERIALS, p.material, Action::Material));
+                    rows.push(pills("Shape", "Joined to the screen's edge, or floating", &settings::SHAPES, p.pill as usize, Action::Shape));
+                    rows.push(pills("Accent colour", "The album's, Windows' own or the page's", &settings::ACCENTS, p.accent, Action::Accent));
+                }
+                rows.push(pills("Position", "The screen edge the notch is on", &EDGES.map(|(name, ..)| name), edge, Action::Edge));
                 rows
             }
             Tab::Motion => {
                 let speed = |by: i32| (0..settings::SPEEDS.len() as i32).contains(&(p.speed as i32 + by)).then_some(Action::Speed((p.speed as i32 + by) as usize));
                 vec![
+                    pills("Open on", "What opens the notch", &settings::OPEN_MODES, p.open_mode, Action::OpenMode),
+                    Row { name: "Hover delay".into(), note: "0.15 to 1.5 seconds, before it opens".into(), control: Control::Text(format!("{} s", settings::delay_text(p.hover_ms)), "", Action::DelayBox) },
                     Row { name: "Animation speed".into(), note: "How fast everything moves".into(), control: Control::Steps(settings::SPEEDS[p.speed].0.to_string(), [speed(-1), speed(1)]) },
-                    Row { name: "Hover delay".into(), note: "0.15 to 1.5 seconds, before the notch opens".into(), control: Control::Delay },
-                    Row { name: "Open on".into(), note: "What opens the notch".into(), control: Control::Pills(settings::OPEN_MODES.to_vec(), p.open_mode, Action::OpenMode) },
-                    Row { name: "Look".into(), note: "New and animated, or the original".into(), control: Control::Pills(settings::LOOKS.to_vec(), p.classic as usize, Action::Look) },
-                    Row { name: "Lyrics timing".into(), note: format!("For {}, by ear", self.nudge_app()).into(), control: Control::Steps(settings::nudge_text(p.nudge_for(self.nudge_app())), [Some(Action::LyricsNudge(-1)), Some(Action::LyricsNudge(1))]) },
-                    {
-                        let (title, now, steps) = self.song_nudge();
-                        Row { name: "This song's lyrics".into(), note: title.into(), control: Control::Steps(now, steps) }
-                    },
                 ]
             }
             Tab::Bar => std::iter::once(switch("Hide the top bar", "It comes out when the pointer reaches the top edge", p.bar_hides, Action::BarHides)).chain(BAR_ITEMS.iter().map(|(item, _, name, note)| switch(name, note, p.bar.contains(item), Action::InBar(*item)))).collect(),
             Tab::Dock => {
-                let mut rows = vec![switch("Hide the dock", "It comes out when the pointer reaches the bottom edge", p.dock_hides, Action::DockHides)];
-                if let Some(mods) = self.desk.as_ref().map(|d| &d.dock.mods).filter(|_| self.has_windhawk) {
-                    let note = match mods.names[..] {
-                        [] if p.windhawk => "The dock follows its taskbar mods; none is on",
-                        [] => "Let the dock follow its taskbar mods",
-                        [one] => one,
-                        _ => "Several of its taskbar mods are in use",
-                    };
-                    rows.push(switch("Windhawk mods", note, p.windhawk, Action::Windhawk));
-                }
-                rows
+                vec![
+                    switch("Hide the dock", "It comes out when the pointer reaches the bottom edge", p.dock_hides, Action::DockHides),
+                    switch("Show the whole window", "Rest on a window's picture to see the window itself", p.peeks, Action::Peeks),
+                    switch("Middle click closes", "An app, or one window in its preview; Shift opens another", p.middle_closes, Action::MiddleCloses),
+                ]
             }
-            Tab::Pages | Tab::About => Vec::new(),
+            Tab::Ai => {
+                let one = |who: Who, name: &str, on: &'static str, off: &'static str, there: bool| switch(name, if there { on } else { off }, p.ai.contains(&who), Action::Ai(who));
+                vec![
+                    pills("Show them on", "A tab for each, or all on one", &["Own tabs", "One tab"], p.ai_one as usize, Action::AiTabs),
+                    one(Who::Claude, "Claude", "With Claude Code's sign-in. Asks anthropic.com every few minutes", "Sign in to Claude Code on this PC first", claude::present()),
+                    one(Who::Codex, "Codex (ChatGPT)", "With Codex's sign-in. Asks chatgpt.com every few minutes", "Sign in to Codex on this PC first, with ChatGPT", ai::signed_in(Who::Codex)),
+                    one(Who::Copilot, "GitHub Copilot", "With GitHub's own sign-in. Asks github.com every few minutes", "Sign in with GitHub's gh tool first, or to Copilot in an editor", ai::signed_in(Who::Copilot)),
+                    one(Who::Antigravity, "Google Antigravity", "With the sign-in of Google's agy tool. Asks Google a few times an hour", "Needs Google's agy tool, signed in with agy login; the app isn't enough", ai::signed_in(Who::Antigravity)),
+                ]
+            }
+            Tab::Extras => {
+                let search = self.online.as_ref().map(|o| o.search()).unwrap_or_default();
+                let city = match search {
+                    online::Search::Asking => "Looking for it",
+                    online::Search::Nowhere => "No place of that name was found",
+                    online::Search::Failed => "Couldn't look it up: no connection",
+                    _ => "Enter asks open-meteo.com for the weather",
+                };
+                vec![
+                    switch("Weather on Home", if p.city.is_none() { "Needs the internet, and your city below" } else { "From open-meteo.com, which is told the city's rough position every 30 min" }, p.weather, Action::Weather),
+                    Row { name: "City".into(), note: city.into(), control: Control::Text(p.city.as_ref().map(|c| c.name.clone()).unwrap_or_default(), "Your city", Action::CityBox) },
+                    switch("Currency rates in search", "20 usd in eur: daily rates from frankfurter.dev, asked for when you need them", p.rates, Action::Rates),
+                    switch("Screen time", "How long you use each app, on the System page. Kept on this PC, for 14 days", p.screen_time, Action::ScreenTime),
+                ]
+            }
+            Tab::Keys => shortcuts::SHORTCUTS.iter().enumerate().map(|(i, (name, note))| switch(name, note, !p.keys_off.contains(&i), Action::Shortcut(i))).collect(),
+            Tab::About => {
+                let (note, does) = update::words(&update::state());
+                vec![
+                    Row { name: "OpenNotch for Windows".into(), note: format!("Version {ABOUT_VERSION} · Made by {ABOUT_AUTHOR}").into(), control: Control::Button(Some("Quit OpenNotch"), Action::Quit) },
+                    Row { name: "Updates".into(), note: note.into(), control: Control::Button(does, Action::Update) },
+                ]
+            }
+            Tab::Pages => Vec::new(),
         }
     }
 
@@ -266,8 +320,6 @@ impl App {
         let s = self.dpi_scale;
         let fonts = &self.gfx.fonts;
         let y = |v: f32| v * s;
-        let k = view.open.value / 100.0;
-        let grow = SMALL + (1.0 - SMALL) * k;
         let (ox, oy) = (MARGIN * s, MARGIN * s);
         let tabs = tabs(self.prefs.redesigned);
         if !tabs.iter().any(|t| t.0 == view.tab) {
@@ -297,12 +349,13 @@ impl App {
         let slide = |name: &str| view.slides.get(name).map_or(0.0, |v| v.value);
         let mut spots: Vec<(D2D_RECT_F, Spot)> = Vec::new();
         let (left, right) = (SIDEBAR + PAD, W - PAD);
-        self.on_sheet(&view.sheet, |t, brush| {
-            let mid = Vector2 { X: y(W / 2.0), Y: y(H / 2.0) };
-            let whole = Matrix3x2 { M11: grow, M12: 0.0, M21: 0.0, M22: grow, M31: ox + mid.X * (1.0 - grow), M32: oy + mid.Y * (1.0 - grow) };
-            t.SetTransform(&whole);
-            self.draw_panel(t, brush, rect(0.0, 0.0, y(W), y(H)), RADIUS);
-
+        let r = view.pour.unfold(rect(ox, oy, ox + y(W), oy + y(H)));
+        let body = Body { r, top: y(RADIUS), bottom: y(RADIUS), up: None };
+        // The frame around the tabs stays while they change.
+        let frame = view.pour.frame();
+        self.on_sheet(&view.sheet, |t, brush| self.draw_body(t, brush, &body, || {
+            t.SetTransform(&Matrix3x2::translation(ox, oy));
+            self.arriving(t, (frame, 0.0), || {
             // The sidebar.
             self.ink(0xFFFFFF, 1.0);
             self.gfx.text(t, "Settings", &fonts.title, rect(y(PAD + 8.0), y(PAD), y(SIDEBAR), y(PAD + 28.0)), brush);
@@ -331,12 +384,11 @@ impl App {
             self.ink(0xFFFFFF, 0.95);
             self.gfx.icon(t, Icon::Close, (close.left + close.right) / 2.0, (close.top + close.bottom) / 2.0, y(10.0), brush);
             spots.push((close, Spot::Close));
+            });
 
             // One row after another comes in from a little lower.
-            let enter = |i: usize| {
-                let e = ((view.age - i as f32 * STAGGER_S) / ENTER_S).clamp(0.0, 1.0);
-                1.0 - (1.0 - e).powi(3)
-            };
+            let enter = |i: usize| view.pour.row(i).0;
+            let lower = |i: usize| view.pour.row(i).1;
             let row_box = |top: f32| rect(y(left), y(top), y(right), y(top + ROW));
             let paper = |top: f32, a: f32| {
                 self.ink(0xFFFFFF, 0.06 * a);
@@ -350,7 +402,7 @@ impl App {
             };
             for (i, row) in rows.iter().enumerate() {
                 let a = enter(i);
-                let top = row_top(i) + (1.0 - a) * 14.0;
+                let top = row_top(i) + lower(i);
                 paper(top, a);
                 if i == 0 {
                     self.draw_lit(t, brush, &view.glide, 12.0);
@@ -359,7 +411,7 @@ impl App {
                 let control = rect(y(right - 12.0 - CONTROL_W), y(top + (ROW - CONTROL_H) / 2.0), y(right - 12.0), y(top + (ROW + CONTROL_H) / 2.0));
                 match &row.control {
                     Control::Switch(_, action) => {
-                        self.prefs_switch(t, brush, right - 12.0, top + ROW / 2.0, slide(&row.name) / 100.0, a);
+                        sheet::switch(t, &self.brush, s, right - 12.0, top + ROW / 2.0, slide(&row.name) / 100.0, a);
                         spots.push((row_box(row_top(i)), Spot::Do(action.clone())));
                     }
                     Control::Pills(names, chosen, choose) => {
@@ -396,21 +448,34 @@ impl App {
                             spots.extend(spot.map(|spot| (r, spot)));
                         }
                     }
-                    Control::Delay => {
-                        let spot = Spot::Do(Action::DelayBox);
-                        let typing = view.typed.is_some();
-                        self.ink(0xFFFFFF, a * if typing || view.hover.as_ref() == Some(&spot) { 0.16 } else { 0.08 });
+                    Control::Text(value, hint, action) => {
+                        let spot = Spot::Do(action.clone());
+                        let typed = view.typed.as_ref().filter(|t| t.0 == *action);
+                        self.ink(0xFFFFFF, a * if typed.is_some() || view.hover.as_ref() == Some(&spot) { 0.16 } else { 0.08 });
                         self.round_box(t, brush, control, 9.0);
-                        if typing {
+                        if let Some((_, field)) = typed {
                             self.brush.SetColor(&self.accent_now());
                             self.brush.SetOpacity(a);
                             let radius = 9.0 * s;
                             t.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: control, radiusX: radius, radiusY: radius }, brush, 1.5 * s, None);
+                            self.draw_box(t, brush, rect(control.left + 12.0 * s, control.top, control.right - 12.0 * s, control.bottom), field, hint, Some(true), a);
+                        } else {
+                            self.ink(0xFFFFFF, a * if value.is_empty() { 0.45 } else { 0.95 });
+                            self.gfx.text(t, if value.is_empty() { hint } else { value }, &fonts.ring_value, control, brush);
                         }
-                        let number = view.typed.clone().unwrap_or_else(|| settings::delay_text(self.prefs.hover_ms));
-                        self.ink(0xFFFFFF, 0.95 * a);
-                        self.gfx.text(t, &format!("{number}{} s", if typing { "|" } else { "" }), &fonts.ring_value, control, brush);
                         spots.push((control, spot));
+                    }
+                    Control::Button(None, _) => {}
+                    Control::Button(Some(label), action) => {
+                        let r = rect(control.right - y(150.0), control.top, control.right, control.bottom);
+                        let spot = Spot::Do(action.clone());
+                        let hot = view.hover.as_ref() == Some(&spot);
+                        let quit = hot && *action == Action::Quit;
+                        self.ink(if quit { DAY_RED } else { 0xFFFFFF }, a * if quit { 0.95 } else if hot { 0.24 } else { 0.12 });
+                        self.round_box(t, brush, r, 14.0);
+                        self.ink(0xFFFFFF, 0.95 * a);
+                        self.gfx.text(t, label, &fonts.ring_value, r, brush);
+                        spots.push((r, spot));
                     }
                 }
             }
@@ -423,7 +488,7 @@ impl App {
                 for i in drawn {
                     let (page, a) = (order[i], enter(i));
                     let name = settings::name(page);
-                    let top = slide(&format!("at {name}")) + (1.0 - a) * 14.0;
+                    let top = slide(&format!("at {name}")) + lower(i);
                     if held == Some(i) {
                         self.ink(0x2C2C2E, 1.0);
                         self.round_box(t, brush, rect(y(left - 4.0), y(top - 1.0), y(right + 4.0), y(top + ROW + 1.0)), 13.0);
@@ -439,65 +504,43 @@ impl App {
                         Page::Home => "Always first",
                         Page::Music => "Shows while something is playing",
                         Page::Shelf => "Shows when it holds files",
-                        Page::Claude => "Shows when Claude Code is signed in",
+                        Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity => "Claude, and what else is on in Settings > AI",
                         Page::Clipboard => "Shows once you copy something",
+                        Page::Timer => "Counts down on the closed notch too",
+                        Page::Todo => "Tasks, with reminders for those with a time",
                         Page::Controls => "Volume, brightness, devices",
                         Page::Network => "Wi-Fi and Bluetooth",
                         Page::System => "CPU, RAM, GPU and disk",
                     };
-                    words(name, note, left + 38.0, top, a * if self.prefs.hidden.contains(&page) { 0.5 } else { 1.0 });
-                    self.prefs_switch(t, brush, right - 12.0, top + ROW / 2.0, slide(name) / 100.0, a * if page == Page::Home { 0.35 } else { 1.0 });
+                    words(if page == Page::Claude { "AI usage" } else { name }, note, left + 38.0, top, a * if self.prefs.hidden.contains(&page) { 0.5 } else { 1.0 });
+                    sheet::switch(t, &self.brush, s, right - 12.0, top + ROW / 2.0, slide(name) / 100.0, a * if page == Page::Home { 0.35 } else { 1.0 });
                     if i > 0 {
                         spots.push((rect(y(right - 64.0), y(row_top(i)), y(right), y(row_top(i) + ROW)), Spot::Do(Action::TabToggle(page))));
                         spots.push((rect(y(left), y(row_top(i)), y(right - 64.0), y(row_top(i) + ROW)), grip));
                     }
                 }
             }
-
-            if view.tab == Tab::About {
-                self.ink(0xFFFFFF, 0.95);
-                self.gfx.text(t, "OpenNotch for Windows", &fonts.title, rect(y(left), y(TOP), y(right), y(TOP + 28.0)), brush);
-                self.ink(0xFFFFFF, 0.5);
-                self.gfx.text(t, &format!("Version {ABOUT_VERSION} · Made by {ABOUT_AUTHOR}"), &fonts.time, rect(y(left), y(TOP + 28.0), y(right), y(TOP + 48.0)), brush);
-                let r = rect(y(left), y(TOP + 66.0), y(left + 150.0), y(TOP + 98.0));
-                let spot = Spot::Do(Action::Quit);
-                let hot = view.hover.as_ref() == Some(&spot);
-                self.ink(if hot { DAY_RED } else { 0xFFFFFF }, if hot { 0.95 } else { 0.12 });
-                self.round_box(t, brush, r, 16.0);
-                self.ink(0xFFFFFF, 0.95);
-                self.gfx.text(t, "Quit OpenNotch", &fonts.ring_value, r, brush);
-                spots.push((r, spot));
-            }
-        })?;
+            t.SetTransform(&Matrix3x2::identity());
+        }))?;
         // From the window's corner, not the panel's.
         for (r, _) in &mut spots {
             *r = rect(r.left + ox, r.top + oy, r.right + ox, r.bottom + oy);
         }
         view.spots = spots;
-        view.sheet.show(Some(view.at), (k * 1.4).min(1.0))
-    }
-
-    /// A switch ending at `x`; `k`: how far its knob has slid.
-    unsafe fn prefs_switch(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, x: f32, cy: f32, k: f32, alpha: f32) {
-        let s = self.dpi_scale;
-        let k = k.clamp(0.0, 1.0);
-        let track = rect((x - 40.0) * s, (cy - 12.0) * s, x * s, (cy + 12.0) * s);
-        self.ink(look::mix(0x48484A, CAMERA_GREEN, k), alpha);
-        self.round_box(t, brush, track, 12.0);
-        // The knob stretches on its way.
-        let (knob, wide) = (x - 28.0 + 16.0 * k, 9.5 + 12.0 * k * (1.0 - k));
-        self.ink(0xFFFFFF, alpha);
-        self.round_box(t, brush, rect((knob - wide) * s, (cy - 9.5) * s, (knob + wide) * s, (cy + 9.5) * s), 9.5);
+        view.sheet.show(Some(view.at), 1.0)
     }
 
     unsafe fn prefs_move(&mut self, at: Option<(f32, f32)>) {
         let s = self.dpi_scale;
         let Some(view) = &mut self.prefs_view else { return };
         if let Some((hx, hy)) = view.held {
-            let mut p = POINT::default();
-            let _ = GetCursorPos(&mut p);
-            view.at = (p.x - hx, p.y - hy);
-            let _ = SetWindowPos(view.sheet.hwnd, None, view.at.0, view.at.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            // Where the pointer was as this was said: a place in the window, which moves.
+            let Some((x, y)) = at else { return };
+            let to = (view.at.0 + x as i32 - hx, view.at.1 + y as i32 - hy);
+            if to != view.at {
+                view.at = to;
+                glass::move_window(view.sheet.hwnd, to);
+            }
             return;
         }
         if let (Some((from, grab)), Some((_, py))) = (view.moved, at) {
@@ -530,6 +573,7 @@ impl App {
         let s = self.dpi_scale;
         let Some(view) = &mut self.prefs_view else { return };
         view.pressed = view.hover.clone();
+        view.glide.press(true);
         match view.hover {
             Some(Spot::Do(Action::TabGrip(i))) => {
                 view.moved = Some((i, y / s - MARGIN - row_top(i + 1)));
@@ -542,13 +586,14 @@ impl App {
             }
             _ => {}
         }
-        if self.prefs_view.as_ref().is_some_and(|v| v.typed.is_some() && v.hover != Some(Spot::Do(Action::DelayBox))) {
+        if self.prefs_view.as_ref().is_some_and(|v| v.typed.as_ref().is_some_and(|t| v.hover != Some(Spot::Do(t.0.clone())))) {
             self.end_typed(true);
         }
     }
 
     unsafe fn prefs_up(&mut self, x: f32, y: f32) {
         let Some(view) = &mut self.prefs_view else { return };
+        view.glide.press(false);
         if view.held.take().is_some() {
             let _ = ReleaseCapture();
             return;
@@ -559,15 +604,16 @@ impl App {
             return self.prefs_changed();
         }
         self.prefs_move(Some((x, y)));
-        let Some(view) = self.prefs_view.as_mut().filter(|v| !v.closing) else { return };
+        let Some(view) = self.prefs_view.as_mut().filter(|v| !v.pour.closing()) else { return };
         match clicked(view.pressed.take(), &view.hover) {
             Some(Spot::Tab(tab)) if tab != view.tab => {
-                (view.tab, view.age) = (tab, 0.0);
+                view.tab = tab;
+                view.pour.again();
                 view.glide.to(None);
             }
             Some(Spot::Close) => return self.close_prefs(true),
-            Some(Spot::Do(Action::DelayBox)) => {
-                view.typed.get_or_insert_with(String::new);
+            Some(Spot::Do(action @ (Action::DelayBox | Action::CityBox))) => {
+                view.typed.get_or_insert_with(|| (action, Default::default()));
             }
             Some(Spot::Do(action)) => self.act(action, x),
             _ => {}
@@ -575,29 +621,39 @@ impl App {
         self.prefs_changed();
     }
 
-    /// Done typing the hover delay: keep it if it's a number.
+    /// Done typing: keep the hover delay if it's a number, look for the city.
     unsafe fn end_typed(&mut self, keep: bool) {
-        let Some(typed) = self.prefs_view.as_mut().and_then(|v| v.typed.take()) else { return };
-        if let Some(ms) = settings::parse_delay(&typed).filter(|_| keep) {
+        let Some((what, field)) = self.prefs_view.as_mut().and_then(|v| v.typed.take()) else { return };
+        if keep && what == Action::CityBox {
+            // Nothing typed: it stays as it was. Clicked by mistake, most likely.
+            if !field.blank() {
+                self.find_city(&field.text);
+            }
+        } else if let Some(ms) = settings::parse_delay(&field.text).filter(|_| keep) {
             self.prefs.hover_ms = ms;
             self.prefs.save();
         }
         self.prefs_changed();
     }
 
-    unsafe fn prefs_type(&mut self, c: char) {
-        let Some(typed) = self.prefs_view.as_mut().and_then(|v| v.typed.as_mut()) else {
-            if c == '\u{1b}' {
+    unsafe fn prefs_type(&mut self, c: u32) {
+        let hwnd = self.hwnd;
+        let Some((what, field)) = self.prefs_view.as_mut().and_then(|v| v.typed.as_mut()) else {
+            if c == 0x1B {
                 self.close_prefs(true);
             }
             return;
         };
-        match c {
-            '\u{8}' => drop(typed.pop()),
-            '\r' => return self.end_typed(true),
-            '\u{1b}' => return self.end_typed(false),
-            c if (c == '.' || c.is_ascii_digit()) && typed.len() < 5 => typed.push(c),
+        let was = field.clone();
+        match field.key(c, || clip::clipboard_text(hwnd)) {
+            field::Typed::Enter => return self.end_typed(true),
+            field::Typed::Escape => return self.end_typed(false),
             _ => {}
+        }
+        // The delay is a short number; a city's name isn't that long either.
+        let number = |t: &str| t.len() <= 5 && t.chars().all(|c| c == '.' || c.is_ascii_digit());
+        if *what == Action::DelayBox && !number(&field.text) || field.text.chars().count() > 80 {
+            *field = was;
         }
         self.prefs_changed();
     }
@@ -621,9 +677,7 @@ extern "system" fn prefs_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 window::with_app(|app| app.prefs_up(x, y));
             }
             WM_CHAR => {
-                if let Some(c) = char::from_u32(wparam.0 as u32) {
-                    window::with_app(|app| app.prefs_type(c));
-                }
+                window::with_app(|app| app.prefs_type(wparam.0 as u32));
             }
             WM_CLOSE => {
                 window::with_app(|app| app.close_prefs(true));

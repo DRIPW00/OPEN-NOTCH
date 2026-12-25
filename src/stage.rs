@@ -5,16 +5,18 @@ use super::*;
 use look::{fx_id, kept, mix};
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
-pub(crate) const NEW_HOME_H: f32 = 124.0;
-pub(crate) const NEW_MUSIC_H: f32 = 174.0;
+/// How tall what's on them is (head.rs has the row above).
+pub(crate) const NEW_HOME_H: f32 = 84.0;
+pub(crate) const NEW_MUSIC_H: f32 = 128.0;
+/// Home's second row.
+const ROW_H: f32 = 52.0;
 /// Music: the art's place in the content box, and where the text starts (design px).
-const ART_Y: f32 = 20.0;
-const ART: f32 = 116.0;
-const TEXT_X: f32 = 136.0;
-/// The closed notch's art and title places (home.rs draw_now_playing_closed).
-const CLOSED_ART: f32 = 22.0;
-const CLOSED_ART_X: f32 = 12.0;
-const CLOSED_TEXT_X: f32 = 42.0;
+const ART: f32 = 128.0;
+const TEXT_X: f32 = 146.0;
+/// The middle of the title's line, the seek bar's, and the buttons'.
+const TITLE_Y: f32 = 29.0;
+const SEEK_Y: f32 = 72.0;
+const BUTTONS_Y: f32 = 107.0;
 /// The wave: distance between crests, and its height each way (design px).
 const WAVE_LEN: f32 = 24.0;
 const WAVE_AMP: f32 = 3.2;
@@ -73,20 +75,31 @@ impl App {
         let cx = self.px_w as f32 / 2.0;
         let closed_left = cx - self.layout.0 * s / 2.0;
         let ox = cx - self.w_box() / 2.0 * s;
-        let size = lerp(CLOSED_ART, ART, k) * s;
-        let x = lerp(closed_left + CLOSED_ART_X * s, ox, k);
-        let y = lerp((32.0 - CLOSED_ART) / 2.0, ART_Y, k) * s;
-        self.draw_art(t, brush, &session, x, y, size, lerp(6.0, 24.0, k) * s, 1.0, k > 0.3);
+        let (art_x, art, round) = self.closed_art();
+        let down = self.page_down(Page::Music);
+        let size = lerp(art, ART, k) * s;
+        let x = lerp(closed_left + art_x * s, ox, k);
+        let y = lerp((32.0 - art) / 2.0, down, k) * s;
+        self.draw_art(t, brush, &session, x, y, size, lerp(round, head::TILE, k) * s, 1.0, k > 0.3);
         // The title grows from the closed size to the page's.
         let scale = lerp(13.0 / 19.0, 1.0, k);
-        let left = lerp(closed_left + CLOSED_TEXT_X * s, ox + TEXT_X * s, k);
-        let mid = lerp(16.0, 43.0, k) * s;
+        let left = lerp(closed_left + (art_x + art + 8.0) * s, ox + TEXT_X * s, k);
+        let mid = lerp(16.0, down + TITLE_Y, k) * s;
         let right = lerp(closed_left + self.layout.0 * s - 60.0 * s, ox + (self.w_box() - 40.0) * s, k);
         let outer = self.push_scale(t, scale, left, mid);
         self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
         self.brush.SetOpacity(1.0);
         self.gfx.text(t, &session.title, &self.gfx.fonts.lyric, rect(left, mid - 14.0 * s, left + ((right - left) / scale).max(1.0), mid + 14.0 * s), brush);
         t.SetTransform(&outer);
+    }
+
+    /// How wide draw_rolling draws `text`, px.
+    pub(crate) unsafe fn rolling_width(&self, text: &str, font: &IDWriteTextFormat) -> f32 {
+        if !self.fancy() {
+            return self.gfx.measure(text, font);
+        }
+        let digit = self.gfx.measure("0", font);
+        text.chars().map(|c| if c.is_ascii_digit() { digit } else { self.gfx.measure(&c.to_string(), font) }).sum()
     }
 
     /// `text` with its digits rolling to new values (the clock). `slot` keeps clocks apart.
@@ -110,7 +123,7 @@ impl App {
                 continue;
             };
             // Counted from the right, so 9:59 → 10:00 keeps its places.
-            let v = self.fx_val(kept((slot, n - i)), d as f32 / 10.0, d as f32 / 10.0) * 10.0;
+            let v = self.fx_digit(kept((slot, n - i)), d as f32);
             for (digit, off, a) in rolling(v) {
                 if a > 0.01 {
                     self.brush.SetOpacity(alpha * a);
@@ -139,19 +152,24 @@ impl App {
             self.brush.SetOpacity(a * alpha);
         };
 
+        let tile = |r: &D2D_RECT_F, a: f32| {
+            set(0xFFFFFF, a);
+            t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: *r, radiusX: y(head::TILE), radiusY: y(head::TILE) }, brush);
+        };
+
         // The time, then the date under it.
         self.stagger(t, 0);
         set(0xFFFFFF, 1.0);
         let clock = Action::Fact;
-        let outer = self.push_scale(t, self.give(&clock) - 0.04 * self.hot(&clock), at(0.0), y(56.0));
-        self.draw_rolling(t, brush, "home", &self.clock.short, &fonts.clock_huge, at(0.0), y(20.0), y(74.0), alpha);
+        let outer = self.push_scale(t, self.give(&clock) - 0.04 * self.hot(&clock), at(4.0), y(40.0));
+        self.draw_rolling(t, brush, "home", &self.clock.short, &fonts.clock_huge, at(4.0), y(1.0), y(55.0), alpha);
         t.SetTransform(&outer);
         let digits = self.clock.short.chars().filter(char::is_ascii_digit).count() as f32;
         let rest: String = self.clock.short.chars().filter(|c| !c.is_ascii_digit()).collect();
         let time_w = (digits * self.gfx.measure("0", &fonts.clock_huge) + self.gfx.measure(&rest, &fonts.clock_huge)) / s;
         set(0x98989F, 1.0);
-        self.gfx.text(t, &self.clock.marker, &fonts.marker, rect(at(time_w + 6.0), y(48.0), at(time_w + 40.0), y(66.0)), brush);
-        hits.push((rect(at(0.0), y(22.0), at(time_w + 32.0), y(94.0)), clock));
+        self.gfx.text(t, &self.clock.marker, &fonts.marker, rect(at(time_w + 10.0), y(29.0), at(time_w + 44.0), y(47.0)), brush);
+        hits.push((rect(at(0.0), y(3.0), at(time_w + 36.0), y(78.0)), clock));
         self.stagger(t, 1);
         let now = sysinfo::now();
         // A click on the time turns the date into something else about today.
@@ -160,84 +178,148 @@ impl App {
             None => (format!("{}, ", self.clock.weekday), format!("{} {}", self.clock.day, self.clock.month)),
         };
         set(DAY_RED, 1.0);
-        self.gfx.text(t, &day, &fonts.date_day, rect(at(1.0), y(74.0), at(220.0), y(92.0)), brush);
+        self.gfx.text(t, &day, &fonts.date_day, rect(at(5.0), y(56.0), at(208.0), y(74.0)), brush);
         let day_w = self.gfx.measure(&day, &fonts.date_day) / s;
         set(0x98989F, 1.0);
-        self.gfx.text(t, &rest, &fonts.date, rect(at(1.0 + day_w), y(74.0), at(206.0), y(92.0)), brush);
+        self.gfx.text(t, &rest, &fonts.date, rect(at(5.0 + day_w), y(56.0), at(208.0), y(74.0)), brush);
 
-        // This week: a tap opens the month.
+        // From the right: the battery, if there is one, and this week. A tap opens the month.
         let first = sysinfo::first_weekday();
         let today_col = calendar::column(now.wDayOfWeek as i32, first);
-        let (week_x, col) = (214.0, 31.0);
+        const BATTERY_W: f32 = 84.0;
+        let (col, side) = (32.0, 7.0);
+        let week_w = 7.0 * col + 2.0 * side;
+        let week_x = w_box - week_w - if self.battery.is_some() { BATTERY_W + head::GAP } else { 0.0 };
         let toggle = Action::CalToggle;
         let hot = self.hot(&toggle);
-        let panel = rect(at(week_x - 6.0), y(26.0), at(week_x + 7.0 * col + 6.0), y(86.0));
+        let panel = rect(at(week_x), y(0.0), at(week_x + week_w), y(NEW_HOME_H));
         self.stagger(t, 2);
         let open = if self.cal.is_some() { 1.0 } else { 0.0 };
-        set(0xFFFFFF, 0.05 + 0.05 * hot + 0.03 * open);
-        t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: panel, radiusX: y(18.0), radiusY: y(18.0) }, brush);
+        tile(&panel, 0.06 + 0.05 * hot + 0.03 * open);
         hits.push((panel, toggle));
         for c in 0..7 {
             let (_, _, day) = calendar::shift_day(now.wYear as i32, now.wMonth as i32, now.wDay as i32, c - today_col);
-            let x = week_x + (c as f32 + 0.5) * col;
+            let x = week_x + side + (c as f32 + 0.5) * col;
             let is_today = c == today_col;
             // The day under the pointer lifts.
-            let lift = self.over(("week", c), &rect(at(x - col / 2.0), y(26.0), at(x + col / 2.0), y(86.0)));
-            let outer = self.push_scale(t, 1.0 + 0.22 * lift, at(x), y(60.0));
+            let lift = self.over(("week", c), &rect(at(x - col / 2.0), y(8.0), at(x + col / 2.0), y(76.0)));
+            let outer = self.push_scale(t, 1.0 + 0.22 * lift, at(x), y(44.0));
             if is_today {
                 let grow = self.fx_val(fx_id("today"), 1.0, 0.0);
                 set(DAY_RED, 1.0);
-                let r = 13.0 * grow;
-                t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(x), Y: y(65.0) }, radiusX: y(r), radiusY: y(r) }, brush);
+                let r = 14.0 * grow;
+                t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(x), Y: y(51.0) }, radiusX: y(r), radiusY: y(r) }, brush);
             }
             set(if is_today { 0xFFFFFF } else { look::mix(0x7C7C82, 0xFFFFFF, lift) }, 1.0);
             let letter = sysinfo::weekday_letter((first + c) % 7);
-            self.gfx.text(t, &letter, &fonts.caption, rect(at(x - 14.0), y(32.0), at(x + 14.0), y(46.0)), brush);
+            self.gfx.text(t, &letter, &fonts.caption, rect(at(x - 14.0), y(16.0), at(x + 14.0), y(30.0)), brush);
             set(0xFFFFFF, if is_today { 1.0 } else { 0.75 + 0.25 * lift });
-            self.gfx.text(t, &day.to_string(), &fonts.ring_value, rect(at(x - 15.0), y(55.0), at(x + 15.0), y(75.0)), brush);
+            self.gfx.text(t, &day.to_string(), &fonts.ring_value, rect(at(x - 15.0), y(41.0), at(x + 15.0), y(61.0)), brush);
             t.SetTransform(&outer);
         }
 
         // Battery: a ring that fills as the page comes in.
-        self.stagger(t, 4);
-        let ring_x = w_box - 24.0;
         if let Some(b) = &self.battery {
+            self.stagger(t, 4);
+            let r = rect(at(w_box - BATTERY_W), y(0.0), at(w_box), y(NEW_HOME_H));
+            let (cx, cy) = (at(w_box - BATTERY_W / 2.0), y(33.0));
             let colour = Self::battery_colour(b);
             // Under the pointer the ring thickens and the number says how long is left.
-            let hot = self.over("battery", &rect(at(ring_x - 30.0), y(22.0), at(ring_x + 30.0), y(94.0)));
-            let thick = 5.0 + 2.0 * hot;
+            let hot = self.over("battery", &r);
+            tile(&r, 0.06 + 0.05 * hot);
+            let thick = 4.5 + 1.5 * hot;
             set(0xFFFFFF, 0.12);
-            t.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(ring_x), Y: y(49.0) }, radiusX: y(21.0), radiusY: y(21.0) }, brush, y(thick), None);
+            t.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: y(18.0), radiusY: y(18.0) }, brush, y(thick), None);
             set(colour, 1.0);
             let level = self.fx_fill(fx_id("battery"), b.percent as f32 / 100.0);
-            self.gfx.arc(t, at(ring_x), y(49.0), y(21.0), y(thick), level, brush);
+            self.gfx.arc(t, cx, cy, y(18.0), y(thick), level, brush);
             if b.charging {
-                self.gfx.icon(t, Icon::Bolt, at(ring_x), y(49.0), y(16.0), brush);
+                self.gfx.icon(t, Icon::Bolt, cx, cy, y(14.0), brush);
             }
-            let text = format!("{}%", (level * 100.0).round() as u32);
-            set(colour, 1.0 - hot);
-            self.gfx.text(t, &text, &fonts.ring_value, rect(at(ring_x - 30.0), y(76.0), at(ring_x + 30.0), y(94.0)), brush);
+            let words = |dy: f32| rect(r.left + y(2.0), y(58.0 + dy), r.right - y(2.0), y(76.0 + dy));
+            set(0xFFFFFF, 1.0 - hot);
+            self.gfx.text(t, &format!("{}%", (level * 100.0).round() as u32), &fonts.ring_value, words(0.0), brush);
             set(0xFFFFFF, hot);
-            self.gfx.text(t, &home::battery_status(b), &fonts.small_center, rect(at(ring_x - 48.0), y(77.0), at(ring_x + 48.0), y(93.0)), brush);
-        } else {
-            self.draw_open_waveform(t, brush, at(w_box), y(49.0), alpha);
+            self.gfx.text(t, &home::battery_status(b), &fonts.small_center, words(1.0), brush);
         }
+        let row = self.home_row();
+        if row > 0.0 {
+            hits.extend(self.draw_home_row(t, brush, ox, w_box, alpha));
+        }
+        hits.extend(self.draw_calendar(t, brush, NEW_HOME_H + row + 10.0, ox, w_box, alpha));
+        hits
+    }
 
-        // Camera / mic in use, between the week and the battery.
-        self.stagger(t, 3);
-        let items = self.privacy_colours();
-        let (size, gap) = (26.0, 6.0);
-        let total = items.len() as f32 * (size + gap) - gap;
-        for (i, (colour, icon, flag)) in items.into_iter().enumerate() {
-            let action = Action::Privacy(flag);
-            let (px, py) = (at(468.0), y(49.0 - total / 2.0 + size / 2.0 + i as f32 * (size + gap)));
-            set(colour, 0.16 + 0.12 * self.hot(&action));
-            t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: px, Y: py }, radiusX: y(size / 2.0), radiusY: y(size / 2.0) }, brush);
+    /// Home's second row: the weather, if it's on, and the next thing to do. Its height, with the
+    /// space over it; 0 without either.
+    pub(crate) fn home_row(&self) -> f32 {
+        let task = self.todo.next().is_some() && !self.prefs.hidden.contains(&Page::Todo);
+        if self.prefs.weather && self.prefs.city.is_some() || task { head::GAP + ROW_H } else { 0.0 }
+    }
+
+    unsafe fn draw_home_row(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+        let mut hits = Vec::new();
+        let s = self.dpi_scale;
+        let fonts = &self.gfx.fonts;
+        let set = |hex: u32, a: f32| {
+            self.brush.SetColor(&rgb(hex, 1.0));
+            self.brush.SetOpacity(a * alpha);
+        };
+        let city = self.prefs.city.as_ref().filter(|_| self.prefs.weather);
+        let task = self.todo.next().filter(|_| !self.prefs.hidden.contains(&Page::Todo));
+        let each = if city.is_some() && task.is_some() { (w_box - head::GAP) / 2.0 } else { w_box };
+        let (top, mid) = ((NEW_HOME_H + head::GAP) * s, (NEW_HOME_H + head::GAP + ROW_H / 2.0) * s);
+        let tile = |x: f32, a: f32| {
+            let r = rect(ox + x * s, top, ox + (x + each) * s, top + ROW_H * s);
+            set(0xFFFFFF, a);
+            t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: head::TILE * s, radiusY: head::TILE * s }, brush);
+            r
+        };
+        // Two lines, one over the other.
+        let words = |r: &D2D_RECT_F, from: f32, end: f32, one: &str, two: &str, colour: u32| {
+            set(0xFFFFFF, 1.0);
+            self.gfx.rich(t, one, &fonts.pill, rect(r.left + from * s, mid - 18.0 * s, r.right - end * s, mid), brush);
             set(colour, 1.0);
-            self.gfx.icon(t, icon, px, py, y(14.0), brush);
-            hits.push((rect(px - y(size / 2.0), py - y(size / 2.0), px + y(size / 2.0), py + y(size / 2.0)), action));
+            self.gfx.text(t, two, &fonts.time, rect(r.left + from * s, mid, r.right - end * s, mid + 16.0 * s), brush);
+        };
+        let mut x = 0.0;
+        if let Some(city) = city {
+            self.stagger(t, 3);
+            let r = tile(x, 0.06);
+            match self.online.as_ref().map(|o| o.sky()).unwrap_or_default() {
+                online::Sky::Here(w) => {
+                    let (icon, colour) = w.icon();
+                    set(colour, 1.0);
+                    self.gfx.icon(t, icon, r.left + 26.0 * s, mid, 22.0 * s, brush);
+                    let now = online::degrees(w.now);
+                    set(0xFFFFFF, 1.0);
+                    self.gfx.text(t, &now, &fonts.lyric, rect(r.left + 48.0 * s, mid - 16.0 * s, r.right, mid + 16.0 * s), brush);
+                    let from = 48.0 + self.gfx.measure(&now, &fonts.lyric) / s + 12.0;
+                    let rain = w.rain.filter(|r| *r >= 10).map(|r| format!("  ·  Rain {r}%")).unwrap_or_default();
+                    words(&r, from, 12.0, &format!("{} in {}", w.words(), city.name), &format!("{} to {}{rain}", online::degrees(w.low), online::degrees(w.high)), 0x98989F);
+                }
+                sky => {
+                    set(0xFFFFFF, 0.5);
+                    self.gfx.icon(t, Icon::Cloud, r.left + 26.0 * s, mid, 22.0 * s, brush);
+                    let said = if sky == online::Sky::Failed { "Couldn't reach the weather service" } else { "Looking outside" };
+                    words(&r, 50.0, 12.0, &city.name, said, 0x98989F);
+                }
+            }
+            x += each + head::GAP;
         }
-        hits.extend(self.draw_calendar(t, brush, 104.0, ox, w_box, alpha));
+        if let Some(task) = task {
+            self.stagger(t, 4);
+            let action = Action::GoTodo;
+            let r = tile(x, 0.06 + 0.05 * self.hot(&action));
+            set(todo::COLOUR, 1.0);
+            self.gfx.icon(t, Icon::Todo, r.left + 26.0 * s, mid, 18.0 * s, brush);
+            let more = self.todo.open() - 1;
+            let (when, late) = task.due.map_or((String::new(), false), |d| todo::due_text(d, when::unix_now()));
+            let rest = if more > 0 { format!("{more} more") } else { String::new() };
+            let two = [when, rest].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("  ·  ");
+            words(&r, 48.0, 14.0, &task.text, if two.is_empty() { "Next to do" } else { &two }, if late { DAY_RED } else { 0x98989F });
+            hits.push((r, action));
+        }
         hits
     }
 
@@ -295,10 +377,10 @@ impl App {
             let fresh = self.fx_val(kept(("art", key)), 1.0, if landed { 1.0 } else { 0.82 });
             let rest = self.fx_val(kept("art-rest"), if playing { 1.0 } else { 0.94 }, 1.0);
             // It leans towards the pointer.
-            let over = self.over("art", &rect(at(0.0), y(ART_Y), at(ART), y(ART_Y + ART)));
+            let over = self.over("art", &rect(at(0.0), y(0.0), at(ART), y(ART)));
             let k = fresh * rest * (1.0 + 0.018 * self.beat() + 0.05 * over);
-            let outer = self.push_scale(t, k, at(ART / 2.0), y(ART_Y + ART / 2.0));
-            self.draw_art(t, brush, &session, at(0.0), y(ART_Y), y(ART), y(24.0), alpha, true);
+            let outer = self.push_scale(t, k, at(ART / 2.0), y(ART / 2.0));
+            self.draw_art(t, brush, &session, at(0.0), y(0.0), y(ART), y(head::TILE), alpha, true);
             t.SetTransform(&outer);
         }
 
@@ -308,9 +390,9 @@ impl App {
         let arrived = self.hero().map_or(1.0, |k| ((k - 0.75) / 0.25).clamp(0.0, 1.0));
         let dot = if playing { 0x22C55E } else { 0x71717A };
         set(dot, arrived);
-        t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(TEXT_X + 3.0), Y: y(23.0) }, radiusX: y(3.0), radiusY: y(3.0) }, brush);
+        t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(TEXT_X + 3.0), Y: y(8.0) }, radiusX: y(3.0), radiusY: y(3.0) }, brush);
         set(0x98989F, arrived);
-        self.gfx.text(t, &session.app_name, &fonts.tab, rect(at(TEXT_X + 12.0), y(15.0), at(330.0), y(31.0)), brush);
+        self.gfx.text(t, &session.app_name, &fonts.tab, rect(at(TEXT_X + 12.0), y(0.0), at(340.0), y(16.0)), brush);
         // Other apps with music, straight after it: a click switches to one.
         let mut x = TEXT_X + 12.0 + self.gfx.measure(&session.app_name, &fonts.tab) / s + 10.0;
         for tab in self.tabs().into_iter().skip(1).take(2) {
@@ -320,11 +402,11 @@ impl App {
                 break;
             }
             let hot = self.hot(&action);
-            let r = rect(at(x), y(13.0), at(x + w), y(33.0));
+            let r = rect(at(x), y(-2.0), at(x + w), y(18.0));
             set(look::mix(0x1C1C1E, 0x3A3A3D, hot), arrived);
             t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(10.0), radiusY: y(10.0) }, brush);
             set(look::mix(0xB4B4BB, 0xFFFFFF, hot), arrived);
-            self.gfx.text(t, &tab.app_name, &fonts.tab, rect(at(x + 9.0), y(15.0), at(x + w), y(31.0)), brush);
+            self.gfx.text(t, &tab.app_name, &fonts.tab, rect(at(x + 9.0), y(0.0), at(x + w), y(16.0)), brush);
             hits.push((r, action));
             x += w + 6.0;
         }
@@ -335,23 +417,23 @@ impl App {
         let fade = (1.0 - slide).clamp(0.0, 1.0) * arrived;
         if !flying {
             set(0xFFFFFF, fade);
-            self.gfx.text(t, &session.title, &fonts.lyric, rect(at(TEXT_X), y(29.0), at(w_box - 40.0), y(57.0)), brush);
+            self.gfx.text(t, &session.title, &fonts.lyric, rect(at(TEXT_X), y(TITLE_Y - 14.0), at(w_box - 40.0), y(TITLE_Y + 14.0)), brush);
         }
         match &self.notice {
             Some(notice) => {
                 set(0xFBBF24, 1.0);
-                self.gfx.text(t, notice, &fonts.artist, rect(at(TEXT_X), y(55.0), at(w_box - 40.0), y(75.0)), brush);
+                self.gfx.text(t, notice, &fonts.artist, rect(at(TEXT_X), y(41.0), at(w_box - 40.0), y(61.0)), brush);
             }
             None => {
                 set(0xB4B4BB, fade);
-                self.gfx.text(t, &session.artist, &fonts.artist, rect(at(TEXT_X), y(55.0), at(w_box - 40.0), y(75.0)), brush);
+                self.gfx.text(t, &session.artist, &fonts.artist, rect(at(TEXT_X), y(41.0), at(w_box - 40.0), y(61.0)), brush);
             }
         }
         t.SetTransform(&outer);
         // The waveform; a click changes its style, and it swells under the pointer.
-        let (style, spot) = (Action::EqStyle, rect(at(w_box - 38.0), y(34.0), at(w_box + 5.0), y(70.0)));
-        let outer = self.push_scale(t, self.give(&style) + 0.1 * self.hot(&style), at(w_box - 16.0), y(52.0));
-        self.draw_open_waveform(t, brush, at(w_box), y(52.0), alpha);
+        let (style, spot) = (Action::EqStyle, rect(at(w_box - 38.0), y(20.0), at(w_box + 5.0), y(56.0)));
+        let outer = self.push_scale(t, self.give(&style) + 0.1 * self.hot(&style), at(w_box - 16.0), y(38.0));
+        self.draw_open_waveform(t, brush, at(w_box), y(38.0), alpha);
         t.SetTransform(&outer);
         hits.push((spot, style));
 
@@ -361,33 +443,33 @@ impl App {
             let position = session.position_now();
             let progress = (position / session.duration).clamp(0.0, 1.0) as f32;
             let seek = Action::Seek { x0: at(TEXT_X), x1: at(w_box) };
-            self.draw_wave_seek(t, brush, at(TEXT_X), at(w_box), y(88.0), progress, playing, alpha, position);
+            self.draw_wave_seek(t, brush, at(TEXT_X), at(w_box), y(SEEK_Y), progress, playing, alpha, position);
             let r = 5.0 + 2.0 * if session.can_seek { self.hot(&seek) } else { 0.0 };
             set(0xFFFFFF, 1.0);
             let knob_x = lerp(at(TEXT_X), at(w_box), progress);
-            t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(knob_x - y(2.0), y(88.0 - r - 1.0), knob_x + y(2.0), y(88.0 + r + 1.0)), radiusX: y(2.0), radiusY: y(2.0) }, brush);
+            t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(knob_x - y(2.0), y(SEEK_Y - r - 1.0), knob_x + y(2.0), y(SEEK_Y + r + 1.0)), radiusX: y(2.0), radiusY: y(2.0) }, brush);
             set(0x98989F, 1.0);
-            self.gfx.text(t, &format_time(position), &fonts.time, rect(at(TEXT_X), y(98.0), at(TEXT_X + 60.0), y(112.0)), brush);
-            self.gfx.text(t, &time_left(position, session.duration), &fonts.time_right, rect(at(w_box - 60.0), y(98.0), at(w_box), y(112.0)), brush);
+            self.gfx.text(t, &format_time(position), &fonts.time, rect(at(TEXT_X), y(SEEK_Y + 9.0), at(TEXT_X + 60.0), y(SEEK_Y + 23.0)), brush);
+            self.gfx.text(t, &time_left(position, session.duration), &fonts.time_right, rect(at(w_box - 60.0), y(SEEK_Y + 9.0), at(w_box), y(SEEK_Y + 23.0)), brush);
             // Where a click would go: its time under the bar, a mark on it.
             let hot = if session.can_seek { self.hot(&seek) } else { 0.0 };
             if let Some((px, _)) = self.pointer.filter(|_| hot > 0.01) {
                 let px = px.clamp(at(TEXT_X), at(w_box));
                 set(0xFFFFFF, 0.6 * hot);
-                t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(px - y(1.0), y(83.0), px + y(1.0), y(93.0)), radiusX: y(1.0), radiusY: y(1.0) }, brush);
+                t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(px - y(1.0), y(SEEK_Y - 5.0), px + y(1.0), y(SEEK_Y + 5.0)), radiusX: y(1.0), radiusY: y(1.0) }, brush);
                 let to = session.duration * ((px - at(TEXT_X)) / (at(w_box) - at(TEXT_X))) as f64;
                 let lx = px.clamp(at(TEXT_X + 60.0), at(w_box - 60.0));
                 set(0xFFFFFF, hot);
-                self.gfx.text(t, &format_time(to), &fonts.ring_value, rect(lx - y(30.0), y(96.0), lx + y(30.0), y(114.0)), brush);
+                self.gfx.text(t, &format_time(to), &fonts.ring_value, rect(lx - y(30.0), y(SEEK_Y - 24.0), lx + y(30.0), y(SEEK_Y - 6.0)), brush);
             }
             if session.can_seek {
-                hits.push((rect(at(TEXT_X - 6.0), y(78.0), at(w_box + 6.0), y(98.0)), seek));
+                hits.push((rect(at(TEXT_X - 6.0), y(SEEK_Y - 10.0), at(w_box + 6.0), y(SEEK_Y + 10.0)), seek));
             }
         }
 
         // Controls.
         self.stagger(t, 2);
-        let cy = 134.0;
+        let cy = BUTTONS_Y;
         let mid = (TEXT_X + w_box) / 2.0;
         let mut button = |x: f32, icon: Icon, size: f32, action: Action, enabled: bool, on: bool| {
             let (px, py) = (at(x), y(cy));
@@ -435,10 +517,10 @@ impl App {
 
         if let Some(lines) = self.lyric_lines() {
             self.stagger(t, 3);
-            hits.extend(self.draw_lyrics(t, brush, lines, self.lyrics_position(&session), 158.0, at(0.0), w_box, alpha));
+            hits.extend(self.draw_lyrics(t, brush, lines, self.lyrics_position(&session), NEW_MUSIC_H + 6.0, at(0.0), w_box, alpha));
             // More lines, or fewer: a chevron in the block's corner.
             let more = Action::LyricsMore;
-            let (px, py) = (at(w_box - 8.0), y(134.0));
+            let (px, py) = (at(w_box - 8.0), y(BUTTONS_Y + 8.0));
             let turn = self.fx_val(kept("lyrics-more"), if self.lyrics_tall { 1.0 } else { 0.0 }, 0.0);
             let mut outer = Matrix3x2::identity();
             t.GetTransform(&mut outer);

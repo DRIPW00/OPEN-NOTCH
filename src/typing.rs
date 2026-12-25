@@ -17,6 +17,7 @@ impl App {
         if self.pw_ssid.is_none() {
             return;
         }
+        self.focus = None; // the keys are for this box now
         self.pw_focus = true;
         self.take_keyboard();
         self.redraw();
@@ -35,7 +36,7 @@ impl App {
 
     /// Typing in a box: stay open, and keys go to it.
     pub(crate) fn typing(&self) -> bool {
-        self.pw_focus || self.delay_edit.is_some()
+        self.pw_focus || self.delay_edit.is_some() || self.focus.is_some() || self.pop.as_ref().is_some_and(|p| p.typing)
     }
 
     /// Back to never taking focus. If the pointer is already away, close like a normal leave.
@@ -90,6 +91,16 @@ impl App {
 
     /// A key typed into the password field or the hover delay box.
     pub(crate) unsafe fn on_char(&mut self, ch: u32) {
+        if self.pop.as_ref().is_some_and(|p| p.typing) {
+            return self.type_pop(ch);
+        }
+        match self.focus {
+            Some(field::Focus::Task) => return self.type_task(ch),
+            Some(field::Focus::Find) => return self.type_find(ch),
+            Some(field::Focus::Timer) => return self.type_timer(ch),
+            Some(field::Focus::Card) => return self.type_card(ch),
+            None => {}
+        }
         if let Some(text) = &mut self.delay_edit {
             match ch {
                 0x08 => {

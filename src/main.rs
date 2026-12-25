@@ -31,6 +31,7 @@
 
 mod action;
 mod animation;
+mod ai;
 mod apps;
 mod audio;
 mod bluetooth;
@@ -38,17 +39,26 @@ mod brightness;
 mod calendar;
 mod ear;
 mod edge;
+mod eye;
 mod frame;
 mod claude;
 mod claude_view;
 mod clip;
 mod desk;
+mod helper;
 mod dock;
 mod dock_view;
 mod downloads;
 mod finder;
 mod games;
 mod gfx;
+mod glass;
+mod grab;
+mod head;
+mod late;
+mod layouts;
+mod mirror;
+mod usage;
 mod keys;
 mod look;
 mod lyrics;
@@ -59,14 +69,28 @@ mod meter;
 mod jump;
 mod missing;
 mod prefs_view;
+mod rest;
 mod music;
+mod notes;
+mod online;
 mod network_page;
 mod pics;
 mod privacy;
 mod quick;
 mod radios;
 mod retry;
+mod answers;
+mod banner;
+mod field;
+mod store;
+mod shortcuts;
+mod when;
+mod behind;
+mod oldcopies;
 mod sheet;
+mod timer;
+mod toast;
+mod todo;
 mod shelf;
 mod strip;
 mod songclock;
@@ -75,13 +99,14 @@ mod spring;
 mod startup;
 mod stage;
 mod start;
-mod windhawk;
 mod winsettings;
 mod stats;
 mod settings;
 mod settings_card;
+mod setup;
 mod shadow;
 mod pages;
+mod peek;
 mod watchdog;
 mod waveform;
 mod window;
@@ -95,7 +120,9 @@ mod sysinfo;
 mod tray;
 mod tray_host;
 mod typing;
+mod update;
 mod wifi;
+mod winstart;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -107,7 +134,7 @@ use gfx::{rect, rgb, Gfx, Icon};
 use media::{Command, Media, MediaSnapshot, Repeat, Session, Status, WM_MEDIA_UPDATE};
 use music::{format_time, time_left};
 use waveform::WAVE_BARS;
-use frame::{create_render_target, find_dxgi_output, monitor_refresh_hz, run_message_loop};
+use frame::{create_render_target, Made, find_dxgi_output, monitor_refresh_hz, run_message_loop};
 use window::{app_covers_screen, stay_on_top};
 use spring::{Ease, Spring, COLLAPSE, EXPAND, POP_IN, POP_OUT, ROW};
 use windows::core::{w, Result, PCWSTR};
@@ -127,7 +154,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
 // ---- Layout, in logical pixels (scaled by the monitor's DPI) ----
-const CANVAS_W: f32 = 700.0; // window size: big enough for the open card + spring overshoot
+const CANVAS_W: f32 = 700.0; // the open notch's window: big enough for the open card + spring overshoot
 const CANVAS_H: f32 = 440.0; // tall enough for Settings and for Controls with a list open
 
 // Notch sizes (width, height). Flush with the top edge of the screen.
@@ -178,7 +205,7 @@ const TAB_GENERAL: usize = 0;
 const TAB_MOTION: usize = 1;
 const TAB_PAGES: usize = 2;
 /// Shown under About in Settings.
-const ABOUT_VERSION: &str = "V-R1.07";
+const ABOUT_VERSION: &str = "V-R1.08";
 const ABOUT_AUTHOR: &str = "DRIPWOO";
 /// The notch while files are dragged over it (the drop zone).
 const DROP: (f32, f32) = (CARD_W, 140.0);
@@ -283,8 +310,14 @@ pub enum Page {
     Controls,
     Network,
     System,
+    /// Claude's limits; with "one tab" in Settings > AI, everyone's.
     Claude,
+    Codex,
+    Copilot,
+    Antigravity,
     Clipboard,
+    Timer,
+    Todo,
 }
 
 /// What the closed notch's slider shows after a key press.
@@ -296,6 +329,8 @@ enum Hud {
     Track,
     /// A Claude limit passed 90%.
     Claude,
+    /// A notification (toast.rs).
+    Toast,
     /// A short message with an icon: Caps Lock, charger, download finished (see `Note`).
     Note,
 }
@@ -313,11 +348,11 @@ struct Note {
 struct App {
     hwnd: HWND,
     dpi_scale: f32,
-    // Drawing resources (the factory must outlive the render target)
-    factory: ID2D1Factory,
-    target: ID2D1DCRenderTarget,
-    brush: ID2D1SolidColorBrush,
-    gfx: Gfx,
+    // What it's drawn with: made as it's used, let go of at rest (frame.rs)
+    factory: Made<ID2D1Factory>,
+    target: Made<ID2D1DCRenderTarget>,
+    brush: Made<ID2D1SolidColorBrush>,
+    gfx: Made<Gfx>,
     mem_dc: HDC,
     bitmap: HBITMAP,
     px_w: i32,
@@ -339,6 +374,8 @@ struct App {
     last_frame: Option<Instant>,
     animating: bool,
     hovered: bool,
+    /// The accent picked in Windows (look.rs).
+    windows_accent: [f32; 3],
     /// The new look's animations (look.rs).
     fx: RefCell<look::Fx>,
     /// The sound's level, for the waveform (meter.rs).
@@ -347,12 +384,27 @@ struct App {
     desk: Option<desk::Desk>,
     /// What's dropped down from its top bar.
     menu: Option<menu::Menu>,
+    timer: timer::Timer,
+    /// Something on the notch changed: draw it in the next frame, also if nothing of it moves.
+    stale: bool,
+    /// Icons as Direct2D has them, by their number and size, and when each was last drawn (in
+    /// frames).
+    pics: RefCell<HashMap<(u64, u32), (ID2D1Bitmap, u32)>>,
+    frames: u32,
+    /// The song shown before, on its way out (title, artist); how far the new one is in, to 100.
+    song_was: (String, String),
+    song_in: Spring,
+    /// Since when everything is going back into the screen's edges; then we end.
+    quitting: Option<Instant>,
+    /// The one open before it, on its way back.
+    menu_was: Option<menu::Menu>,
+    choosing: Option<menu::Choosing>,
+    /// Windows' own Start is open: so often has it been looked at since, and when to press Esc.
+    theirs: Option<(u32, u32)>,
     /// Start, or search (start.rs), while it's open.
     start: Option<start::Start>,
     /// Settings (prefs_view.rs), while it's open.
     prefs_view: Option<prefs_view::PrefsView>,
-    /// Windhawk is on this PC.
-    has_windhawk: bool,
     /// The day picked in the calendar: (year, month, day).
     cal_day: Option<(i32, i32, i32)>,
     /// What Home shows under the time: 0 the date, then calendar::facts.
@@ -419,6 +471,38 @@ struct App {
     dragging: Option<Action>,
     // Volume / brightness slider in the closed notch
     hud: Option<Hud>,
+    /// Windows' pop-ups, the one we show, those waiting, and the numbers of all that are up.
+    banner: Option<banner::Banner>,
+    pop: Option<toast::Pop>,
+    waiting: Vec<banner::Toast>,
+    known: Vec<u32>,
+    /// What has the keyboard while the notch has it, and the window you were in before.
+    focus: Option<field::Focus>,
+    /// The window shown while you rest on its picture over the dock.
+    peek: peek::Peek,
+    /// Writes the pinned copies; joined before we go.
+    pins_saved: Option<std::thread::JoinHandle<()>>,
+    focus_from: isize,
+    /// The button on the card the arrow keys are on.
+    key_at: Option<Action>,
+    todo: todo::Todo,
+    online: Option<online::Online>,
+    /// Picking something off the screen, and what's to be picked next.
+    grab: Option<grab::Grab>,
+    grab_what: grab::What,
+    mirror: Option<mirror::Mirror>,
+    layouts: Vec<layouts::Layout>,
+    layouts_open: bool,
+    usage: usage::Usage,
+    /// Devices you've been told are running low, by address.
+    told_low: HashMap<u64, u8>,
+    /// Copied things that stay, what's searched for among them, and whether the chosen one is
+    /// also pasted (Windows+V).
+    pins: Vec<clip::Clip>,
+    clip_find: field::Field,
+    clip_paste: bool,
+    /// The card is open, or hasn't quite closed yet.
+    card_out: bool,
     hud_kind: Hud,
     /// What a `Hud::Note` pop-up shows.
     note: Note,
@@ -497,6 +581,9 @@ struct App {
     // System page
     stats: stats::Monitor,
     sys: stats::Stats,
+    /// Other AI tools' limits, and those you've been told are nearly full (by when they start over).
+    ai: ai::Monitor,
+    ai_warned: HashMap<(ai::Who, String), i64>,
     claude: claude::Monitor,
     claude_usage: claude::Usage,
     /// Claude Code is signed in on this PC (checked at start).
@@ -507,7 +594,8 @@ struct App {
     claude_warned: (i64, i64),
     // File shelf
     shelf: Vec<String>,
-    shelf_art: HashMap<String, ID2D1Bitmap>,
+    /// Their small pictures.
+    shelf_art: HashMap<String, pics::Pic>,
     thumbs: shelf::Thumbs,
     /// Files are being dragged over the notch.
     dropping: bool,
@@ -582,12 +670,10 @@ fn contains(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
 
 impl App {
     unsafe fn new(hwnd: HWND, shadow: HWND) -> Result<Self> {
-        let factory: ID2D1Factory =
-            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-        let (target, brush) = create_render_target(&factory)?;
         let dpi_scale = GetDpiForWindow(hwnd) as f32 / 96.0;
-        let gfx = Gfx::new(&factory, dpi_scale)?;
+        let (factory, target, brush, gfx) = frame::drawing(dpi_scale);
 
+        let prefs = settings::Prefs::load();
         let mut app = App {
             hwnd,
             dpi_scale,
@@ -608,13 +694,23 @@ impl App {
             last_frame: None,
             animating: false,
             hovered: false,
+            windows_accent: look::windows_accent(),
             fx: RefCell::new(look::Fx::new()),
             meter: RefCell::new(meter::Meter::new()),
             desk: None,
             menu: None,
+            timer: timer::Timer::new(prefs.timer),
+            stale: true,
+            pics: RefCell::default(),
+            frames: 0,
+            song_was: Default::default(),
+            song_in: Spring::new(100.0),
+            quitting: None,
+            menu_was: None,
+            choosing: None,
+            theirs: None,
             start: None,
             prefs_view: None,
-            has_windhawk: windhawk::here(),
             cal_day: None,
             fact: 0,
             first: false,
@@ -650,12 +746,34 @@ impl App {
             bubble_anchor: D2D_RECT_F::default(),
             audio: audio::Audio::start(hwnd),
             sound: audio::State::default(),
-            brightness: brightness::Brightness::start(hwnd),
+            brightness: brightness::Brightness::new(hwnd),
             bright: None,
             bright_supported: true,
             picker: None,
             dragging: None,
             hud: None,
+            banner: None,
+            pop: None,
+            waiting: Vec::new(),
+            known: Vec::new(),
+            focus: None,
+            pins_saved: None,
+            peek: Default::default(),
+            focus_from: 0,
+            key_at: None,
+            todo: todo::Todo::load(),
+            online: None,
+            grab: None,
+            grab_what: grab::What::Text,
+            mirror: None,
+            layouts: layouts::load(),
+            layouts_open: false,
+            usage: usage::Usage::load(),
+            told_low: HashMap::new(),
+            pins: clip::load_pins(),
+            clip_find: Default::default(),
+            clip_paste: false,
+            card_out: false,
             hud_kind: Hud::Volume,
             note: Note { icon: Icon::Check, colour: 0xFFFFFF, text: String::new(), short: String::new() },
             note_held: None,
@@ -698,16 +816,18 @@ impl App {
             net_list: None,
             radios: radios::Radios::start(hwnd),
             radio_state: radios::State::default(),
-            stats: stats::Monitor::start(hwnd),
+            stats: stats::Monitor::new(hwnd),
             sys: stats::Stats::default(),
-            claude: claude::Monitor::start(hwnd),
+            ai: ai::Monitor::default(),
+            ai_warned: HashMap::new(),
+            claude: claude::Monitor::start(hwnd, prefs.ai.contains(&ai::Who::Claude)),
             claude_usage: claude::Usage::default(),
-            claude_present: claude::present(),
+            claude_present: claude::present() && prefs.ai.contains(&ai::Who::Claude),
             claude_warned: (0, 0),
             claude_focus: false,
             shelf: Vec::new(),
             shelf_art: HashMap::new(),
-            thumbs: shelf::Thumbs::start(hwnd),
+            thumbs: shelf::Thumbs::new(hwnd),
             dropping: false,
             drop_mix: Spring::new(0.0),
             shelf_press: None,
@@ -718,7 +838,7 @@ impl App {
             pw_show: false,
             pw_focus: false,
             caret_on: true,
-            prefs: settings::Prefs::load(),
+            prefs,
             in_settings: false,
             settings_tab: TAB_GENERAL,
             startup: false,
@@ -732,46 +852,76 @@ impl App {
             shadow_key: (-1, -1),
             shadow_canvas: Vec::new(),
         };
+        glass::choose(if app.fancy() { app.prefs.material } else { 0 });
         app.resize_surface()?;
         Ok(app)
     }
 
     /// (Re)create the off-screen bitmap at the current DPI.
     unsafe fn resize_surface(&mut self) -> Result<()> {
-        let (w, h) = if self.prefs.edge.sideways() { (CANVAS_H, CANVAS_W) } else { (CANVAS_W, CANVAS_H) };
-        self.px_w = (w * self.dpi_scale).round() as i32;
-        self.px_h = (h * self.dpi_scale).round() as i32;
-
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: self.px_w,
-                biHeight: -self.px_h, // negative = top-down rows
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(Some(self.mem_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
-        SelectObject(self.mem_dc, bitmap.into());
+        apps::set_scale(self.dpi_scale);
+        let size = self.room();
+        let (bitmap, _) = pixels(self.mem_dc, size)?;
+        (self.px_w, self.px_h) = size;
         if !self.bitmap.is_invalid() {
             let _ = DeleteObject(self.bitmap.into());
         }
         self.bitmap = bitmap;
-
-        let mut bits = std::ptr::null_mut();
-        let shadow = CreateDIBSection(Some(self.shadow_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
-        SelectObject(self.shadow_dc, shadow.into());
-        if !self.shadow_bitmap.is_invalid() {
-            let _ = DeleteObject(self.shadow_bitmap.into());
-        }
-        self.shadow_bitmap = shadow;
-        self.shadow_bits = bits.cast();
-        self.shadow_key = (-1, -1);
+        shadow::drop_pixels(self);
         Ok(())
+    }
+
+    /// The pointer came to the closed notch: the card may open in a moment, so what that's drawn
+    /// with and on is made now.
+    pub(crate) unsafe fn make_ready(&mut self) {
+        let whole = self.canvas();
+        if whole != (self.px_w, self.px_h) && !self.fullscreen && self.fit_surface(whole).is_ok() {
+            self.redraw();
+            self.rest_later();
+        }
+    }
+
+    /// Give the window this size: larger before something larger comes, smaller again only once
+    /// all is still. What's on the screen stays where it is: its pixels go along, and Windows gets
+    /// them with the window's new place, in one go.
+    pub(crate) unsafe fn fit_surface(&mut self, size: (i32, i32)) -> Result<()> {
+        let was = (self.px_w, self.px_h);
+        if self.fullscreen || size == was {
+            return Ok(());
+        }
+        let mut place = RECT::default();
+        GetWindowRect(self.hwnd, &mut place)?;
+        let old = CreateCompatibleDC(None);
+        let made = pixels(self.mem_dc, size);
+        if let Ok((bitmap, _)) = made {
+            // Against its edge and in the middle of it, as the window is on the screen.
+            let within = RECT { left: 0, top: 0, right: size.0, bottom: size.1 };
+            let (x, y) = self.prefs.edge.place(within, within, was.0, was.1);
+            let none = SelectObject(old, self.bitmap.into());
+            let _ = BitBlt(self.mem_dc, x, y, was.0, was.1, Some(old), 0, 0, SRCCOPY);
+            SelectObject(old, none);
+            let _ = DeleteObject(self.bitmap.into());
+            self.bitmap = bitmap;
+            (self.px_w, self.px_h) = size;
+            shadow::drop_pixels(self);
+            self.shift(((size.0 - was.0) / 2) as f32);
+            let (to, size) = (POINT { x: place.left - x, y: place.top - y }, SIZE { cx: size.0, cy: size.1 });
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let _ = UpdateLayeredWindow(self.hwnd, None, Some(&to), Some(&size), Some(self.mem_dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA);
+        }
+        let _ = DeleteDC(old);
+        made.map(|_| ())
+    }
+
+    /// The window grew by twice `x` px: what was found on it before is this much further right.
+    fn shift(&mut self, x: f32) {
+        for r in self.hits.iter_mut().map(|(r, _)| r).chain([&mut self.bubble_anchor]) {
+            (r.left, r.right) = (r.left + x, r.right + x);
+        }
+        if let Some(at) = &mut self.pointer {
+            at.0 += x;
+        }
+        self.fx.get_mut().shift(x);
     }
 
     /// Put the window at the centre of its edge of the monitor it's on.
@@ -789,7 +939,7 @@ impl App {
         let (x, y) = self.prefs.edge.place(info.rcMonitor, work, self.px_w, self.px_h);
         let _ = SetWindowPos(
             self.hwnd,
-            Some(HWND_TOPMOST),
+            Some(window::overlay().unwrap_or(HWND_TOPMOST)),
             x,
             y,
             self.px_w,
@@ -813,6 +963,18 @@ impl App {
     // ---------------------------------------------------------------- drawing
 }
 
+/// A bitmap of its own for `dc`, empty, and its pixels (BGRA, rows from the top down).
+unsafe fn pixels(dc: HDC, size: (i32, i32)) -> Result<(HBITMAP, *mut u32)> {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: size.0, biHeight: -size.1, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+    SelectObject(dc, bitmap.into());
+    Ok((bitmap, bits.cast()))
+}
+
 /// Headphones icon for headphones/headsets/earbuds, a speaker for everything else.
 fn device_icon(name: &str) -> Icon {
     let n = name.to_lowercase();
@@ -823,9 +985,21 @@ fn device_icon(name: &str) -> Icon {
     }
 }
 
+impl App {
+    /// We're closing, or Windows is: what isn't on disk yet.
+    pub(crate) fn save_rest(&mut self) {
+        self.usage.save();
+        if let Some(pins) = self.pins_saved.take() {
+            let _ = pins.join();
+        }
+    }
+}
+
 impl Drop for App {
     fn drop(&mut self) {
+        self.save_rest();
         unsafe {
+            self.drop_drawing();
             let _ = DeleteObject(self.bitmap.into());
             let _ = DeleteDC(self.mem_dc);
             let _ = DeleteObject(self.shadow_bitmap.into());
@@ -835,10 +1009,16 @@ impl Drop for App {
 }
 
 fn main() -> Result<()> {
-    if dock::guarding() {
+    // Started by ourselves for one job, in memory of its own that goes with it?
+    if dock::guarding() || claude::asked() || mirror::helping() || eye::helping() {
         return Ok(());
     }
-    window::run()
+    if setup::run()? {
+        return Ok(());
+    }
+    window::run()?;
+    update::restart();
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,5 +1,55 @@
 # Changelog
 
+## R1.08
+
+### New
+- **A fraction of the memory.** With Black it takes about 10 MB after a while of use, where it was 47; with Acrylic or Liquid glass about 35 instead of 109, and that goes once the glass is off. What's needed is loaded as it's needed and let go of after: the drawing itself while nothing moves, the app list and its icons once Start has closed, the counters when you leave the System page, a song's lyrics with the song. What Windows would keep in memory for good runs beside OpenNotch for a moment instead, so you may see it more than once in Task Manager.
+- **Setup.** `OpenNotch-Setup.exe` drops from the top of the screen as a notch, installs OpenNotch for you alone (no administrator rights), and shrinks into it. It puts OpenNotch in Start and on Windows' list of installed apps, where it can be removed again; your settings are kept if you like.
+- **It clears up after older versions.** Until now you downloaded the whole project to get the exe in it. Setup asks whether you've used OpenNotch before; if so it looks in Downloads, Desktop and Documents, shows you every old copy it finds, and puts them in the Recycle Bin if you say so, with shortcuts to them. Your settings, and starting with Windows, carry over. Only versions published here are recognised, by their fingerprint. A folder with anything of yours in it stays, only the old exe goes, and a git clone isn't touched at all.
+- **Go back to any earlier version.** Setup has every version since 1.00: step through them and choose Go back. Setup stays installed beside OpenNotch, so Modify in Windows' list of apps opens it again. Each one is downloaded from GitHub and checked before it's used. An earlier version doesn't keep settings it doesn't know.
+- **Updates, when you want them** (Settings > About). Click Check for updates; if there's a newer version, one more click downloads it, checks that it's the one that was published, and restarts OpenNotch as that version. Nothing is looked up unless you click.
+- **Notifications pop up in the notch** instead of in Windows' corner (new look; Settings > General > Replace Windows pop-ups). The notch grows to hold one: who it's from with their picture, what it says, its buttons, and a box to answer in right there. Point at it to read all of a long message; it stays as long as you do. Calls stay until they're answered, downloads show how far they are, and one that comes while the card is open is a box on it. Windows still decides what pops up, so its do not disturb and each app's own switch work as before, and a click does what a click on Windows' would. In full screen they come out over a film and wait behind the bell over a game. They're only read, never saved or sent.
+- **To-do**, a new page (new look): type a task, with its time if it has one ("call mum tomorrow 5pm"), and tick it off. At its time it pops up in the notch and stays until you press Done, or Later for ten more minutes. Home shows what's next.
+- **Answers in search** (Redesigned desktop): sums and percentages (18% of 240), units (5 miles in km), the time elsewhere (3pm London in Tokyo) and days until a date. Enter copies the answer. Currency too, once you turn on Currency rates in Settings > Extras.
+- **A better Clipboard page** (new look): pin what should stay, search, and copied pictures are kept too. **Windows+V** opens it anywhere: arrow keys and Enter put the chosen one where you were typing.
+- **Copy text from the screen** and **Pick colour** (new look; Controls): drag a box over any picture, video or window and the text in it is copied, read by Windows on this PC; or copy the colour of a single pixel, seen through a magnifier.
+- **Mirror** (new look; Controls): see yourself before a call. The camera is only on while you look.
+- **Window layouts** (new look; Controls): keep which windows are open and where, and put them back with one click. Apps that aren't open are started.
+- **Shortcut keys** (new look; Settings > Shortcuts, each can be switched off): Windows+Alt with Space opens the notch (arrow keys, Enter and Esc work in it), T adds a task, C copies text from the screen, P picks a colour, M turns the microphone on or off.
+- **Weather on Home** (new look; Settings > Extras, off until you turn it on): now, today's highest and lowest, and rain, for the city you type.
+- **Screen time** on the System page (new look; off until you turn it on): how long you use each app, today and this week. It stops while you're away, but films and calls count.
+- **Batteries** (new look) of Bluetooth devices that tell Windows, on the Network page, with a pop-up at 20% and 10%. Low-energy mice, keyboards and controllers are listed as well.
+- **More AI tools' limits** (new look; Settings > AI): Codex with a ChatGPT plan, GitHub Copilot and Google Antigravity (through Google's own agy tool), beside Claude. A tab for each or all on one. They use the sign-in those tools have on this PC, are off until you turn them on, and say so once when a limit is 90% used.
+- **The window itself from the dock**: rest on a window's picture and the whole window shows where it is, with the rest darker (Settings > Dock).
+- **Pin to the dock** from its own menu and from Start, and unpin. Windows' menu no longer opens for that, and Windows' own taskbar stays as it is.
+- **More to do with an app in Start**: under the best match are its own tasks and recent files, run as administrator, open file location, pin and uninstall (which asks for a second click). A right click on any app shows the same.
+- **One layout for notch and pill** (new look). A row of tabs that stays where it is, with a name on the page you're on, takes the place of the dots and the arrows at the sides. Everything on a page is in boxes whose corners follow the card's own, so nothing is cut off or squeezed against an edge in either shape. The closed pill has round album art in its round end. Camera and microphone in use show on every page.
+- **Materials** (new look; Settings > Appearance): Black as before, **Mica** (your wallpaper, blurred), **Acrylic** (a live, strong blur of what's behind) and **Liquid** glass: lightly blurred, bent and folded over at its edges like a thick piece of glass. For the notch, the bar, the dock, Start, menus and Settings. It works whether Windows' own Transparency effects are on or off, holds bright pages back so the words can be read, and rests while nothing moves behind it.
+- **Pill shape** (new look; Settings > Appearance > Shape), in every material, Black too: the notch, the bar's two pieces and the dock float clear of the screen's edge, round all the way. On every edge of the screen, and the pointer still finds them at the very edge.
+- **Accent colour** (new look; Settings > Appearance): the album's while music is loaded, as before, the one you picked in **Windows**, or always the page's own.
+- **Everything moves like one liquid** (new look). Menus pour out of the button you clicked, hang from the bar by the notch's own curves, let go, and are drunk up again as they close. Start and Settings unfold from a line. The notch, the bar and the dock flow in as OpenNotch starts and back out as it quits. A new song's title comes from below as the last one leaves; so do pop-ups, the app's name in the bar and the clock's digits. The bell rings, the gear turns, the arrow flips, icons give when pressed, and apps that close shrink out of the dock. Lists rise row by row and switches slide.
+- **Timer**, a new page: a tap on the minutes starts it, and the closed notch counts down beside the clock or the song until it says time's up, with Windows' alarm sound. Click the time to type your own, to the second (130 is 1:30), or turn the wheel over the minutes or seconds. Pause it, add a minute or stop it.
+- **Middle click closes** an app in the dock, or one window in its preview (Settings > Dock). Shift+click opens another. This takes the place of following Windhawk's mods.
+- **Notifications** in the top bar (Redesigned desktop): a bell that rings and gets a dot when something new came. It lists what's waiting in Windows' notification centre, one stack per app; click a stack to spread it, one to open just what it's about, or remove one, a stack or all of them. Windows+N opens it. They're only read, never saved or sent. You can take the bell out in Settings > Top bar.
+- **Tidier looks** (new look): no more coloured light along the edges, percentages inside their sliders, plain headings instead of capitals, your account picture in Start, and tray names that open their own space.
+- **Settings are regrouped** (new look): General, Appearance, Opening, Music, Pages, Top bar, Dock, AI, Extras, Shortcuts and About.
+
+### Fixed
+- Setup and OpenNotch only load Windows' own files from Windows' own folder. A harmful one placed beside the setup in Downloads could have been run with it.
+- It starts on PCs without Microsoft's C++ runtime too.
+- The System page opens without the numbers of your last visit.
+- With a window in front that runs as administrator, like Optimize Drives, the Windows key opened Windows' own Start. OpenNotch's opens there now too, for Ctrl+Esc as well, and its search for Windows+Q.
+- Some programs crashed as they started while OpenNotch's redesigned desktop was on, OMEN Gaming Hub among them, and scripts couldn't minimise all windows or open Run. They took OpenNotch's hidden taskbar window for the real one; it now has and does all that they look for.
+- With the dock hidden automatically, it now comes out over an empty desktop, when everything is closed or minimised, and goes again when a window opens.
+- The closed notch could stay as wide as a song's lyrics after the music had paused, until you pointed at it.
+- OpenNotch could get stuck as it closed, with the redesigned desktop on, and then wouldn't start again.
+- A dock or bar sliding in no longer lifts off the screen's edge for a moment.
+- Windows' own notifications no longer show over full-screen apps while Replace Windows pop-ups is on. Windows holds most back there by itself; for one that it lets through, the notch comes out over a film. Over a game nothing does. They all wait behind the bell.
+- NVIDIA's overlay, and others made to lie over everything, are no longer covered by the notch, the bar and the dock.
+- The words on a Controls button that's switched on can be read all the while it fills.
+- A right click on an app in Start no longer pins or unpins it at once.
+- Icons in the dock, the tray icons' list, Start and the menus are sharp instead of jagged, on larger display scales too.
+
 ## R1.07
 
 ### New

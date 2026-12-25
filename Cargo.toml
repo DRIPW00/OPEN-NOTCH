@@ -12,8 +12,17 @@ windows-core = "0.62" # lets us implement a Windows callback (camera activity)
 version = "0.62"
 features = [
     "Devices_Radios",
+    "ApplicationModel",
+    "Graphics",
     "Media_Control",
     "Storage_Streams",
+    "System",
+    "Graphics_Imaging", # text off the screen (grab.rs)
+    "Media_Ocr",
+    "Storage_Streams",
+    "Data_Xml_Dom", # what a notification says (banner.rs)
+    "UI_Notifications_Management", # the bell's list
+    "UI_Composition_Desktop", # the glass behind the notch (glass.rs)
     "Win32_Devices_Bluetooth",
     "Win32_Devices_DeviceAndDriverInstallation", # finding a headphone's audio drivers
     "Win32_Devices_Properties",
@@ -30,6 +39,7 @@ features = [
     "Win32_NetworkManagement_Ndis", # WlanConnect needs it
     "Win32_NetworkManagement_WiFi",
     "Win32_Security",
+    "Win32_Security_Cryptography", # is a downloaded update the one that was published
     "Win32_Storage_FileSystem",
     "Win32_Storage_Packaging_Appx", # which app a window belongs to (dock)
     "Win32_System_Com_StructuredStorage",
@@ -43,15 +53,21 @@ features = [
     "Win32_System_Shutdown", # LockWorkStation (Controls > Lock)
     "Win32_System_TaskScheduler", # start before other apps
     "Win32_System_Threading",
+    "Win32_System_JobObjects", # our helpers end with us (helper.rs)
     "Win32_System_IO", # ReadDirectoryChangesW (Downloads pop-up)
     "Win32_System_Diagnostics_Debug", # OutputDebugStringW (freeze watchdog)
     "Win32_System_Diagnostics_ToolHelp", # which apps are running (tray icons)
+    "Win32_System_Time", # when the timer ends
     "Win32_System_Variant",
     "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
+    "Win32_System_WinRT_Graphics_Direct2D",
     "Win32_System_Wmi",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
+    "Win32_UI_Magnification", # what's behind the glass (behind.rs)
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Notifications", # telling an app its notification was clicked
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
@@ -67,3 +83,11 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# SWARM ONLY: quick builds
+[profile.quick]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16
+incremental = true

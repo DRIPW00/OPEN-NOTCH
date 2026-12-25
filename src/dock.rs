@@ -7,26 +7,29 @@
 //! that, so a second copy of OpenNotch does nothing but wait for this one to end (`guarding`).
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::core::{w, Interface, Result, BOOL, GUID, HSTRING, PCWSTR, PWSTR};
+use windows::core::{w, IUnknown, IUnknown_Vtbl, Interface, Result, BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, GetWindowRgnBox, MonitorFromWindow, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, RGN_ERROR};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
-use windows::Win32::UI::Shell::{IShellItem, IShellItem2, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::IEnumFullIDList;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::audio::take_string;
+use crate::helper::{Facts, Helper};
 use crate::pics::{Pic, Pics};
 
 /// With nothing going on, look this often.
@@ -35,6 +38,8 @@ const IDLE: Duration = Duration::from_secs(3);
 const HOLD: Duration = Duration::from_millis(300);
 /// After something happened: straight away, and as the buttons slide into place.
 const LOOKS_MS: [u64; 5] = [0, 150, 400, 1000, 1900];
+/// An app without a picture is asked for it again after this long, then twice as long, and so on.
+const RETRY: Duration = Duration::from_millis(400);
 /// Windows' previews come up, some more than once, within this many looks, 60 ms apart.
 const TIDY_LOOKS: usize = 18;
 /// How we're started to look after the taskbar: with this and the number of the copy to watch.
@@ -45,7 +50,21 @@ const CLEAR: u8 = 1;
 pub(crate) const MORE: &str = "more";
 
 const APP_ID: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 };
-const LINK_TARGET: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xB9B4B3FC_2B51_4A42_B5D8_324146AFCF25), pid: 2 };
+/// What knows the pins of Windows' taskbar. Not documented; Chrome and Firefox use it as well.
+const TASKBAND_PIN: GUID = GUID::from_u128(0x90AA3A4E_1CBA_4233_B8BB_535773D48449);
+
+#[windows_core::interface("0DD79AE2-D156-45D4-9EEB-3B549769E940")]
+unsafe trait IPinnedList3: IUnknown {
+    fn enum_objects(&self, all: *mut *mut c_void) -> HRESULT;
+    fn get_pinnable_info(&self, item: *mut c_void, how: i32, a: *mut *mut c_void, b: *mut *mut c_void, name: *mut PWSTR, can: *mut i32) -> HRESULT;
+    fn is_pinnable(&self, item: *mut c_void, how: i32) -> HRESULT;
+    fn resolve(&self, window: *mut c_void, how: u32, item: *const ITEMIDLIST, to: *mut *mut ITEMIDLIST) -> HRESULT;
+    fn legacy_modify(&self, from: *const ITEMIDLIST, to: *const ITEMIDLIST) -> HRESULT;
+    fn get_change_count(&self, n: *mut u32) -> HRESULT;
+    fn is_pinned(&self, item: *const ITEMIDLIST) -> HRESULT;
+    fn get_pinned_item(&self, item: *const ITEMIDLIST, to: *mut *mut ITEMIDLIST) -> HRESULT;
+    fn app_id_of(&self, item: *const ITEMIDLIST, id: *mut PWSTR) -> HRESULT;
+}
 
 /// The taskbar we've hidden (0: none), for putting it back if we crash.
 static HIDDEN: AtomicIsize = AtomicIsize::new(0);
@@ -73,7 +92,8 @@ unsafe fn fit_windows(wide: bool) {
         return; // not at the bottom
     }
     let (from, to) = (info.rcWork.bottom, if wide { info.rcMonitor.bottom } else { r.top });
-    if from == to {
+    // Somewhere else: another program keeps room for itself there.
+    if from == to || from != r.top && from != info.rcMonitor.bottom {
         return;
     }
     let mut area = RECT { bottom: to, ..info.rcWork };
@@ -111,6 +131,8 @@ pub(crate) struct Button {
     /// Its windows, always in the same order, with their titles.
     pub(crate) windows: Vec<(isize, String)>,
     pub(crate) pic: Option<Arc<Pic>>,
+    /// It stays in the dock when it isn't running.
+    pub(crate) pinned: bool,
     /// What starts it. Empty: only Windows' own menu does.
     pub(crate) starts: String,
     /// Its program, if known.
@@ -119,9 +141,62 @@ pub(crate) struct Button {
 
 impl PartialEq for Button {
     fn eq(&self, o: &Button) -> bool {
-        let rest = |b: &Button| (b.pic.is_some(), b.running, b.badge, b.rect);
+        let rest = |b: &Button| (b.pic.is_some(), b.running, b.badge, b.pinned, b.rect);
         self.id == o.id && self.name == o.name && self.windows == o.windows && rest(self) == rest(o)
     }
+}
+
+/// What you pinned to our dock (`more`) and took off it (`fewer`), by ID. Windows' own taskbar
+/// isn't changed: since 24H2 it says yes to programs that pin something, and does nothing.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub(crate) struct Pins {
+    pub(crate) more: Vec<String>,
+    pub(crate) fewer: Vec<String>,
+}
+
+impl Pins {
+    pub(crate) fn set(&mut self, id: &str, on: bool) {
+        self.more.retain(|p| !p.eq_ignore_ascii_case(id));
+        self.fewer.retain(|p| !p.eq_ignore_ascii_case(id));
+        if on { &mut self.more } else { &mut self.fewer }.push(id.to_string());
+    }
+}
+
+fn has(list: &[String], id: &str) -> bool {
+    list.iter().any(|p| p.eq_ignore_ascii_case(id))
+}
+
+/// The dock's own order: what Windows has pinned, less what you took off, then what you pinned
+/// (`mine`, ready made), then the others that run. The same places as Windows' while you've
+/// changed nothing.
+fn arrange(found: Vec<Button>, mine: Vec<Button>, fewer: &[String]) -> Vec<Button> {
+    if found.is_empty() || mine.is_empty() && !found.iter().any(|b| b.pinned && has(fewer, &b.id)) {
+        return found;
+    }
+    let (first, wide) = (found[0].rect, found[0].rect.right - found[0].rect.left);
+    let step = found.windows(2).map(|w| w[1].rect.left - w[0].rect.left).filter(|d| *d > 0).min().unwrap_or(wide);
+    let (theirs, others): (Vec<Button>, Vec<Button>) = found.into_iter().partition(|b| b.pinned);
+    let mine: Vec<Button> = mine.into_iter().filter(|m| !theirs.iter().any(|t| t.id.eq_ignore_ascii_case(&m.id))).collect();
+    let mut out: Vec<Button> = Vec::new();
+    for mut b in theirs {
+        b.pinned = !has(fewer, &b.id);
+        if b.pinned || b.running > 0 {
+            out.push(b);
+        }
+    }
+    let mut others = others;
+    for m in mine {
+        // It runs: then Windows has a button for it already.
+        let mut b = others.iter().position(|o| o.id.eq_ignore_ascii_case(&m.id)).map_or(m, |i| others.remove(i));
+        b.pinned = true;
+        out.push(b);
+    }
+    out.extend(others);
+    for (i, b) in out.iter_mut().enumerate() {
+        let left = first.left + i as i32 * step;
+        b.rect = RECT { left, right: left + wide, ..first };
+    }
+    out
 }
 
 /// What the taskbar holds now. No buttons: it's in use as it is, and there's no dock.
@@ -141,25 +216,34 @@ enum Say {
 }
 
 pub(crate) struct Dock {
+    pins: Arc<Mutex<Pins>>,
     say: Sender<Say>,
     thread: Option<JoinHandle<()>>,
     pub(crate) now: Arc<Mutex<Taskbar>>,
-    guard: Option<std::process::Child>,
 }
 
 impl Dock {
     /// `tell` gets `msg` whenever something on the taskbar changes.
-    pub(crate) fn start(tell: HWND, msg: u32) -> Dock {
+    pub(crate) fn start(tell: HWND, msg: u32, pins: Pins) -> Dock {
         let (say, said) = channel();
         let now = Arc::new(Mutex::new(Taskbar::default()));
-        let (ours, tell) = (now.clone(), tell.0 as isize);
+        let pins = Arc::new(Mutex::new(pins));
+        let (ours, theirs, tell) = (now.clone(), pins.clone(), tell.0 as isize);
         let told = move || {
             // SAFETY: a plain message; a window that's gone just fails.
             let _ = unsafe { PostMessageW(Some(HWND(tell as *mut _)), msg, WPARAM(0), LPARAM(0)) };
         };
-        let thread = std::thread::Builder::new().name("dock".into()).spawn(move || unsafe { run(said, &ours, told) }).ok();
-        let guard = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args([GUARD, &std::process::id().to_string()]).spawn()).ok();
-        Dock { say, thread, now, guard }
+        keep_guard();
+        let thread = std::thread::Builder::new().name("dock".into()).spawn(move || unsafe { run(said, &ours, &theirs, told) }).ok();
+        Dock { pins, say, thread, now }
+    }
+
+    /// You pinned something, or took it off.
+    pub(crate) fn set_pins(&self, to: &Pins) {
+        if let Ok(mut pins) = self.pins.lock() {
+            *pins = to.clone();
+        }
+        self.look();
     }
 
     /// An app may have opened or closed.
@@ -182,12 +266,28 @@ impl Drop for Dock {
     fn drop(&mut self) {
         let _ = self.say.send(Say::Stop);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join(); // it puts the taskbar back first
+            let _ = crate::helper::without(|| thread.join()); // it puts the taskbar back first
         }
-        if let Some(mut guard) = self.guard.take() {
-            let _ = guard.kill();
-            let _ = guard.wait();
+    }
+}
+
+/// The copy that looks after what's Windows' while we have it hidden.
+static WATCHING: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+pub(crate) fn keep_guard() {
+    if let Ok(mut guard) = WATCHING.lock() {
+        if guard.is_none() {
+            let Some(_one) = crate::helper::starting() else { return };
+            *guard = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args([GUARD, &std::process::id().to_string()]).spawn()).ok();
         }
+    }
+}
+
+/// Everything has been given back.
+pub(crate) fn end_guard() {
+    if let Some(mut guard) = WATCHING.lock().ok().and_then(|mut g| g.take()) {
+        let _ = guard.kill();
+        let _ = guard.wait();
     }
 }
 
@@ -200,11 +300,17 @@ pub(crate) fn emergency() {
     }
 }
 
-/// Were we started only to look after the taskbar? Then do so until the other copy ends.
+/// Were we started only to look after the taskbar? Then do so until the other copy ends. Or only to
+/// answer its questions (helper.rs)?
 pub(crate) fn guarding() -> bool {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some(GUARD) {
-        return false;
+    match args.next().as_deref() {
+        Some(GUARD) => {}
+        Some(crate::helper::LOOK_UP) => {
+            crate::helper::serve();
+            return true;
+        }
+        _ => return false,
     }
     let Some(pid) = args.next().and_then(|p| p.parse().ok()) else { return true };
     // SAFETY: waits for a process, then plain calls on the taskbar's window.
@@ -216,6 +322,8 @@ pub(crate) fn guarding() -> bool {
                 give_back(bar);
             }
             fit_windows(false);
+            crate::banner::restore_any();
+            crate::winstart::restore();
         }
     }
     true
@@ -292,7 +400,7 @@ unsafe fn hides_itself() -> bool {
     RegGetValueW(HKEY_CURRENT_USER, key, w!("Settings"), RRF_RT_REG_BINARY, None, Some(data.as_mut_ptr().cast()), Some(&mut size)).is_ok() && data[8] & 1 != 0
 }
 
-unsafe fn run(said: Receiver<Say>, now: &Mutex<Taskbar>, tell: impl Fn()) {
+unsafe fn run(said: Receiver<Say>, now: &Mutex<Taskbar>, pins: &Mutex<Pins>, tell: impl Fn()) {
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     let mut finder: Option<Finder> = None;
     let mut due: Vec<Instant> = LOOKS_MS.map(|ms| Instant::now() + Duration::from_millis(ms)).to_vec();
@@ -336,7 +444,12 @@ unsafe fn run(said: Receiver<Say>, now: &Mutex<Taskbar>, tell: impl Fn()) {
         }
         // None: Explorer is restarting, or busy; what we know stays.
         let (Some(finder), Some(bar)) = (&mut finder, taskbar()) else { continue };
-        let found = if hides_itself() { Some(Taskbar::default()) } else { finder.look(bar) };
+        let found = if hides_itself() {
+            finder.helper = Helper::default();
+            Some(Taskbar::default())
+        } else {
+            finder.look(bar, &pins.lock().map(|p| p.clone()).unwrap_or_default())
+        };
         let Some(found) = found else { continue };
         let empty = found.buttons.is_empty();
         let changed = now.lock().is_ok_and(|mut was| {
@@ -358,14 +471,11 @@ unsafe fn run(said: Receiver<Say>, now: &Mutex<Taskbar>, tell: impl Fn()) {
     }
 }
 
-/// What doesn't change about an app.
-#[derive(Clone, Default)]
-struct Facts {
-    name: Option<String>,
-    /// The program behind its shortcut.
-    target: Option<String>,
-    pic: Option<Arc<Pic>>,
-    starts: String,
+/// What doesn't change about an app; without a picture it's asked again then, a little later each time.
+struct Known {
+    facts: Facts,
+    again: Instant,
+    wait: Duration,
 }
 
 /// Finds the taskbar's buttons.
@@ -375,20 +485,57 @@ struct Finder {
     /// What to fetch with them, in one go.
     want: IUIAutomationCacheRequest,
     pics: Pics,
-    facts: HashMap<String, Facts>,
+    /// For one look at a time.
+    helper: Helper,
+    facts: HashMap<String, Known>,
+    /// What Windows has pinned, and the count of changes when that was read.
+    pinned: Option<(u32, Vec<String>)>,
 }
 
 impl Finder {
     unsafe fn new() -> Result<Finder> {
+        let mut helper = Helper::default();
+        helper.warm(); // there will be questions, once we've found the buttons
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
         let want = uia.CreateCacheRequest()?;
         for p in [UIA_ClassNamePropertyId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_NamePropertyId, UIA_HelpTextPropertyId] {
             want.AddProperty(p)?;
         }
-        Ok(Finder { all: uia.CreateTrueCondition()?, uia, want, pics: Pics::new()?, facts: HashMap::new() })
+        Ok(Finder { all: uia.CreateTrueCondition()?, uia, want, pics: Pics::new()?, helper, facts: HashMap::new(), pinned: None })
     }
 
-    unsafe fn look(&mut self, bar: HWND) -> Option<Taskbar> {
+    /// What's true of an app; its picture may come later.
+    unsafe fn known(&mut self, id: &str, open: &[Open]) -> Facts {
+        let now = Instant::now();
+        let wait = match self.facts.get(id) {
+            Some(k) if k.facts.pic.is_some() && !k.facts.starts.is_empty() || now < k.again => return k.facts.clone(),
+            Some(k) => k.wait * 2,
+            None => RETRY,
+        };
+        let facts = self.facts(id, open);
+        self.facts.insert(id.to_string(), Known { facts: facts.clone(), again: now + wait, wait });
+        facts
+    }
+
+    /// The apps pinned to Windows' taskbar, read again only when it counts a change. If it doesn't
+    /// say: none, and those that are there without running count as pinned.
+    unsafe fn windows_pins(&mut self) -> Vec<String> {
+        let (mut count, mut size) = (0u32, 4u32);
+        let _ = RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband"), w!("FavoritesChanges"), RRF_RT_REG_DWORD, None, Some((&raw mut count).cast()), Some(&mut size));
+        if self.pinned.as_ref().is_none_or(|p| p.0 != count) {
+            // Only a thread that's an apartment of its own is given this one; ours isn't.
+            let read = std::thread::spawn(|| {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let found = taskbar_pins();
+                CoUninitialize();
+                found
+            });
+            self.pinned = read.join().ok().flatten().map(|pins| (count, pins));
+        }
+        self.pinned.as_ref().map(|p| p.1.clone()).unwrap_or_default()
+    }
+
+    unsafe fn look(&mut self, bar: HWND, pins: &Pins) -> Option<Taskbar> {
         // A smaller outline is from a version that trimmed the taskbar, cut short.
         if GetWindowRgnBox(bar, &mut RECT::default()) != RGN_ERROR {
             SetWindowRgn(bar, None, true);
@@ -397,18 +544,12 @@ impl Finder {
         let _ = GetWindowRect(bar, &mut rect);
         let mut buttons = self.buttons(bar).ok()?;
         let open = open_windows();
+        let theirs = self.windows_pins();
         for b in &mut buttons {
             if b.id == MORE {
                 continue;
             }
-            let facts = match self.facts.get(&b.id) {
-                Some(f) if f.pic.is_some() => f.clone(),
-                _ => {
-                    let f = self.facts(&b.id, &open);
-                    self.facts.insert(b.id.clone(), f.clone());
-                    f
-                }
-            };
+            let facts = self.known(&b.id, &open);
             let said = std::mem::take(&mut b.name);
             (b.name, b.running) = read_name(&said, facts.name.as_deref());
             (b.pic, b.starts, b.target) = (facts.pic, facts.starts, facts.target.clone());
@@ -421,8 +562,21 @@ impl Finder {
                 }
                 b.windows.sort_by_key(|w| w.0); // not changing places as you switch
             }
+            b.pinned = b.running == 0 || has(&theirs, &b.id);
         }
-        Some(Taskbar { rect, buttons })
+        let mut mine = Vec::new();
+        for id in &pins.more {
+            let f = self.known(id, &open);
+            if !f.starts.is_empty() {
+                let name = f.name.unwrap_or_default();
+                // Its windows too: it may run while its button is among those that don't fit.
+                let mut windows: Vec<_> = open.iter().filter(|w| belongs(id, &name, f.target.as_deref(), w)).map(|w| (w.hwnd, w.title.clone())).collect();
+                windows.sort_by_key(|w| w.0);
+                mine.push(Button { id: id.clone(), running: windows.len() as _, windows, name, pic: f.pic, starts: f.starts, target: f.target, pinned: true, ..Default::default() });
+            }
+        }
+        self.helper = Helper::default(); // it has said all there is
+        Some(Taskbar { rect, buttons: arrange(buttons, mine, &pins.fewer) })
     }
 
     unsafe fn buttons(&self, bar: HWND) -> Result<Vec<Button>> {
@@ -455,17 +609,8 @@ impl Finder {
 
     /// An app's name, program and picture, from Windows' list of apps, else from its file, else
     /// from its window.
-    unsafe fn facts(&self, id: &str, open: &[Open]) -> Facts {
-        let item = |path: &str| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(path), None).ok();
-        let path = crate::apps::real_path(id);
-        let listed = item(&format!("shell:AppsFolder\\{id}"));
-        let mut facts = Facts {
-            name: listed.as_ref().and_then(|i| take_string(i.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?)),
-            target: path.clone().or_else(|| take_string(listed.as_ref()?.cast::<IShellItem2>().ok()?.GetString(&LINK_TARGET).ok()?)),
-            pic: None,
-            starts: if listed.is_some() { format!("shell:AppsFolder\\{id}") } else { path.clone().unwrap_or_default() },
-        };
-        facts.pic = listed.or_else(|| item(path.as_deref()?)).and_then(|i| crate::apps::picture(&self.pics, &i)).map(Arc::new);
+    unsafe fn facts(&mut self, id: &str, open: &[Open]) -> Facts {
+        let mut facts = self.helper.app(id);
         if facts.pic.is_none() {
             let window = open.iter().find(|w| belongs(id, "", facts.target.as_deref(), w)).map(|w| HWND(w.hwnd as *mut _));
             facts.pic = window.and_then(|h| {
@@ -476,6 +621,26 @@ impl Finder {
             });
         }
         facts
+    }
+}
+
+/// What's pinned to Windows' taskbar, by app ID.
+unsafe fn taskbar_pins() -> Option<Vec<String>> {
+    let list: IPinnedList3 = CoCreateInstance(&TASKBAND_PIN, None, CLSCTX_INPROC_SERVER).ok()?;
+    let mut all = std::ptr::null_mut();
+    list.enum_objects(&mut all).ok().ok()?;
+    let all = (!all.is_null()).then(|| IEnumFullIDList::from_raw(all))?;
+    let mut out = Vec::new();
+    loop {
+        let (mut one, mut n) = ([std::ptr::null_mut()], 0);
+        if all.Next(&mut one, Some(&mut n)).is_err() || n == 0 {
+            return Some(out);
+        }
+        let mut id = PWSTR::null();
+        if list.app_id_of(one[0], &mut id).is_ok() {
+            out.extend(take_string(id));
+        }
+        CoTaskMemFree(Some(one[0].cast()));
     }
 }
 
@@ -505,12 +670,12 @@ fn read_name(said: &str, name: Option<&str>) -> (String, u32) {
 
 /// A window you could switch to.
 #[derive(Default)]
-struct Open {
-    hwnd: isize,
-    title: String,
+pub(crate) struct Open {
+    pub(crate) hwnd: isize,
+    pub(crate) title: String,
     /// The app it says it belongs to, or its package's.
-    app: String,
-    path: String,
+    pub(crate) app: String,
+    pub(crate) path: String,
 }
 
 /// Is it one of this app's? `target`: the program behind the app's shortcut.
@@ -544,10 +709,48 @@ pub(crate) unsafe fn top_window() -> Option<HWND> {
     open_windows().iter().map(|w| HWND(w.hwnd as *mut _)).find(|h| !IsIconic(*h).as_bool())
 }
 
+/// The app a window says it belongs to, or its package's.
+unsafe fn app_of(h: HWND, pid: u32) -> String {
+    let mut app = SHGetPropertyStoreForWindow::<IPropertyStore>(h).and_then(|s| s.GetValue(&APP_ID)).map(|v| v.to_string()).unwrap_or_default();
+    if app.is_empty() {
+        if let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut id = [0u16; 300];
+            let mut len = id.len() as u32;
+            if GetApplicationUserModelId(p, &mut len, Some(PWSTR(id.as_mut_ptr()))).is_ok() && len > 0 {
+                app = String::from_utf16_lossy(&id[..len as usize - 1]);
+            }
+            let _ = CloseHandle(p);
+        }
+    }
+    app
+}
+
+/// Whose window that is, if it's an app's and not ours or the desktop.
+pub(crate) unsafe fn who(h: HWND) -> Option<Open> {
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    let mut class = [0u16; 32];
+    let n = GetClassNameW(h, &mut class).max(0) as usize;
+    if pid == std::process::id() || matches!(String::from_utf16_lossy(&class[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+        return None;
+    }
+    let mut title = [0u16; 200];
+    let n = GetWindowTextW(h, &mut title).max(0) as usize;
+    let path = crate::privacy::process_path(pid)?;
+    Some(Open { hwnd: h.0 as isize, title: String::from_utf16_lossy(&title[..n]), app: app_of(h, pid), path })
+}
+
 /// The windows Alt+Tab would show, in front first.
-unsafe fn open_windows() -> Vec<Open> {
+pub(crate) unsafe fn open_windows() -> Vec<Open> {
     unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
         let out = &mut *(out.0 as *mut Vec<Open>);
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        // Ours aren't listed. Nor asked for their names: as we close, the thread they're on waits
+        // for this one, and neither would ever go on.
+        if pid == std::process::id() {
+            return true.into();
+        }
         let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32);
         let owned = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
         let mut cloaked = 0u32;
@@ -558,19 +761,7 @@ unsafe fn open_windows() -> Vec<Open> {
         if !IsWindowVisible(h).as_bool() || cloaked != 0 || !listed || n == 0 {
             return true.into();
         }
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        let mut app = SHGetPropertyStoreForWindow::<IPropertyStore>(h).and_then(|s| s.GetValue(&APP_ID)).map(|v| v.to_string()).unwrap_or_default();
-        if app.is_empty() {
-            if let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                let mut id = [0u16; 300];
-                let mut len = id.len() as u32;
-                if GetApplicationUserModelId(p, &mut len, Some(PWSTR(id.as_mut_ptr()))).is_ok() && len > 0 {
-                    app = String::from_utf16_lossy(&id[..len as usize - 1]);
-                }
-                let _ = CloseHandle(p);
-            }
-        }
+        let app = app_of(h, pid);
         out.push(Open { hwnd: h.0 as isize, title: String::from_utf16_lossy(&title[..n]), app, path: crate::privacy::process_path(pid).unwrap_or_default() });
         true.into()
     }

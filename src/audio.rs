@@ -428,3 +428,24 @@ unsafe fn set_default_device(id: &str) {
     // Release the reference `query` added.
     let _ = windows::core::IUnknown::from_raw(raw);
 }
+/// Is anything to be heard on this PC right now?
+pub(crate) unsafe fn sounding() -> bool {
+    use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+    let Ok(all) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return false };
+    let level = || all.GetDefaultAudioEndpoint(eRender, eMultimedia)?.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None)?.GetPeakValue();
+    level().is_ok_and(|l| l > 0.0005)
+}
+
+impl crate::App {
+    /// What's open now needs this much of it, and nothing more.
+    pub(crate) unsafe fn needs_sound(&mut self, open: crate::rest::Open) {
+        if open.page == Some(crate::Page::Controls) {
+            self.brightness.ask();
+        }
+    }
+
+    /// The Music page has been away for a while: its laid-out lyrics, some 10 KB a row.
+    pub(crate) unsafe fn rest_sound(&mut self) {
+        self.lyric_layouts.take();
+    }
+}

@@ -33,35 +33,40 @@ impl App {
 
         // ---- Sliders: side by side, or stacked on the narrow side card.
         let side = self.prefs.edge.sideways();
-        let pill_w = if side { w_box } else { (w_box - 16.0) / 2.0 };
+        let gap = if self.staged() { head::GAP } else { 16.0 };
+        let pill_w = if side { w_box } else { (w_box - gap) / 2.0 };
         let (top, bottom) = (14.0, 58.0);
         self.stagger(t, 0);
         let vol = rect(at(0.0), y(top), at(pill_w), y(bottom));
         let (vol_fill, vol_icon) = if self.sound.muted { (0x8E8E93, Icon::Mute) } else { (0xFFFFFF, Icon::Speaker) };
-        self.draw_pill(t, brush, vol, self.sound.volume, vol_fill, vol_icon, "Volume", alpha);
-        hits.push((vol, Action::Volume { x0: vol.left, x1: vol.right, vertical: false }));
         let vol_text = if self.sound.muted { "Muted".to_string() } else { format!("{}%", (self.sound.volume * 100.0).round() as u32) };
-        set(0x98989F, 1.0);
+        // The new look has the numbers in the sliders, and the rest that much higher.
+        let new = self.fancy();
+        self.draw_pill(t, brush, vol, self.sound.volume, vol_fill, vol_icon, "Volume", if new { &vol_text } else { "" }, alpha);
+        hits.push((vol, Action::Volume { x0: vol.left, x1: vol.right, vertical: false }));
+        set(0x98989F, if new { 0.0 } else { 1.0 });
         self.gfx.text(t, &vol_text, &self.gfx.fonts.time, rect(at(8.0), y(61.0), at(pill_w), y(76.0)), brush);
 
-        let (bx, bdy) = if side { (0.0, 72.0) } else { (pill_w + 16.0, 0.0) }; // second slider
+        let less = if self.staged() { 28.0 - head::GAP } else if new { quick::SLIDER_LESS } else { 0.0 };
+        let (bx, bdy) = if side { (0.0, 72.0 - less) } else { (pill_w + gap, 0.0) }; // second slider
         let bri = rect(at(bx), y(top + bdy), at(w_box), y(bottom + bdy));
         let bri_text = rect(at(bx + 8.0), y(61.0 + bdy), at(w_box), y(76.0 + bdy));
         self.stagger(t, 1);
         if self.bright_supported {
-            self.draw_pill(t, brush, bri, self.level(Hud::Brightness), BRIGHT_YELLOW, Icon::Sun, "Brightness", alpha);
-            hits.push((bri, Action::Brightness { x0: bri.left, x1: bri.right, vertical: false }));
-            set(0x98989F, 1.0);
             let text = self.bright.map_or("…".to_string(), |b| format!("{b}%"));
+            self.draw_pill(t, brush, bri, self.level(Hud::Brightness), BRIGHT_YELLOW, Icon::Sun, "Brightness", if new { &text } else { "" }, alpha);
+            hits.push((bri, Action::Brightness { x0: bri.left, x1: bri.right, vertical: false }));
+            set(0x98989F, if new { 0.0 } else { 1.0 });
             self.gfx.text(t, &text, &self.gfx.fonts.time, bri_text, brush);
         } else {
-            self.draw_pill(t, brush, bri, 0.0, BRIGHT_YELLOW, Icon::Sun, "Brightness", alpha * 0.4);
-            set(0x6E6E73, 1.0);
+            self.draw_pill(t, brush, bri, 0.0, BRIGHT_YELLOW, Icon::Sun, "Brightness", if new { "Not on this display" } else { "" }, alpha * 0.4);
+            set(0x6E6E73, if new { 0.0 } else { 1.0 });
             self.gfx.text(t, "Not adjustable on this display", &self.gfx.fonts.time, bri_text, brush);
         }
 
         // ---- Output / Input pickers and mute (stacked on the side card, mute beside Input)
-        let (row_top, row_bottom) = if side { (158.0, 194.0) } else { (86.0, 122.0) };
+        let up = if side { 2.0 * less } else { less };
+        let (row_top, row_bottom) = if side { (158.0 - up, 194.0 - up) } else { (86.0 - up, 122.0 - up) };
         self.stagger(t, 2);
         let mut picker = |x: f32, dy: f32, picker_w: f32, input: bool, name: String| {
             let (row_top, row_bottom) = (row_top + dy, row_bottom + dy);
@@ -74,7 +79,13 @@ impl App {
             set(0xFFFFFF, 1.0);
             self.gfx.icon(t, icon, at(x + 20.0), y((row_top + row_bottom) / 2.0), y(15.0), brush);
             set(0x6E6E73, 1.0);
-            self.gfx.text(t, if input { "INPUT" } else { "OUTPUT" }, &self.gfx.fonts.kind, rect(at(x + 36.0), y(row_top + 3.0), at(x + picker_w - 28.0), y(row_top + 16.0)), brush);
+            let (what, font) = match (input, new) {
+                (true, true) => ("Input", &self.gfx.fonts.time),
+                (false, true) => ("Output", &self.gfx.fonts.time),
+                (true, _) => ("INPUT", &self.gfx.fonts.kind),
+                _ => ("OUTPUT", &self.gfx.fonts.kind),
+            };
+            self.gfx.text(t, what, font, rect(at(x + 36.0), y(row_top + 3.0), at(x + picker_w - 28.0), y(row_top + 16.0)), brush);
             set(0xFFFFFF, 1.0);
             self.gfx.text(t, &name, &self.gfx.fonts.bubble_text, rect(at(x + 36.0), y(row_top + 14.0), at(x + picker_w - 28.0), y(row_bottom - 3.0)), brush);
             set(0x98989F, 1.0);
@@ -85,8 +96,10 @@ impl App {
             picker(0.0, 0.0, w_box, false, self.sound.output_name());
             picker(0.0, 44.0, w_box - 46.0, true, self.sound.input_name());
         } else {
-            picker(0.0, 0.0, 230.0, false, self.sound.output_name());
-            picker(238.0, 0.0, 230.0, true, self.sound.input_name());
+            // Up to the round button at the end.
+            let each = if self.staged() { (w_box - 36.0 - 2.0 * head::GAP) / 2.0 } else { 230.0 };
+            picker(0.0, 0.0, each, false, self.sound.output_name());
+            picker(each + 8.0, 0.0, each, true, self.sound.input_name());
         }
         let row_bottom = if side { row_bottom + 44.0 } else { row_bottom };
 
@@ -107,14 +120,15 @@ impl App {
             let list_top = row_bottom + 8.0;
             set(0x111113, 1.0);
             let panel = rect(at(0.0), y(list_top), at(w_box), y(list_top + list_h));
-            t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: panel, radiusX: y(14.0), radiusY: y(14.0) }, brush);
+            let round = if new { head::TILE } else { 14.0 };
+            t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: panel, radiusX: y(round), radiusY: y(round) }, brush);
             if devices.is_empty() {
                 set(0x6E6E73, 1.0);
                 let none = if input { "No microphones found" } else { "No output devices found" };
                 self.gfx.text(t, none, &self.gfx.fonts.bubble_text, rect(at(16.0), y(list_top + 6.0), at(w_box), y(list_top + 40.0)), brush);
             }
             for (i, device) in devices.iter().enumerate() {
-                self.stagger(t, 4 + i);
+                self.stagger(t, look::LISTED + i);
                 let row_y = list_top + 6.0 + i as f32 * 34.0;
                 let r = rect(at(6.0), y(row_y), at(w_box - 6.0), y(row_y + 34.0));
                 let action = Action::Device { id: device.id.clone(), input };
@@ -152,6 +166,10 @@ impl App {
         alpha: f32,
         big: bool,
     ) {
+        // A new song's comes up to its size.
+        let new = (self.song_in.value / 100.0).clamp(0.0, 1.0);
+        let less = size * 0.22 * (1.0 - new);
+        let (x, y, size, alpha) = (x + less / 2.0, y + less / 2.0, size - less, alpha * (0.25 + 0.75 * new));
         let image = session
             .art
             .as_ref()
@@ -181,6 +199,7 @@ impl App {
         let count = pages.len();
         let mut hits = Vec::new();
 
+        self.note_list((self.layouts_open, self.usage.open, self.picker, self.net_list, self.mixer, self.cal.is_some(), self.lyrics_tall));
         if self.in_settings {
             hits.extend(self.draw_settings(t, brush, alpha));
         }
@@ -211,8 +230,10 @@ impl App {
                 alpha *= fade;
             }
             self.set_leaving(i != self.page);
+            let down = self.page_down(*page) * s;
+            base = Matrix3x2::translation(0.0, down) * base;
             t.SetTransform(&base);
-            self.set_base(base);
+            self.set_base(base, down);
             let page_hits = if self.side_strip() {
                 self.draw_strip_page(*page, t, brush, alpha)
             } else { match page {
@@ -221,18 +242,35 @@ impl App {
                 Page::Home => self.draw_idle_open(t, brush, alpha),
                 Page::Music => self.draw_music(t, brush, alpha),
                 Page::Shelf => self.draw_shelf(t, brush, alpha),
+                Page::Controls if self.mirror.is_some() && self.staged() => self.draw_mirror(t, brush, alpha),
                 Page::Controls => self.draw_controls(t, brush, alpha),
                 Page::Network => self.draw_network(t, brush, alpha),
                 Page::System => self.draw_system(t, brush, alpha),
-                Page::Claude => self.draw_claude(t, brush, alpha),
+                Page::Claude if self.ai_together() => self.draw_ai(t, brush, alpha),
+                Page::Claude => self.draw_limits(ai::Who::Claude, t, brush, alpha),
+                Page::Codex => self.draw_limits(ai::Who::Codex, t, brush, alpha),
+                Page::Copilot => self.draw_limits(ai::Who::Copilot, t, brush, alpha),
+                Page::Antigravity => self.draw_limits(ai::Who::Antigravity, t, brush, alpha),
                 Page::Clipboard => self.draw_clips(t, brush, alpha),
+                Page::Timer => self.draw_timer(t, brush, alpha),
+                Page::Todo => self.draw_todo(t, brush, alpha),
             } };
             if ring_offset(i, pos, count).abs() < 0.001 {
-                hits.extend(page_hits); // only the settled page is clickable
+                // Only the settled page is clickable.
+                hits.extend(page_hits.into_iter().map(|(r, a)| (rect(r.left, r.top + down, r.right, r.bottom + down), a)));
             }
         }
         self.set_leaving(false);
         t.SetTransform(&self.view);
+        self.set_base(self.view, 0.0);
+        if self.staged() && !self.in_settings {
+            self.draw_head(t, brush, alpha, &pages, &mut hits);
+            hits.extend(self.draw_pop_open(t, brush, alpha));
+            if alpha > 0.9 && self.hovered {
+                self.hits = hits;
+            }
+            return;
+        }
         if self.side_strip() {
             self.draw_strip_chrome(t, brush, alpha, count, pos, &mut hits);
             if alpha > 0.9 && self.hovered {
@@ -543,8 +581,8 @@ impl App {
         self.brush.SetColor(&rgb(0x1C1C1E, 1.0));
         self.brush.SetOpacity(alpha);
         t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(x, y, x + size, y + size), radiusX: radius, radiusY: radius }, brush);
-        if let Some(image) = self.shelf_art.get(path) {
-            gfx::rounded_image(t, image, x, y, size, radius, alpha);
+        if let Some(image) = self.shelf_art.get(path).and_then(|p| self.image(t, p, p.size)) {
+            gfx::rounded_image(t, &image, x, y, size, radius, alpha);
         } else if size > 24.0 * self.dpi_scale {
             let ext = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
             self.brush.SetColor(&rgb(0x98989F, 1.0));
@@ -590,8 +628,14 @@ impl App {
 
         let n = self.shelf.len();
         set(0x6E6E73, 1.0);
-        let title = if n == 1 { "SHELF · 1 FILE".to_string() } else { format!("SHELF · {n} FILES") };
-        self.gfx.text(t, &title, &self.gfx.fonts.kind, rect(at(0.0), y(12.0), at(300.0), y(30.0)), brush);
+        if self.fancy() {
+            set(0xFFFFFF, 1.0);
+            let title = if n == 1 { "1 file".to_string() } else { format!("{n} files") };
+            self.gfx.text(t, &title, &self.gfx.fonts.pill, rect(at(0.0), y(12.0), at(300.0), y(30.0)), brush);
+        } else {
+            let title = if n == 1 { "SHELF · 1 FILE".to_string() } else { format!("SHELF · {n} FILES") };
+            self.gfx.text(t, &title, &self.gfx.fonts.kind, rect(at(0.0), y(12.0), at(300.0), y(30.0)), brush);
+        }
         let clear = Action::ShelfClear;
         set(look::mix(0x98989F, 0xFFFFFF, self.hot(&clear)), 1.0);
         self.gfx.text(t, "Clear all", &self.gfx.fonts.time_right, rect(at(w_box - 90.0), y(12.0), at(w_box), y(30.0)), brush);
@@ -705,14 +749,21 @@ impl App {
             }
             return Vec::new();
         }
-        let col_w = w_box / 4.0;
+        let tiles = self.fancy();
+        let (col_w, gap) = if tiles { ((w_box - 3.0 * head::GAP) / 4.0, head::GAP) } else { (w_box / 4.0, 0.0) };
         let (r, width) = (25.0, 5.0);
         for (i, (label, colour, value, detail)) in columns.iter().enumerate() {
-            let x = col_w * (i as f32 + 0.5);
+            let x = (col_w + gap) * i as f32 + col_w / 2.0;
             let y = |v: f32| v * s;
             self.stagger(t, i);
             let value = &value.map(|v| self.fx_fill(look::fx_id(("sys", i)), v));
-            let hot = self.over(("ring", i), &rect(at(x - col_w / 2.0), y(10.0), at(x + col_w / 2.0), y(110.0)));
+            let all = rect(at(x - col_w / 2.0), y(8.0), at(x + col_w / 2.0), y(116.0));
+            let hot = self.over(("ring", i), &all);
+            if tiles {
+                self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+                self.brush.SetOpacity((0.06 + 0.05 * hot) * alpha);
+                t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: all, radiusX: y(head::TILE), radiusY: y(head::TILE) }, brush);
+            }
             let (r, width) = (r + 3.0 * hot, width + 2.0 * hot);
             self.brush.SetOpacity(alpha);
             self.brush.SetColor(&rgb(0x2C2C2E, 1.0));
@@ -727,9 +778,9 @@ impl App {
             self.brush.SetColor(&rgb(*colour, 1.0));
             self.gfx.text(t, label, &self.gfx.fonts.label_center, rect(at(x - col_w / 2.0), y(78.0), at(x + col_w / 2.0), y(92.0)), brush);
             self.brush.SetColor(&rgb(0x98989F, 1.0));
-            self.gfx.text(t, detail, &self.gfx.fonts.small_center, rect(at(x - col_w / 2.0 + 4.0), y(92.0), at(x + col_w / 2.0 - 4.0), y(107.0)), brush);
+            self.gfx.text(t, detail, &self.gfx.fonts.small_center, rect(at(x - col_w / 2.0 + 8.0), y(92.0), at(x + col_w / 2.0 - 8.0), y(107.0)), brush);
         }
-        Vec::new()
+        if tiles { self.draw_usage(t, brush, 116.0 + head::GAP, alpha) } else { Vec::new() }
     }
 
     /// Slide to another page (wraps around), resizing the card to fit it.
@@ -754,10 +805,15 @@ impl App {
         }
         let step = dir.unwrap_or_else(|| ring_offset(page, self.page_pos.target, count).round() as i32);
         self.page = page;
+        self.key_at = None;
+        if self.focus.is_some_and(|f| f != field::Focus::Card) {
+            self.focus = Some(field::Focus::Card); // its box is on the page that's left
+        }
         self.picker = None;
         self.net_list = None;
         (self.cal, self.cal_day) = (None, None);
         self.mixer = false;
+        (self.mirror, self.layouts_open) = (None, false);
         self.clip_done = false;
         self.close_password();
         self.update_stats_wanted();

@@ -47,7 +47,7 @@ pub(crate) fn shift_day(mut year: i32, mut month: i32, day: i32, by: i32) -> (i3
 }
 
 /// Days from 1 January of year 1 to a date.
-fn day_number(year: i32, month: i32, day: i32) -> i32 {
+pub(crate) fn day_number(year: i32, month: i32, day: i32) -> i32 {
     let y = year - 1;
     y * 365 + y / 4 - y / 100 + y / 400 + (1..month).map(|m| days_in(year, m)).sum::<i32>() + day
 }

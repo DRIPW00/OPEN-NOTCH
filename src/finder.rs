@@ -1,6 +1,6 @@
 //! Your files by name, for Start's search: Windows' own search index, asked through ADO, which
-//! is part of Windows. On a thread that lives while Start is open and only ever looks for the
-//! last thing typed.
+//! is part of Windows, by a copy of OpenNotch that ends as Start closes (helper.rs). On a thread that
+//! lives while Start is open and only ever looks for the last thing typed.
 
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -9,9 +9,9 @@ use windows::core::{w, Result, BSTR, GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use crate::helper::{self, Helper};
 use crate::pics::{Pic, Pics};
 
 const MOST: i32 = 6;
@@ -39,16 +39,14 @@ impl Finder {
         let _ = std::thread::Builder::new().name("files".into()).spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             {
-                let index = connect().ok();
-                let pics = Pics::new().ok();
+                // Not before something is typed: the first letter alone finds nothing yet.
+                let mut helper = Helper::default();
                 while let Ok(mut typed) = asked.recv() {
                     while let Ok(newer) = asked.try_recv() {
                         typed = newer;
                     }
-                    let mut files = index.as_ref().and_then(|i| look(i, &typed).ok()).unwrap_or_default();
-                    for f in &mut files {
-                        f.pic = pics.as_ref().and_then(|p| crate::apps::picture(p, &SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(&f.path), None).ok()?)).map(Arc::new);
-                    }
+                    let [files] = helper.ask('Q', &typed);
+                    let files = unpacked(&files).unwrap_or_default();
                     if let Ok(mut found) = ours.lock() {
                         *found = (typed, files);
                     }
@@ -68,6 +66,29 @@ impl Finder {
     pub(crate) fn found(&self, typed: &str) -> Vec<Found> {
         self.found.lock().ok().filter(|f| f.0 == typed).map(|f| f.1.clone()).unwrap_or_default()
     }
+}
+
+/// Windows' index, asked by the copy itself.
+pub(crate) struct Index(Option<IDispatch>);
+
+impl Index {
+    pub(crate) unsafe fn new() -> Index {
+        Index(connect().ok())
+    }
+
+    /// The files found for what's typed: name, path and picture of each.
+    pub(crate) unsafe fn answer(&self, typed: &str, pics: &Pics) -> Vec<u8> {
+        let files = self.0.as_ref().and_then(|i| look(i, typed).ok()).unwrap_or_default();
+        helper::joined(files.into_iter().flat_map(|f| {
+            let pic = crate::apps::picture_of(pics, &f.path);
+            [f.name.into(), f.path.into(), helper::packed(pic.as_ref())]
+        }))
+    }
+}
+
+fn unpacked(b: &[u8]) -> Option<Vec<Found>> {
+    let text = |t: &[u8]| String::from_utf8_lossy(t).into_owned();
+    Some(helper::parts(b)?.as_chunks().0.iter().map(|[name, path, pic]| Found { name: text(name), path: text(path), pic: helper::unpacked(pic.to_vec()) }).collect())
 }
 
 /// The question for the index: files whose names have words starting with each word typed,

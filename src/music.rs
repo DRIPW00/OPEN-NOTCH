@@ -89,6 +89,8 @@ impl App {
             self.notice = Some(notice);
             SetTimer(Some(self.hwnd), NOTICE_TIMER, NOTICE_MS, None);
         }
+        let song = |app: &App| app.current().map(|s| (s.title.clone(), s.artist.clone())).unwrap_or_default();
+        let was = song(self);
         let mut sessions = snapshot.sessions;
         for s in &mut sessions {
             self.place_song(s);
@@ -102,19 +104,11 @@ impl App {
         let ids: Vec<(&str, Status)> = self.sessions.iter().map(|s| (s.id.as_str(), s.status)).collect();
         self.selected = pick_source(self.selected.as_deref(), &ids, snapshot.system_current.as_deref());
 
-        // Upload album art for the shown session; forget art no longer needed.
-        let wanted = self.current().and_then(|s| s.art.clone());
-        self.art.retain(|key, _| wanted.as_ref().is_some_and(|a| a.key == *key));
-        if let Some(art) = wanted {
-            if !self.art.contains_key(&art.key) {
-                let t: ID2D1RenderTarget = self.target.clone().into();
-                if let (Ok(big), Ok(small)) = (
-                    gfx::bitmap(&t, &art.big, art.big_size),
-                    gfx::bitmap(&t, &art.small, art.small_size),
-                ) {
-                    self.art.insert(art.key, (big, small));
-                }
-            }
+        if self.fancy() && song(self) != was && !was.0.is_empty() {
+            self.song_was = was;
+            self.song_in = Spring::new(0.0);
+            self.song_in.set_target(100.0, spring::MOVE);
+            self.start_animation();
         }
 
 
@@ -157,6 +151,7 @@ impl App {
         let song = self.lyrics_song();
         if song != self.lyrics_asked {
             self.lyrics = None;
+            self.lyric_layouts.get_mut().clear();
             self.lyrics_asked = song.clone();
             (self.lyrics_len, self.lyrics_tries, self.lyrics_since) = (None, 0, Instant::now());
             self.resize_music();

@@ -2,16 +2,20 @@
 //! the options in Settings. Saved to a small text file (%APPDATA%\OpenNotch\settings.ini)
 //! so they survive restarts.
 
+use crate::ai::Who;
 use crate::edge::Edge;
 use crate::Page;
 
 /// Every page you can arrange (Home is always first and always on). Claude only while the
 /// feature is switched on (claude::ENABLED).
 const ALL: &[Page] = if crate::claude::ENABLED {
-    &[Page::Music, Page::Shelf, Page::Controls, Page::Network, Page::System, Page::Clipboard, Page::Claude]
+    &[Page::Music, Page::Shelf, Page::Controls, Page::Network, Page::System, Page::Clipboard, Page::Claude, Page::Timer, Page::Todo]
 } else {
-    &[Page::Music, Page::Shelf, Page::Controls, Page::Network, Page::System]
+    &[Page::Music, Page::Shelf, Page::Controls, Page::Network, Page::System, Page::Timer, Page::Todo]
 };
+
+/// These go where Claude's is, and with it.
+const BESIDE: [Page; 3] = [Page::Codex, Page::Copilot, Page::Antigravity];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prefs {
@@ -39,6 +43,12 @@ pub struct Prefs {
     pub music_full: bool,
     /// Settings > Motion > Look: the original interface instead of the new, animated one.
     pub classic: bool,
+    /// Settings > Appearance > Material: index into glass::MATERIALS.
+    pub material: usize,
+    /// Settings > Appearance > Shape: a pill floating clear of the edge instead of a notch.
+    pub pill: bool,
+    /// Settings > Appearance > Accent: index into ACCENTS.
+    pub accent: usize,
     /// Settings > General > Redesigned desktop: our own top bar, dock, Start and search.
     /// ("mac" in the file, from its first name.)
     pub redesigned: bool,
@@ -49,14 +59,32 @@ pub struct Prefs {
     pub dock_hides: bool,
     /// The apps pinned in Start, by ID; until you change them, those on the taskbar.
     pub pins: Option<Vec<String>>,
-    /// The dock follows Windhawk's taskbar mods.
-    pub windhawk: bool,
+    /// Apps you pinned to the dock, and took off it, by ID: beside those Windows' taskbar has.
+    pub dock: crate::dock::Pins,
+    /// Resting on a window's picture in the dock shows the window itself.
+    pub peeks: bool,
+    /// A middle click on an app in the dock closes it; without this it opens another.
+    pub middle_closes: bool,
     /// The waveform's style in the new look: 0 bars, 1 dots, 2 a line.
     pub eq: usize,
     /// Lyrics sooner (+) or later (-) than each player says, by its name, in tenths of a second.
     pub nudges: Vec<(String, i32)>,
     /// The same for single songs, by song_code.
     pub song_nudges: Vec<(String, i32)>,
+    /// Settings > Extras: the weather on Home, where, and currency rates in search. All off until
+    /// you turn them on: they ask the internet (online.rs).
+    pub weather: bool,
+    pub city: Option<crate::online::Place>,
+    pub rates: bool,
+    /// Settings > Extras: how long each app is used (usage.rs).
+    pub screen_time: bool,
+    /// Settings > Shortcuts: those switched off, by their place in shortcuts::SHORTCUTS.
+    pub keys_off: Vec<usize>,
+    /// Settings > AI: whose limits are shown, and whether all of them are on one tab.
+    pub ai: Vec<Who>,
+    pub ai_one: bool,
+    /// What the timer was set to last, s.
+    pub timer: u32,
     /// The screen edge the notch sits on.
     pub edge: Edge,
 }
@@ -81,6 +109,13 @@ const NUDGE_MAX: i32 = 30;
 pub const NUDGE_APP: &str = "Apple Music";
 /// The interface: the new animated one, or the original.
 pub const LOOKS: [&str; 2] = ["New", "Classic"];
+/// What the notch, the top bar's pieces and the dock look like.
+pub const SHAPES: [&str; 2] = ["Notch", "Pill"];
+/// Where the new look's colour comes from: the album's while music is loaded (else the page's
+/// own), the one picked in Windows, or always the page's own.
+pub const ACCENTS: [&str; 3] = ["Music", "Windows", "Pages"];
+pub const ACCENT_MUSIC: usize = 0;
+pub const ACCENT_WINDOWS: usize = 1;
 /// Waveform styles (click it on the Music page).
 pub const EQ_STYLES: usize = 3;
 /// What opens the notch: resting the pointer on it, clicking it, or either.
@@ -120,6 +155,8 @@ pub enum BarItem {
     Start,
     Search,
     Tray,
+    /// Notifications.
+    Bell,
     Lang,
     Battery,
     Clock,
@@ -129,18 +166,19 @@ pub enum BarItem {
 }
 
 /// (item, name in the file, label, note), as listed in Settings.
-pub const BAR_ITEMS: [(BarItem, &str, &str, &str); 8] = [
+pub const BAR_ITEMS: [(BarItem, &str, &str, &str); 9] = [
     (BarItem::App, "app", "App name", "The app you're in"),
     (BarItem::Start, "start", "Start button", "The Windows key opens it too"),
     (BarItem::Search, "search", "Search", "Windows key + S opens it too"),
     (BarItem::Tray, "tray", "Tray icons", "Every icon from Windows' own tray"),
+    (BarItem::Bell, "bell", "Notifications", "What's waiting in Windows' notification centre"),
     (BarItem::Lang, "lang", "Keyboard language", "Shows when you have more than one"),
     (BarItem::Battery, "battery", "Battery", "On laptops"),
     (BarItem::Clock, "clock", "Date and time", "The closed notch shows the time too"),
     (BarItem::Power, "power", "Power", "Lock, sleep, sign out, restart, shut down"),
 ];
 /// What the notch doesn't have already.
-const BAR_USUAL: [BarItem; 3] = [BarItem::App, BarItem::Tray, BarItem::Power];
+const BAR_USUAL: [BarItem; 4] = [BarItem::App, BarItem::Tray, BarItem::Bell, BarItem::Power];
 
 impl Prefs {
     /// Show something in the top bar, or stop.
@@ -154,7 +192,7 @@ impl Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, lyrics: false, music_full: true, classic: false, redesigned: false, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, pins: None, windhawk: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new() }
+        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, lyrics: false, music_full: true, classic: false, material: 0, pill: false, accent: ACCENT_MUSIC, redesigned: false, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, ai: vec![Who::Claude], ai_one: false, timer: 300 }
     }
 }
 
@@ -167,7 +205,12 @@ pub fn name(page: Page) -> &'static str {
         Page::Network => "Network",
         Page::System => "System",
         Page::Claude => "Claude",
+        Page::Codex => "Codex",
+        Page::Copilot => "Copilot",
+        Page::Antigravity => "Antigravity",
         Page::Clipboard => "Clipboard",
+        Page::Timer => "Timer",
+        Page::Todo => "To-do",
     }
 }
 
@@ -180,12 +223,17 @@ fn key(page: Page) -> &'static str {
         Page::Network => "network",
         Page::System => "system",
         Page::Claude => "claude",
+        Page::Codex => "codex",
+        Page::Copilot => "copilot",
+        Page::Antigravity => "antigravity",
         Page::Clipboard => "clipboard",
+        Page::Timer => "timer",
+        Page::Todo => "todo",
     }
 }
 
 fn from_key(text: &str) -> Option<Page> {
-    ALL.iter().copied().find(|p| key(*p) == text.trim())
+    ALL.iter().copied().chain(BESIDE).find(|p| key(*p) == text.trim())
 }
 
 fn path() -> Option<std::path::PathBuf> {
@@ -205,12 +253,12 @@ fn settings_in(base: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// Write a file all or nothing: a crash or a full disk leaves the one that was there.
-pub(crate) fn replace_file(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn replace_file(path: &std::path::Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let done = std::fs::File::create(&tmp)
-        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
+        .and_then(|mut f| f.write_all(text.as_ref()).and_then(|_| f.sync_all()))
         .and_then(|_| std::fs::rename(&tmp, path));
     if done.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -226,6 +274,11 @@ pub fn nudge_text(nudge: i32) -> String {
         n if n > 0 => format!("{by:.1} s sooner"),
         _ => format!("{by:.1} s later"),
     }
+}
+
+/// Apps by ID: "a|b".
+fn ids(v: &str) -> Vec<String> {
+    v.split('|').map(str::trim).filter(|id| !id.is_empty()).map(str::to_string).collect()
 }
 
 fn steps(list: &[(String, i32)], key: &str) -> i32 {
@@ -255,11 +308,12 @@ impl Prefs {
         let mut prefs = Prefs { order: Vec::new(), ..Prefs::default() };
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
-            let pages: Vec<Page> = v.split(',').filter_map(from_key).collect();
+            let last = from_key(v);
+            let pages: Vec<Page> = v.split(',').filter_map(from_key).filter(|p| !BESIDE.contains(p)).collect();
             match k.trim() {
                 "order" => prefs.order = pages,
                 "hidden" => prefs.hidden = pages,
-                "last" => prefs.last = pages.first().copied().unwrap_or(Page::Home),
+                "last" => prefs.last = last.or(pages.first().copied()).unwrap_or(Page::Home),
                 "always_show" => prefs.always_show = v.trim() == "1",
                 "speed" => prefs.speed = choice(v, SPEEDS.len(), 1),
                 "hover_ms" => {
@@ -284,17 +338,35 @@ impl Prefs {
                         prefs.nudge_song(song.trim(), by.trim().parse().unwrap_or(0));
                     }
                 }
-                "windhawk" => prefs.windhawk = v.trim() != "0",
+                "ai" => prefs.ai = crate::ai::ALL.iter().filter(|a| v.split(',').any(|k| k.trim() == a.1)).map(|a| a.0).collect(),
+                "ai_tabs" => prefs.ai_one = v.trim() == "one",
+                "timer" => prefs.timer = v.trim().parse().ok().filter(|s| (1..36_000).contains(s)).unwrap_or(300),
+                "weather" => prefs.weather = v.trim() == "1",
+                "city" => prefs.city = crate::online::Place::parse(v),
+                "rates" => prefs.rates = v.trim() == "1",
+                "screen_time" => prefs.screen_time = v.trim() == "1",
+                "keys_off" => prefs.keys_off = v.split(',').filter_map(|i| i.trim().parse().ok()).filter(|i| *i < crate::shortcuts::SHORTCUTS.len()).collect(),
+                "middle_closes" => prefs.middle_closes = v.trim() != "0",
                 "bar_hides" => prefs.bar_hides = v.trim() == "1",
                 "dock_hides" => prefs.dock_hides = v.trim() == "1",
                 "mac" => prefs.redesigned = v.trim() == "1",
                 "bar" => prefs.bar = BAR_ITEMS.iter().filter(|b| v.split(',').any(|k| k.trim() == b.1)).map(|b| b.0).collect(),
-                "pins" => prefs.pins = Some(v.split('|').map(str::trim).filter(|id| !id.is_empty()).map(str::to_string).collect()),
+                "pins" => prefs.pins = Some(ids(v)),
+                "dock_more" => prefs.dock.more = ids(v),
+                "dock_fewer" => prefs.dock.fewer = ids(v),
+                "peeks" => prefs.peeks = v.trim() != "0",
                 "eq" => prefs.eq = choice(v, EQ_STYLES, 0),
+                "material" => prefs.material = choice(v, crate::glass::MATERIALS.len(), 0),
+                "shape" => prefs.pill = v.trim() == "pill",
+                "accent" => prefs.accent = choice(v, ACCENTS.len(), ACCENT_MUSIC),
                 "look" => prefs.classic = v.trim() == "classic",
                 "edge" => prefs.edge = Edge::from_key(v).unwrap_or_default(),
                 _ => {}
             }
+        }
+        // From before there was a bell: it's there until you take it out.
+        if text.lines().any(|l| l.starts_with("bar=")) && !prefs.bar.is_empty() && !text.lines().any(|l| l.starts_with("material=")) {
+            prefs.bar.push(BarItem::Bell);
         }
         // Keep the order valid: no repeats, and any page missing from it goes at the end.
         let mut order: Vec<Page> = Vec::new();
@@ -333,13 +405,21 @@ impl Prefs {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = replace_file(&path, &self.text());
+        let _ = replace_file(&path, self.text());
     }
 
     fn text(&self) -> String {
         let list = |pages: &[Page]| pages.iter().map(|p| key(*p)).collect::<Vec<_>>().join(",");
         let bar = BAR_ITEMS.iter().filter(|b| self.bar.contains(&b.0)).map(|b| b.1).collect::<Vec<_>>().join(",");
-        let pins = self.pins.as_ref().map(|p| format!("pins={}\n", p.join("|"))).unwrap_or_default() + if self.windhawk { "" } else { "windhawk=0\n" };
+        let pins = self.pins.as_ref().map(|p| format!("pins={}\n", p.join("|"))).unwrap_or_default() + if self.middle_closes { "" } else { "middle_closes=0\n" };
+        let docked: String = [("dock_more", &self.dock.more), ("dock_fewer", &self.dock.fewer)].iter().filter(|d| !d.1.is_empty()).map(|d| format!("{}={}\n", d.0, d.1.join("|"))).collect();
+        let pins = pins + &if self.timer == 300 { String::new() } else { format!("timer={}\n", self.timer) };
+        let ai: Vec<&str> = crate::ai::ALL.iter().filter(|a| self.ai.contains(&a.0)).map(|a| a.1).collect();
+        let pins = pins + &if ai == ["claude"] { String::new() } else { format!("ai={}\n", ai.join(",")) } + if self.ai_one { "ai_tabs=one\n" } else { "" };
+        let pins = pins + &docked + if self.peeks { "" } else { "peeks=0\n" };
+        let pins = pins + &self.city.as_ref().map(|c| format!("city={}\n", c.text())).unwrap_or_default();
+        let off = self.keys_off.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+        let pins = pins + &if off.is_empty() { off } else { format!("keys_off={off}\n") };
         let songs = self.song_nudges.iter().map(|(song, by)| format!("{song}:{by}")).collect::<Vec<_>>().join("|");
         let pins = pins + &if songs.is_empty() { songs } else { format!("song_nudges={songs}\n") };
         let text = format!(
@@ -361,7 +441,8 @@ impl Prefs {
             self.redesigned as u8,
             self.eq
         );
-        text + &pins + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
+        let looks = format!("material={}\nshape={}\naccent={}\n", self.material, if self.pill { "pill" } else { "notch" }, self.accent);
+        text + &looks + &pins + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides"), (self.weather, "weather"), (self.rates, "rates"), (self.screen_time, "screen_time")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
     }
 
     /// Resting the pointer on the notch opens it (Hover or Both).

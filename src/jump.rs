@@ -1,21 +1,23 @@
 //! What an app offers in the dock's right-click menu: its own tasks ("New window") and the files
 //! opened with it lately. Recent files come from Windows' document lists; what the app put
 //! together itself from the file Windows keeps of it, whose layout isn't documented, so anything
-//! unexpected in it only means a shorter menu. Read on a thread that stays until the menu closes.
+//! unexpected in it only means a shorter menu. Read on a thread that stays until the menu closes; for
+//! Start by the copy that knows the apps (apps.rs), as Windows loads a lot for it.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
-use windows::core::{IUnknown, Interface, Result, GUID, HSTRING, PWSTR};
-use windows::Win32::Foundation::{E_FAIL, PROPERTYKEY};
+use windows::core::{IUnknown, Interface, Result, GUID, HSTRING, PCSTR, PCWSTR, PSTR, PWSTR};
+use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, PROPERTYKEY, WPARAM};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Ole::OleLoadFromStream;
 use windows::Win32::UI::Shell::Common::IObjectArray;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, CreatePopupMenu, DestroyIcon, DestroyMenu, GetMenuItemCount, GetMenuItemID, PostMessageW, ASFW_ANY, HMENU, SW_SHOWNORMAL};
 
+use crate::helper;
 use crate::pics::{Pic, Pics};
 
 /// Recent files, and tasks, at most.
@@ -27,6 +29,31 @@ const WAIT: Duration = Duration::from_millis(250);
 const LINK_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xF29F85E0_4FF9_1068_AB91_08002B27B3D9), pid: 2 };
 const SEPARATOR: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 6 };
 
+/// What Windows' own menu of an app does, by the names it goes by there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Verb {
+    Admin,
+    Folder,
+    Uninstall,
+}
+
+impl Verb {
+    pub(crate) const ALL: [(Verb, &str); 3] = [(Verb::Admin, "RunAs"), (Verb::Folder, "OpenFileLocation"), (Verb::Uninstall, "Uninstall")];
+}
+
+/// What there is to say about an app.
+#[derive(Clone, Default)]
+pub(crate) struct Found {
+    pub(crate) lines: Vec<Line>,
+    pub(crate) verbs: Vec<Verb>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Pick {
+    Line(usize),
+    Verb(Verb),
+}
+
 /// A line of the menu. `at`: which one to open; none for a heading.
 #[derive(Clone)]
 pub(crate) struct Line {
@@ -36,8 +63,10 @@ pub(crate) struct Line {
 }
 
 pub(crate) struct Jump {
-    open: Sender<usize>,
-    lines: Receiver<Vec<Line>>,
+    open: Sender<Pick>,
+    found: Receiver<Found>,
+    /// Nobody wants to know any more once it's dropped.
+    _wanted: Arc<()>,
 }
 
 enum Thing {
@@ -46,33 +75,156 @@ enum Thing {
 }
 
 impl Jump {
-    /// `id`: the app; `target`: its program, if it's a plain one.
-    pub(crate) fn start(id: &str, target: Option<String>) -> Jump {
-        let (open, chosen) = channel::<usize>();
-        let (found, lines) = channel();
-        let id = id.to_string();
+    /// `id`: the app; `target`: its program, if it's a plain one and known. `all`: also what
+    /// Windows can do with it. `tell` gets that message once it's found.
+    pub(crate) fn start(id: &str, target: Option<String>, all: bool, tell: Option<(HWND, u32)>) -> Jump {
+        let (open, chosen) = channel::<Pick>();
+        let (say, found) = channel();
+        let (id, _wanted) = (id.to_string(), Arc::new(()));
+        let wanted = Arc::downgrade(&_wanted);
+        let tell = tell.map(|(hwnd, msg)| (hwnd.0 as isize, msg));
         let _ = std::thread::Builder::new().name("jump".into()).spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             {
-                let (lines, things) = read(&id, target.as_deref());
-                let _ = found.send(lines);
+                let told = all.then(|| crate::apps::offers(&id, target.clone(), wanted)).flatten();
+                let mut here = told.is_none().then(|| Here::read(&id, target.clone(), all));
+                let found = told.or_else(|| Some(here.as_ref()?.found())).unwrap_or_default();
+                let lines = found.lines.clone();
+                let _ = say.send(found);
+                if let Some((hwnd, msg)) = tell {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(0), LPARAM(0));
+                }
                 // The menu closing without a choice ends this.
-                if let Some(thing) = chosen.recv().ok().and_then(|i| things.into_iter().nth(i)) {
-                    let _ = launch(&thing, &id, target.as_deref());
+                if let Ok(what) = chosen.recv() {
+                    // What only the copy has read, we need ourselves now: Windows asks and starts
+                    // things in front only for the program you clicked in.
+                    let here = here.take().unwrap_or_else(|| Here::read(&id, target, matches!(what, Pick::Verb(_))));
+                    match what {
+                        Pick::Line(i) => {
+                            let name = lines.iter().find(|l| l.at == Some(i)).map(|l| &l.name);
+                            if let Some(thing) = here.lines.iter().find(|l| l.at == Some(i) && Some(&l.name) == name).or_else(|| here.lines.iter().find(|l| l.at.is_some() && Some(&l.name) == name)).and_then(|l| here.things.get(l.at?)) {
+                                let _ = launch(thing, &id, here.target.as_deref());
+                            }
+                        }
+                        Pick::Verb(verb) => {
+                            if let Some(offers) = &here.offers {
+                                offers.go(verb);
+                            }
+                        }
+                    }
                 }
             }
             CoUninitialize();
         });
-        Jump { open, lines }
+        Jump { open, found, _wanted }
     }
 
     /// What there is to show. None in time: the menu does without.
-    pub(crate) fn lines(&self) -> Vec<Line> {
-        self.lines.recv_timeout(WAIT).unwrap_or_default()
+    pub(crate) fn wait(&self) -> Found {
+        self.found.recv_timeout(WAIT).unwrap_or_default()
     }
 
-    pub(crate) fn open(&self, i: usize) {
-        let _ = self.open.send(i);
+    /// The same without waiting: None until it's there.
+    pub(crate) fn ready(&self) -> Option<Found> {
+        self.found.try_recv().ok()
+    }
+
+    pub(crate) fn open(&self, what: Pick) {
+        // What starts may come to the front: the click was meant for it.
+        // SAFETY: a plain call; it's refused if the last click wasn't on us.
+        let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        let _ = self.open.send(what);
+    }
+}
+
+/// An app's lines with what they open, and Windows' menu of it, read by this program itself.
+struct Here {
+    target: Option<String>,
+    lines: Vec<Line>,
+    things: Vec<Thing>,
+    offers: Option<Offers>,
+}
+
+impl Here {
+    unsafe fn read(id: &str, target: Option<String>, all: bool) -> Here {
+        let app = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(format!("shell:AppsFolder\\{id}")), None).ok();
+        let target = target.or_else(|| crate::apps::real_path(id)).or_else(|| crate::apps::target_of(app.as_ref()?));
+        let (lines, things) = read(id, target.as_deref());
+        Here { lines, things, offers: app.filter(|_| all).and_then(|a| Offers::of(&a).ok()), target }
+    }
+
+    unsafe fn found(&self) -> Found {
+        Found { lines: self.lines.clone(), verbs: self.offers.as_ref().map(|o| o.verbs()).unwrap_or_default() }
+    }
+}
+
+/// In the copy: what there is to say about an app, as bytes.
+pub(crate) unsafe fn look(id: &str, target: Option<&str>) -> Vec<u8> {
+    packed(&Here::read(id, target.map(str::to_string), true).found())
+}
+
+/// The verbs as bits, then of each line which one it opens, its name and its picture.
+fn packed(found: &Found) -> Vec<u8> {
+    let verbs: u8 = Verb::ALL.iter().enumerate().filter(|(_, v)| found.verbs.contains(&v.0)).map(|(i, _)| 1 << i).sum();
+    let line = |l: &Line| [l.at.map(|at| at.to_string()).unwrap_or_default().into(), l.name.clone().into(), helper::packed(l.pic.as_deref())];
+    helper::joined([vec![verbs]].into_iter().chain(found.lines.iter().flat_map(line)))
+}
+
+pub(crate) fn nothing() -> Vec<u8> {
+    packed(&Found::default())
+}
+
+/// None: that's no answer.
+pub(crate) fn unpacked(b: &[u8]) -> Option<Found> {
+    let parts = helper::parts(b)?;
+    let ([verbs], lines) = parts.split_first()? else { return None };
+    let text = |t: &[u8]| String::from_utf8_lossy(t).into_owned();
+    let line = |l: &[&[u8]; 3]| Line { at: text(l[0]).parse().ok(), name: text(l[1]), pic: helper::unpacked(l[2].to_vec()) };
+    Some(Found { verbs: Verb::ALL.iter().enumerate().filter(|(i, _)| verbs & 1 << i != 0).map(|(_, v)| v.0).collect(), lines: lines.as_chunks().0.iter().map(line).collect() })
+}
+
+/// Windows' own menu of an app, never shown: only asked what's in it, and to do it.
+struct Offers {
+    menu: IContextMenu,
+    popup: HMENU,
+}
+
+impl Drop for Offers {
+    fn drop(&mut self) {
+        // SAFETY: made by us, once.
+        let _ = unsafe { DestroyMenu(self.popup) };
+    }
+}
+
+impl Offers {
+    unsafe fn of(app: &IShellItem) -> Result<Offers> {
+        let menu: IContextMenu = app.BindToHandler(None, &BHID_SFUIObject)?;
+        let offers = Offers { menu, popup: CreatePopupMenu()? };
+        offers.menu.QueryContextMenu(offers.popup, 0, 1, 0x7FFF, CMF_NORMAL).ok()?;
+        Ok(offers)
+    }
+
+    unsafe fn verbs(&self) -> Vec<Verb> {
+        let names: Vec<String> = (0..GetMenuItemCount(Some(self.popup))).map(|i| GetMenuItemID(self.popup, i)).filter(|id| (1..0x7FFF).contains(id)).filter_map(|id| {
+            let mut name = [0u16; 128];
+            self.menu.GetCommandString(id as usize - 1, GCS_VERBW, None, PSTR(name.as_mut_ptr().cast()), name.len() as u32).ok()?;
+            Some(String::from_utf16_lossy(&name[..name.iter().position(|c| *c == 0)?]))
+        }).collect();
+        Verb::ALL.iter().filter(|v| names.iter().any(|n| n.eq_ignore_ascii_case(v.1))).map(|v| v.0).collect()
+    }
+
+    unsafe fn go(&self, verb: Verb) {
+        let name = Verb::ALL.iter().find(|v| v.0 == verb).map_or("", |v| v.1);
+        let (plain, wide) = (std::ffi::CString::new(name).unwrap_or_default(), HSTRING::from(name));
+        let how = CMINVOKECOMMANDINFOEX {
+            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            fMask: SEE_MASK_UNICODE | SEE_MASK_NOASYNC, // this thread ends right after
+            lpVerb: PCSTR(plain.as_ptr().cast()),
+            lpVerbW: PCWSTR(wide.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let _ = self.menu.InvokeCommand((&raw const how).cast());
     }
 }
 
@@ -186,7 +338,7 @@ impl List {
         let mut from = [0u16; 512];
         let mut index = 0;
         let mut icon = Default::default();
-        let pic = (link.GetIconLocation(&mut from, &mut index).is_ok() && from[0] != 0 && SHDefExtractIconW(windows::core::PCWSTR(from.as_ptr()), index, 0, Some(&mut icon), None, 32).is_ok())
+        let pic = (link.GetIconLocation(&mut from, &mut index).is_ok() && from[0] != 0 && SHDefExtractIconW(windows::core::PCWSTR(from.as_ptr()), index, 0, Some(&mut icon), None, crate::apps::pic_px() as u32).is_ok())
             .then(|| self.pics.as_ref()?.icon(icon))
             .flatten()
             .map(Arc::new);
@@ -207,7 +359,7 @@ impl List {
         let found: IObjectArray = list.GetList(if recent { ADLT_RECENT } else { ADLT_FREQUENT }, FILES as u32)?;
         let n = found.GetCount()?;
         if n > 0 {
-            self.head(if recent { "RECENT" } else { "FREQUENT" });
+            self.head(if recent { "Recent" } else { "Frequent" });
         }
         for i in 0..n {
             if let Ok(item) = found.GetAt::<IShellItem>(i) {
@@ -267,11 +419,11 @@ unsafe fn read_own(list: &mut List, id: &str, own: &[u8]) -> Option<()> {
                 (0, 0)
             }
             Part::Own(name, n) => {
-                list.head(&resolved(&name).unwrap_or(name).to_uppercase());
+                list.head(&resolved(&name).unwrap_or(name));
                 (n, FILES)
             }
             Part::Tasks(n) => {
-                list.head("TASKS");
+                list.head("Tasks");
                 (n, TASKS)
             }
         };

@@ -3,7 +3,7 @@
 use super::*;
 
 /// Shown over a full-screen app, the notch takes this long to shrink back before it goes.
-const PEEK_END_MS: u32 = 260;
+pub(crate) const PEEK_END_MS: u32 = 260;
 
 impl App {
     /// Is a full-screen or maximised app in front, on the notch's monitor? If that changed,
@@ -19,19 +19,23 @@ impl App {
             self.close_card();
             self.hide_hud();
             self.set_bar_mode(false);
-            let _ = ShowWindow(self.shadow_hwnd, SW_HIDE);
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            glass::show_window(self.shadow_hwnd, SW_HIDE);
+            glass::show_window(self.hwnd, SW_HIDE);
             self.show_bar(false);
             self.free_surfaces();
         } else {
             let _ = self.resize_surface(); // fails only if Windows is out of memory
             self.position_window(); // the edge may have changed meanwhile (tray menu)
-            let _ = ShowWindow(self.shadow_hwnd, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            self.come_in();
+            let _ = self.render(); // first, or the picture from before shows
+            glass::show_window(self.shadow_hwnd, SW_SHOWNOACTIVATE);
+            glass::show_window(self.hwnd, SW_SHOWNOACTIVATE);
             stay_on_top(self.hwnd);
             self.show_bar(true);
             self.redraw();
+            self.low_devices();
         }
+        self.update_banner();
     }
 
     /// A full-screen app is in front, even if we're showing something over it for a moment.
@@ -45,12 +49,14 @@ impl App {
             (self.fullscreen, self.peeking) = (false, true);
             let _ = self.resize_surface();
             self.position_window();
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            self.come_in();
+            let _ = self.render();
+            glass::show_window(self.hwnd, SW_SHOWNOACTIVATE);
             stay_on_top(self.hwnd);
         } else if !on && self.peeking {
             (self.fullscreen, self.peeking) = (true, false);
             self.close_card();
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            glass::show_window(self.hwnd, SW_HIDE);
             self.free_surfaces();
         }
     }
@@ -76,7 +82,7 @@ impl App {
         self.redraw_desk();
         if let Some(desk) = &self.desk {
             for part in [&desk.sheet, &desk.dock.sheet] {
-                let _ = ShowWindow(part.hwnd, SW_SHOWNOACTIVATE);
+                glass::show_window(part.hwnd, SW_SHOWNOACTIVATE);
             }
         }
         stay_on_top(self.hwnd);
@@ -102,7 +108,7 @@ impl App {
         self.peek(false);
         if let Some(desk) = &mut self.desk {
             for part in [&desk.sheet, &desk.dock.sheet] {
-                let _ = ShowWindow(part.hwnd, SW_HIDE);
+                glass::show_window(part.hwnd, SW_HIDE);
             }
             // Ready for when they're back for good.
             (desk.hiding, desk.dock.hiding) = (sheet::Hiding::new(), sheet::Hiding::new());
@@ -125,6 +131,14 @@ impl App {
     }
 
     pub(crate) unsafe fn check_covered(&mut self) {
+        if self.grab.is_some() {
+            return; // that's ours, over all of the screen
+        }
+        // Windows' Start: ours is taking its place, or it's open over a game. As it closes, the
+        // window from before has the keyboard for a moment: ours hasn't been left for that.
+        if self.theirs.is_some() || self.desk.is_some() && winstart::which(GetForegroundWindow()).is_some() {
+            return;
+        }
         if let Some(menu) = &self.menu {
             // Our own menu is in front, so nothing has changed behind it; anything else closes it.
             if menu.left_for(GetForegroundWindow()) {
@@ -137,6 +151,12 @@ impl App {
                 self.close_start(false);
             }
             return;
+        }
+        if self.peeking && GetForegroundWindow() == self.hwnd {
+            return; // you're typing in the notch, over a film that's still there
+        }
+        if window::overlay().is_some() {
+            return; // what's under it is as it was
         }
         let cover = app_covers_screen(self.hwnd);
         let full = cover == Cover::FullScreen && !self.prefs.always_show;
@@ -208,8 +228,11 @@ impl App {
     pub(crate) fn update_key_catcher(&self) {
         let game = self.covered_whole() && self.game;
         keys::attach(!game); // no keyboard hook at all in a game
-        keys::take_start(self.desk.is_some());
+        keys::take_start(self.desk.is_some(), self.prefs.bar.contains(&settings::BarItem::Bell), self.shortcuts_on());
         keys::set_active(self.prefs.replace_flyouts && !game);
+        if let Some(desk) = &self.desk {
+            desk.theirs.stand_in(!game);
+        }
     }
 
     /// A volume key, caught before Windows saw it: change the volume ourselves (Windows' 2%
@@ -239,14 +262,23 @@ impl App {
         if self.hovered {
             return; // the open card already shows it
         }
-        if matches!(kind, Hud::Volume | Hud::Brightness) {
+        // A notification stays, but for the sliders.
+        let slider = matches!(kind, Hud::Volume | Hud::Brightness);
+        if self.popping() && !slider && kind != Hud::Toast {
+            return;
+        }
+        if slider {
             self.peek(true);
         }
         self.hud = Some(kind);
         self.hud_kind = kind;
         self.hud_mix.set_target(1.0, self.coming());
         let ms = if matches!(kind, Hud::Track | Hud::Claude) { TRACK_HUD_MS } else { HUD_MS };
-        SetTimer(Some(self.hwnd), HUD_TIMER, ms, None);
+        if kind == Hud::Toast {
+            let _ = KillTimer(Some(self.hwnd), HUD_TIMER); // toast.rs says when it goes
+        } else {
+            SetTimer(Some(self.hwnd), HUD_TIMER, ms, None);
+        }
         self.set_expanded(false);
     }
 
@@ -255,7 +287,10 @@ impl App {
         if self.hud.take().is_some() {
             self.hud_mix.set_target(0.0, self.going());
             self.set_expanded(self.hovered);
-            if self.peeking {
+            if self.popping() && !self.hovered && !self.fullscreen {
+                return self.show_hud(Hud::Toast); // the slider was only in front of it
+            }
+            if self.peeking && self.up_next().is_none() {
                 SetTimer(Some(self.hwnd), HUD_TIMER, PEEK_END_MS, None); // once it has shrunk back
             }
         } else if self.over_full.is_some() {
@@ -280,6 +315,12 @@ impl App {
         }
         self.show_hud(Hud::Note);
         self.redraw();
+    }
+
+    /// ...in answer to what you just did: also over a film.
+    pub(crate) unsafe fn show_reply(&mut self, icon: Icon, colour: u32, text: String, short: &str) {
+        self.peek(true);
+        self.show_note(icon, colour, text, short);
     }
 
     /// The notch just closed: show a pop-up that came while it was open, if it's still recent.
@@ -332,6 +373,27 @@ impl App {
             self.show_hud(Hud::Brightness);
         }
         self.redraw();
+    }
+}
+
+impl App {
+    /// A headphone, mouse or controller is running low: say so once at 20% and once at 10%.
+    pub(crate) unsafe fn low_devices(&mut self) {
+        if self.fullscreen || !self.fancy() {
+            return; // it waits; Classic has no such pop-up
+        }
+        let low: Vec<(u64, String, u8)> = self.bt_state.devices.iter().filter(|d| d.connected).filter_map(|d| Some((d.address, d.name.clone(), d.battery?))).collect();
+        for (address, name, level) in low {
+            let mark = [10, 20].into_iter().find(|m| level <= *m);
+            match (mark, self.told_low.get(&address)) {
+                (None, _) => drop(self.told_low.remove(&address)),
+                (Some(mark), Some(told)) if *told <= mark => {}
+                (Some(mark), _) => {
+                    self.told_low.insert(address, mark);
+                    self.show_note(Icon::Bolt, DAY_RED, format!("{name} · {level}%"), &format!("{level}%"));
+                }
+            }
+        }
     }
 }
 

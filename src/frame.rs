@@ -4,6 +4,7 @@
 
 use super::*;
 use super::window::with_app;
+use std::cell::LazyCell;
 
 /// Above this refresh rate every second refresh still looks smooth, if that's needed.
 const FAST_HZ: f32 = 120.0;
@@ -114,6 +115,45 @@ pub(crate) unsafe fn monitor_refresh_hz(monitor: HMONITOR) -> Option<f32> {
     // 0 and 1 mean "hardware default"; treat anything implausible as unknown.
     let hz = mode.dmDisplayFrequency;
     (hz >= 20).then_some(hz as f32)
+}
+
+/// Made as it's first used.
+pub(crate) type Made<T> = LazyCell<T, Box<dyn FnOnce() -> T>>;
+
+/// Direct2D, its surface and its brush. Direct2D keeps what it needed for the largest thing it
+/// drew until all that came from its factory is gone: some 6 MB after the card. So they're made as
+/// one of them is first used, and go together, with the fonts and icons (`App::drop_drawing`).
+#[derive(Clone)]
+struct Kit {
+    factory: ID2D1Factory,
+    target: ID2D1DCRenderTarget,
+    brush: ID2D1SolidColorBrush,
+}
+
+thread_local! {
+    static KIT: RefCell<Option<Kit>> = const { RefCell::new(None) };
+}
+
+fn kit() -> Kit {
+    let make = || unsafe {
+        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let (target, brush) = create_render_target(&factory)?;
+        rest::drew();
+        Result::Ok(Kit { factory, target, brush })
+    };
+    KIT.with(|k| k.borrow_mut().get_or_insert_with(|| make().expect("Direct2D")).clone())
+}
+
+/// Is there anything to let go of?
+pub(crate) fn drawing_kept() -> bool {
+    KIT.with(|k| k.borrow().is_some())
+}
+
+/// All that's drawn with, none of it made yet; what there was is no longer kept here.
+pub(crate) fn drawing(scale: f32) -> (Made<ID2D1Factory>, Made<ID2D1DCRenderTarget>, Made<ID2D1SolidColorBrush>, Made<Gfx>) {
+    KIT.with(|k| k.borrow_mut().take());
+    let gfx = move || unsafe { Gfx::new(&kit().factory, scale) }.expect("DirectWrite");
+    (Made::new(Box::new(|| kit().factory)), Made::new(Box::new(|| kit().target)), Made::new(Box::new(|| kit().brush)), Made::new(Box::new(gfx)))
 }
 
 /// The Direct2D drawing surface. We draw on the CPU ("software"): for one small shape

@@ -13,9 +13,11 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Networking::WinHttp::*;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 /// The Claude feature. Off = no page, no closed-notch status, no pop-up, and no network requests
@@ -55,24 +57,34 @@ pub struct Usage {
 pub struct Monitor {
     usage: Arc<Mutex<Usage>>,
     fast: Arc<AtomicBool>,
+    /// Settings > AI.
+    on: Arc<AtomicBool>,
     wake: Sender<()>,
 }
 
 impl Monitor {
-    pub fn start(notify: HWND) -> Monitor {
+    pub fn start(notify: HWND, on: bool) -> Monitor {
+        let on = Arc::new(AtomicBool::new(on));
         let usage = Arc::new(Mutex::new(Usage::default()));
         let fast = Arc::new(AtomicBool::new(false));
         let (wake, wakeup) = channel();
-        let (u, f) = (usage.clone(), fast.clone());
+        let (u, f, o) = (usage.clone(), fast.clone(), on.clone());
         let notify = notify.0 as isize;
         if ENABLED {
-            let _ = std::thread::Builder::new().name("claude".into()).spawn(move || run(u, f, wakeup, notify));
+            let _ = std::thread::Builder::new().name("claude".into()).spawn(move || run(u, f, o, wakeup, notify));
         }
-        Monitor { usage, fast, wake }
+        Monitor { usage, fast, on, wake }
     }
 
     pub fn get(&self) -> Usage {
         self.usage.lock().map(|u| u.clone()).unwrap_or_default()
+    }
+
+    /// Switched off, nothing is asked.
+    pub fn set_on(&self, on: bool) {
+        if self.on.swap(on, Ordering::SeqCst) != on && on {
+            let _ = self.wake.send(());
+        }
     }
 
     /// Poll more often while the Claude page shows (and right away when it opens).
@@ -85,8 +97,6 @@ impl Monitor {
 
 /// Is this window the Claude desktop app (claude.exe)?
 pub fn is_claude_window(hwnd: HWND) -> bool {
-    use windows::core::PWSTR;
-    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     unsafe {
         let mut pid = 0;
@@ -114,7 +124,7 @@ fn creds_path() -> Option<PathBuf> {
     Some(Path::new(&std::env::var_os("USERPROFILE")?).join(".claude").join(".credentials.json"))
 }
 
-fn run(usage: Arc<Mutex<Usage>>, fast: Arc<AtomicBool>, wakeup: Receiver<()>, notify: isize) {
+fn run(usage: Arc<Mutex<Usage>>, fast: Arc<AtomicBool>, on: Arc<AtomicBool>, wakeup: Receiver<()>, notify: isize) {
     let Some(path) = creds_path() else { return };
     let mut account = Account { path, unsaved: None, used: None };
     let mut last: Option<Instant> = None;
@@ -125,7 +135,7 @@ fn run(usage: Arc<Mutex<Usage>>, fast: Arc<AtomicBool>, wakeup: Receiver<()>, no
     loop {
         let period = poll_every(fast.load(Ordering::SeqCst), strikes);
         // Opening the page again soon after a poll doesn't poll again (nor while backing off).
-        if due(last.map(|l| l.elapsed()), refused.as_ref().map(|r| *r == account.sign_in()), strikes) {
+        if on.load(Ordering::SeqCst) && due(last.map(|l| l.elapsed()), refused.as_ref().map(|r| *r == account.sign_in()), strikes) {
             let old = usage.lock().map(|u| u.clone()).unwrap_or_default();
             let (new, limited) = poll(&old, &mut account);
             strikes = if limited { (strikes + 1).min(4) } else { 0 };
@@ -138,7 +148,7 @@ fn run(usage: Arc<Mutex<Usage>>, fast: Arc<AtomicBool>, wakeup: Receiver<()>, no
                 let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_CLAUDE_UPDATE, WPARAM(0), LPARAM(0));
             }
         }
-        let wait = if refused.is_some() { SIGN_IN_LOOK } else { period.saturating_sub(last.map_or(Duration::ZERO, |l| l.elapsed())) };
+        let wait = if !on.load(Ordering::SeqCst) { Duration::from_secs(60 * 60) } else if refused.is_some() { SIGN_IN_LOOK } else { period.saturating_sub(last.map_or(Duration::ZERO, |l| l.elapsed())) };
         let until = Instant::now() + wait;
         loop {
             account.save(); // if it couldn't be before
@@ -448,6 +458,121 @@ pub(crate) fn https(method: &str, host: &str, path: &str, headers: &str, body: &
 
 /// The same, and the seconds the server says to wait before asking again (Retry-After).
 pub(crate) fn https_wait(method: &str, host: &str, path: &str, headers: &str, body: &str) -> Option<(u32, String, Option<u32>)> {
+    // A renewal is asked for here: a copy would go on when we're closed, use up the old sign-in and
+    // have nobody to give the new one to. If no copy can be started, nothing was asked: then we do it.
+    let copied = if method == "GET" { by_copy(&[method, host, path, headers, body].join("\0")) } else { None };
+    let answer = copied.unwrap_or_else(|| https_bytes(method, host, path, headers, body, MOST, &mut |_, _| {}));
+    answer.map(|(status, bytes, wait)| (status, String::from_utf8_lossy(&bytes).into_owned(), wait))
+}
+
+type Answer = (u32, Vec<u8>, Option<u32>);
+
+/// What a copy of ours is started with that only asks (`asked`).
+const ASK: &str = "--ask";
+/// An answer is read this far, or a little further.
+const MOST: usize = 1 << 20;
+/// Before what's in the shared memory: the status (0: no answer), the wait (MAX: not said) and
+/// the length.
+const HEAD: usize = 12;
+const SHARED: usize = HEAD + MOST + 8192;
+
+/// Memory shared with that copy: the question, then the answer in its place.
+struct Shared {
+    handle: HANDLE,
+    at: MEMORY_MAPPED_VIEW_ADDRESS,
+}
+
+impl Shared {
+    unsafe fn open(handle: HANDLE) -> Option<Shared> {
+        let at = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, SHARED);
+        let shared = Shared { handle, at };
+        (!at.Value.is_null()).then_some(shared)
+    }
+
+    fn all(&mut self) -> &mut [u8] {
+        // SAFETY: it's that large, and never used by both at once.
+        unsafe { std::slice::from_raw_parts_mut(self.at.Value.cast(), SHARED) }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // SAFETY: both are ours.
+        unsafe {
+            let _ = UnmapViewOfFile(self.at);
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+fn put(to: &mut [u8], status: u32, wait: Option<u32>, bytes: &[u8]) {
+    let bytes = &bytes[..bytes.len().min(to.len() - HEAD)];
+    to[HEAD..HEAD + bytes.len()].copy_from_slice(bytes);
+    for (i, v) in [status, wait.unwrap_or(u32::MAX), bytes.len() as u32].into_iter().enumerate() {
+        to[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn get(from: &[u8]) -> Answer {
+    let [status, wait, len] = [0, 4, 8].map(|i| u32::from_le_bytes([from[i], from[i + 1], from[i + 2], from[i + 3]]));
+    let len = (len as usize).min(from.len() - HEAD);
+    (status, from[HEAD..HEAD + len].to_vec(), (wait != u32::MAX).then_some(wait))
+}
+
+/// Ask through a copy of ourselves that ends with it: what Windows loads for one request (20 DLLs,
+/// 1.5 MB, 230 handles) stays for as long as a program runs. None: it couldn't be started.
+fn by_copy(ask: &str) -> Option<Option<Answer>> {
+    if cfg!(test) || ask.len() > MOST {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    // SAFETY: plain calls; the copy takes the memory's handle out of this process by itself.
+    unsafe {
+        let mut shared = Shared::open(CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, SHARED as u32, PCWSTR::null()).ok()?)?;
+        put(shared.all(), 0, None, ask.as_bytes());
+        let mut line: Vec<u16> = format!("\"{}\" {ASK} {} {}\0", exe.display(), std::process::id(), shared.handle.0 as usize).encode_utf16().collect();
+        // Or the pointer turns busy, as it does when a program starts.
+        let start = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, dwFlags: STARTF_FORCEOFFFEEDBACK, ..Default::default() };
+        let mut copy = PROCESS_INFORMATION::default();
+        let Some(one) = crate::helper::starting() else { return Some(None) };
+        CreateProcessW(None, Some(PWSTR(line.as_mut_ptr())), None, None, false, Default::default(), None, None, &start, &mut copy).ok()?;
+        crate::helper::ends_with_us(copy.hProcess);
+        drop(one);
+        let _ = CloseHandle(copy.hThread);
+        WaitForSingleObject(copy.hProcess, 120_000);
+        let _ = CloseHandle(copy.hProcess);
+        Some(Some(get(shared.all())).filter(|a| a.0 != 0))
+    }
+}
+
+/// Were we started only to ask? Then do so, and end.
+pub(crate) fn asked() -> bool {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some(ASK) {
+        return false;
+    }
+    let mut number = || args.next()?.parse::<usize>().ok();
+    let (Some(pid), Some(handle)) = (number(), number()) else { return true };
+    // SAFETY: the handle is one that the copy that started us keeps open until we've ended.
+    unsafe {
+        let Ok(other) = OpenProcess(PROCESS_DUP_HANDLE, false, pid as u32) else { return true };
+        let mut ours = HANDLE::default();
+        let taken = DuplicateHandle(other, HANDLE(handle as *mut _), GetCurrentProcess(), &mut ours, 0, false, DUPLICATE_SAME_ACCESS);
+        let _ = CloseHandle(other);
+        let Some(mut shared) = taken.ok().and_then(|_| Shared::open(ours)) else { return true };
+        let ask = String::from_utf8_lossy(&get(shared.all()).1).into_owned();
+        if let [method, host, path, headers, body] = ask.splitn(5, '\0').collect::<Vec<_>>()[..] {
+            if let Some((status, bytes, wait)) = https_bytes(method, host, path, headers, body, MOST, &mut |_, _| {}) {
+                put(shared.all(), status, wait, &bytes);
+            }
+        }
+    }
+    true
+}
+
+/// The same for a file, of `most` bytes or so. `seen` hears how much of it is here, and of how
+/// much (0: not said).
+pub(crate) fn https_bytes(method: &str, host: &str, path: &str, headers: &str, body: &str, most: usize, seen: &mut dyn FnMut(usize, u32)) -> Option<Answer> {
     unsafe {
         let session = WinHttpOpen(w!("OpenNotch"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
         if session.is_null() {
@@ -460,7 +585,7 @@ pub(crate) fn https_wait(method: &str, host: &str, path: &str, headers: &str, bo
                 return None;
             }
             let request = WinHttpOpenRequest(connect, &HSTRING::from(method), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE);
-            let out = (!request.is_null()).then(|| send(request, headers, body)).flatten();
+            let out = (!request.is_null()).then(|| send(request, headers, body, most, seen)).flatten();
             if !request.is_null() {
                 let _ = WinHttpCloseHandle(request);
             }
@@ -472,27 +597,31 @@ pub(crate) fn https_wait(method: &str, host: &str, path: &str, headers: &str, bo
     }
 }
 
-unsafe fn send(request: *mut core::ffi::c_void, headers: &str, body: &str) -> Option<(u32, String, Option<u32>)> {
+unsafe fn send(request: *mut core::ffi::c_void, headers: &str, body: &str, most: usize, seen: &mut dyn FnMut(usize, u32)) -> Option<Answer> {
     let headers: Vec<u16> = headers.encode_utf16().collect();
     let data = body.as_bytes();
     let ptr = (!data.is_empty()).then_some(data.as_ptr() as *const core::ffi::c_void);
-    WinHttpSendRequest(request, Some(&headers), ptr, data.len() as u32, data.len() as u32, 0).ok()?;
+    // None at all, not an empty list: WinHTTP reads what it's given, whatever its length.
+    WinHttpSendRequest(request, (!headers.is_empty()).then_some(&headers[..]), ptr, data.len() as u32, data.len() as u32, 0).ok()?;
     WinHttpReceiveResponse(request, std::ptr::null_mut()).ok()?;
     let (mut status, mut size) = (0u32, 4u32);
     WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as *mut _), &mut size, std::ptr::null_mut()).ok()?;
     let (mut wait, mut size) = (0u32, 4u32);
     let wait = WinHttpQueryHeaders(request, WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut wait as *mut u32 as *mut _), &mut size, std::ptr::null_mut()).is_ok().then_some(wait);
+    let (mut length, mut size) = (0u32, 4u32);
+    let _ = WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut length as *mut u32 as *mut _), &mut size, std::ptr::null_mut());
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         let mut read = 0u32;
         WinHttpReadData(request, chunk.as_mut_ptr() as *mut _, chunk.len() as u32, &mut read).ok()?;
-        if read == 0 || bytes.len() > 1 << 20 {
+        if read == 0 || bytes.len() > most {
             break;
         }
         bytes.extend_from_slice(&chunk[..read as usize]);
+        seen(bytes.len(), length);
     }
-    Some((status, String::from_utf8_lossy(&bytes).into_owned(), wait))
+    Some((status, bytes, wait))
 }
 
 /// Window lengths, for the pace marker.

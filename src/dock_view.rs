@@ -1,15 +1,14 @@
 //! The dock: the taskbar's apps in the notch's shape, standing on the bottom of the screen.
 //! Icons rise and swell under the pointer, and over them pops up the app's name and a live
-//! picture of each of its windows. The right-click menu is ours too (menu.rs, jump.rs); its last
-//! line opens Windows' own, asked of the button that is still there, invisible, behind the icon.
+//! picture of each of its windows. The right-click menu is ours too (menu.rs, jump.rs). Windows'
+//! own, asked of the button that is still there, invisible, behind the icon, is only for apps
+//! that run as administrator: those we can't close or minimise.
 
 use super::*;
 use dock::{Button, Dock, MORE};
 use sheet::{Hiding, Sheet, Tone};
 use spring::SpringConfig;
-use windhawk::{Middle, Mods, Several};
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
 /// Something on the taskbar changed (to the bar's window).
 pub(crate) const WM_DOCK: u32 = WM_APP + 42;
@@ -46,8 +45,9 @@ const LIFT: SpringConfig = SpringConfig { response: spring::TOUCH.response, damp
 struct Tile {
     button: Button,
     x: Spring,
-    /// 0 to 100: it grows in when it's new.
+    /// 0 to 100: it grows in when it's new, after this long.
     grow: Spring,
+    wait: f32,
     lift: Spring,
     /// The mark under it: 0 closed, 100 open, 200 in front.
     mark: Spring,
@@ -88,21 +88,24 @@ pub(crate) struct DockView {
     /// The sheet's top left on the screen.
     origin: (i32, i32),
     tiles: Vec<Tile>,
+    /// Apps that have gone, shrinking away.
+    going: Vec<Tile>,
     ends: [Spring; 2],
     hover: Option<Spot>,
     /// Seconds since the pointer left.
     left: Option<f32>,
-    pressed: bool,
+    /// How far down the icon under the pointer is pressed, to 100.
+    press: Spring,
     pop: Pop,
     /// The window in front.
     pub(crate) front: isize,
     /// Windows' menu for an app was asked for, and has opened.
     menu: (bool, bool),
     spots: Vec<(D2D_RECT_F, Spot)>,
-    /// What Windhawk's taskbar mods ask for.
-    pub(crate) mods: Mods,
     /// Settings > Dock > Hide it.
     pub(crate) hides: bool,
+    /// No window is open: there's nothing to hide from.
+    pub(crate) alone: bool,
     pub(crate) hiding: Hiding,
 }
 
@@ -162,33 +165,39 @@ fn lift(i: usize, over: Option<usize>) -> f32 {
     over.and_then(|o| NEAR.get(i.abs_diff(o))).copied().unwrap_or(0.0) * 100.0
 }
 
+/// A middle click on an app: does it close its `windows`, or start (another one of) it?
+fn closes(on: bool, windows: usize, shift: bool) -> bool {
+    on && windows > 0 && !shift
+}
+
 /// How high a starting app is in its hop, 0 to 1.
 fn hop(t: f32) -> f32 {
     (t / HOP_S * std::f32::consts::PI).sin().abs() * (1.0 - t / HOPS_S).max(0.0)
 }
 
 impl DockView {
-    pub(crate) unsafe fn new(tell: HWND) -> Result<DockView> {
+    pub(crate) unsafe fn new(tell: HWND, pins: dock::Pins) -> Result<DockView> {
         let zero = || Spring::new(0.0);
         Ok(DockView {
             sheet: Sheet::new(w!("OpenNotchDock"), dock_proc, WS_EX_NOACTIVATE)?,
             strip: Sheet::new(w!("OpenNotchStrip"), strip_proc, WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)?,
             tone: Tone::new(),
-            dock: Dock::start(tell, WM_DOCK),
+            dock: Dock::start(tell, WM_DOCK, pins),
             bar: RECT::default(),
             shift: 0,
             origin: (0, 0),
             tiles: Vec::new(),
+            going: Vec::new(),
             ends: [zero(), zero()],
             hover: None,
             left: None,
-            pressed: false,
+            press: zero(),
             pop: Pop { id: String::new(), windows: Vec::new(), at: [zero(), zero(), zero()], on: zero(), thumbs: Vec::new() },
             front: 0,
             menu: (false, false),
             spots: Vec::new(),
-            mods: Mods::default(),
             hides: false,
+            alone: false,
             hiding: Hiding::new(),
         })
     }
@@ -213,7 +222,17 @@ impl DockView {
 
     /// The apps pinned to the taskbar, for a Start that has no pins yet.
     pub(crate) fn ids(&self) -> Vec<String> {
-        self.tiles.iter().map(|t| t.button.id.clone()).filter(|id| id != MORE).collect()
+        self.tiles.iter().filter(|t| t.button.pinned && t.button.id != MORE).map(|t| t.button.id.clone()).collect()
+    }
+
+    /// Is this picture one of its icons?
+    pub(crate) fn shows(&self, pic: u64) -> bool {
+        self.tiles.iter().any(|t| t.button.pic.as_ref().is_some_and(|p| p.id == pic))
+    }
+
+    /// The app's button, if it's there.
+    pub(crate) fn button(&self, id: &str) -> Option<&Button> {
+        self.tiles.iter().map(|t| &t.button).find(|b| b.id.eq_ignore_ascii_case(id))
     }
 
     fn over(&self) -> Option<usize> {
@@ -225,7 +244,7 @@ impl DockView {
     }
 
     fn moving(&self) -> bool {
-        let still = self.tiles.iter().all(|t| t.hop.is_none() && [&t.x, &t.grow, &t.lift, &t.mark].into_iter().all(Spring::is_settled));
+        let still = self.going.is_empty() && self.press.is_settled() && self.tiles.iter().all(|t| t.hop.is_none() && t.wait <= 0.0 && [&t.x, &t.grow, &t.lift, &t.mark].into_iter().all(Spring::is_settled));
         !still || self.left.is_some() || !self.ends.iter().chain(&self.pop.at).chain([&self.pop.on]).all(Spring::is_settled)
     }
 }
@@ -241,11 +260,14 @@ impl App {
         let ends = now.buttons.iter().map(|b| (b.rect.left, b.rect.right)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
         d.shift = ends.map_or(0, |ends| to_middle(ends, (now.rect.left, now.rect.right)));
         let mut old = std::mem::take(&mut d.tiles);
-        for b in now.buttons {
+        if fresh && ends.is_some() {
+            d.hiding = Hiding::coming();
+        }
+        for (i, b) in now.buttons.into_iter().enumerate() {
             let x = (b.rect.left + b.rect.right) as f32 / 2.0 + d.shift as f32;
             let mut tile = match old.iter().position(|t| t.button.id == b.id) {
                 Some(i) => old.swap_remove(i),
-                None => Tile { button: b.clone(), x: Spring::new(x), grow: Spring::new(if fresh { 100.0 } else { 0.0 }), lift: Spring::new(0.0), mark: Spring::new(0.0), hop: None },
+                None => Tile { button: b.clone(), x: Spring::new(x), grow: Spring::new(0.0), wait: if fresh { 0.12 + i as f32 * 0.028 } else { 0.0 }, lift: Spring::new(0.0), mark: Spring::new(0.0), hop: None },
             };
             tile.x.set_target(x, spring::MOVE);
             tile.grow.set_target(100.0, spring::APPEAR);
@@ -255,11 +277,17 @@ impl App {
             tile.button = b;
             d.tiles.push(tile);
         }
+        for mut tile in old {
+            tile.grow.set_target(0.0, spring::VANISH);
+            tile.lift.set_target(0.0, spring::VANISH);
+            tile.hop = None;
+            d.going.push(tile);
+        }
         let ends = ends.map(|(a, b)| (a + d.shift, b + d.shift));
         let Some((left, right)) = ends else {
             // No dock: Windows' taskbar is back in its place.
             for part in [&d.sheet, &d.strip] {
-                let _ = ShowWindow(part.hwnd, SW_HIDE);
+                glass::show_window(part.hwnd, SW_HIDE);
             }
             return;
         };
@@ -282,12 +310,22 @@ impl App {
         if matches!(d.hover, Some(Spot::Tile(i)) if i >= d.tiles.len()) {
             d.hover = None;
         }
+        // The window whose picture you're on may just have closed.
+        if matches!(d.hover, Some(Spot::Window(w) | Spot::Close(w)) if !IsWindow(Some(HWND(w as *mut _))).as_bool()) {
+            self.peek.want(None);
+        }
+        // Another icon may be under the pointer now.
+        let over = d.over();
+        for (i, t) in d.tiles.iter_mut().enumerate() {
+            t.lift.set_target(lift(i, over), LIFT);
+        }
         let _ = self.draw_strip();
         let _ = self.draw_dock();
+        self.start_changed(); // it says whether an app is in the dock
         if !self.covered_whole() {
             if let Some(desk) = &self.desk {
                 for part in [&desk.dock.strip, &desk.dock.sheet] {
-                    let _ = ShowWindow(part.hwnd, SW_SHOWNOACTIVATE);
+                    glass::show_window(part.hwnd, SW_SHOWNOACTIVATE);
                 }
             }
             window::stay_on_top(self.hwnd);
@@ -304,22 +342,29 @@ impl App {
         let fading = d.tone.step(dt);
         if fading {
             let _ = self.draw_strip();
+        } else {
+            d.strip.rest();
         }
         let menu = self.menu.as_ref().is_some_and(|m| m.kind == menu::Kind::App);
         let Some(d) = self.desk.as_mut().map(|d| &mut d.dock) else { return false };
         // A starting app hops where it can be seen.
         let used = d.hover.is_some() || d.left.is_some() || menu || d.tiles.iter().any(|t| t.hop.is_some());
-        if self.over_full.is_none() {
-            d.hiding.follow(used || !d.hides);
+        if self.over_full.is_none() && self.quitting.is_none() {
+            d.hiding.follow(used || !d.hides || d.alone);
         }
         let hiding = d.hiding.step(dt);
         if !d.moving() && !hiding {
+            d.sheet.rest();
             return fading;
         }
+        d.press.step(dt);
+        d.going.iter_mut().flat_map(|t| [&mut t.grow, &mut t.lift]).for_each(|s| s.step(dt));
+        d.going.retain(|t| t.grow.value > 3.0);
         for t in &mut d.tiles {
-            for spring in [&mut t.x, &mut t.grow, &mut t.lift, &mut t.mark] {
+            for spring in [&mut t.x, &mut t.lift, &mut t.mark] {
                 spring.step(dt);
             }
+            if t.wait > 0.0 { t.wait -= dt } else { t.grow.step(dt) }
             t.hop = t.hop.map(|h| h + dt).filter(|h| *h < HOPS_S);
         }
         d.ends.iter_mut().chain(&mut d.pop.at).chain([&mut d.pop.on]).for_each(|s| s.step(dt));
@@ -369,8 +414,9 @@ impl App {
         let pop = (d.pop.on.value / 100.0).clamp(0.0, 1.1);
         let mut thumbs = Vec::new();
         // The taskbar may be low for icons that big.
-        let icon = (ICON * d.mods.size).min(deep / s - 12.0);
-        let swell = d.mods.zoom.unwrap_or(SWELL);
+        // Whole pixels at rest, small and swollen: that's when an icon is sharp.
+        let icon = (ICON * s).min(deep - 12.0 * s).round();
+        let swollen = (icon * (1.0 + SWELL)).round();
         // Hidden, the whole of it is lower, out of the screen.
         let off = (d.hiding.away() * (deep + 4.0 * s)).round();
         self.on_sheet(&d.sheet, |t, brush| {
@@ -380,11 +426,17 @@ impl App {
                 t.FillRectangle(&rect(0.0, h - off - 2.0, d.sheet.size.0 as f32, h - off), brush);
             }
             self.draw_island(t, brush, (x0, x1), deep, (true, true), Some(h));
+            for tile in &d.going {
+                let k = (tile.grow.value / 100.0).clamp(0.0, 1.0);
+                let half = icon * k / 2.0;
+                let (cx, cy) = (tile.x.value - ox, h - deep / 2.0 - (2.0 + RISE * tile.lift.value / 100.0) * s);
+                self.draw_pic(t, brush, tile.button.pic.as_deref(), &tile.button.name, rect(cx - half, cy - half, cx + half, cy + half), k);
+            }
             for (i, tile) in d.tiles.iter().enumerate() {
                 let up = (tile.lift.value / 100.0).clamp(-0.2, 1.3);
                 let grow = (tile.grow.value / 100.0).clamp(0.0, 1.2);
-                let push = if d.pressed && d.hover == Some(Spot::Tile(i)) { 0.88 } else { 1.0 };
-                let size = icon * s * (1.0 + swell * up) * grow * push;
+                let push = if d.hover == Some(Spot::Tile(i)) { 1.0 - 0.0016 * d.press.value } else { 1.0 };
+                let size = (icon + (swollen - icon) * up) * grow * push;
                 let jump = tile.hop.map_or(0.0, hop) * 16.0;
                 let cx = tile.x.value - ox;
                 let cy = h - deep / 2.0 - 2.0 * s - (RISE * up + jump) * s;
@@ -406,7 +458,7 @@ impl App {
                 if mark > 0.02 {
                     // A dot for open, a line in the music's colour for the one in front.
                     let half = (2.0 * mark.min(1.0) + 5.0 * (mark - 1.0).max(0.0)) * s;
-                    let y = h - 5.0 * s;
+                    let y = h - if self.pill() { 4.5 + sheet::DOCK_FLOAT } else { 5.0 } * s;
                     self.ink(0xFFFFFF, 0.55);
                     if mark > 1.0 {
                         let k = (mark - 1.0).min(1.0);
@@ -498,17 +550,22 @@ impl App {
         }
         if d.hover.is_none() {
             d.look(); // make sure it's all where the taskbar has it
-            self.follow_mods(); // and as Windhawk has it now
         }
         let Some(d) = self.desk.as_mut().map(|d| &mut d.dock) else { return };
         d.hover = to;
+        // The window itself, while you're on its picture; between two of them the last one stays.
+        match to {
+            Some(Spot::Window(w) | Spot::Close(w)) if self.prefs.peeks => self.peek.want(Some(w)),
+            Some(Spot::Pop) => {}
+            _ => self.peek.want(None),
+        }
         let over = d.over();
         for (i, t) in d.tiles.iter_mut().enumerate() {
             t.lift.set_target(lift(i, over), LIFT);
         }
         match over {
             None => {
-                d.pressed = false;
+                d.press.set_target(0.0, look::TOUCH);
                 d.pop.on.set_target(0.0, spring::VANISH);
             }
             Some(_) if self.menu.is_some() => {} // that's over the icons already
@@ -571,42 +628,7 @@ impl App {
         self.dock_hover(best);
     }
 
-    /// Read again what Windhawk's mods ask for.
-    pub(crate) unsafe fn follow_mods(&mut self) {
-        let on = self.prefs.windhawk && self.has_windhawk;
-        if let Some(d) = self.desk.as_mut().map(|d| &mut d.dock) {
-            let now = if on { windhawk::read() } else { Mods::default() };
-            if d.mods != now {
-                d.mods = now;
-                let _ = self.draw_dock();
-            }
-        }
-    }
-
-    /// A middle click on an app that Windhawk's mod takes over. False: it starts another one.
-    unsafe fn dock_middle(&mut self, app: &Button, front: isize, (ctrl, alt, shift): (bool, bool, bool)) -> bool {
-        let Some(d) = self.desk.as_ref().map(|d| &d.dock) else { return false };
-        match d.mods.middle(app.windows.len(), ctrl, alt, shift) {
-            Middle::Start => return false,
-            Middle::End => {
-                match end_program(HWND(app.windows[0].0 as *mut _)) {
-                    Some(true) => {}
-                    Some(false) => self.dock_windows_menu(&app.id), // it runs as administrator
-                    None => self.dock_close(app),
-                }
-            }
-            Middle::Close(Several::CloseAll) => self.dock_close(app),
-            Middle::Close(_) if app.windows.len() == 1 => self.dock_close(app),
-            Middle::Close(Several::CloseFront) => {
-                let windows: Vec<_> = app.windows.iter().filter(|w| w.0 == front).cloned().collect();
-                self.dock_close(&Button { windows, ..app.clone() });
-            }
-            Middle::Close(Several::Nothing) => {}
-        }
-        true
-    }
-
-    /// Windows' own menu for an app.
+    /// Windows' own menu for an app we can't reach.
     pub(crate) unsafe fn dock_windows_menu(&mut self, id: &str) {
         if let Some(d) = self.desk.as_mut().map(|d| &mut d.dock) {
             d.menu = (true, false);
@@ -614,13 +636,31 @@ impl App {
         }
     }
 
+    /// Is it in the dock for good?
+    pub(crate) fn docked(&self, id: &str) -> bool {
+        self.desk.as_ref().and_then(|d| d.dock.button(id)).is_some_and(|b| b.pinned)
+    }
+
+    /// Pin an app to the dock, or take it off. Windows' own taskbar stays as it is.
+    pub(crate) unsafe fn dock_pin(&mut self, id: &str, on: bool) {
+        self.prefs.dock.set(id, on);
+        self.prefs.save();
+        if let Some(desk) = &self.desk {
+            desk.dock.dock.set_pins(&self.prefs.dock);
+        }
+    }
+
     /// Start an app, or another one of it.
     pub(crate) unsafe fn dock_start(&mut self, app: &Button) {
         apps::show(&app.starts);
+        self.dock_hop(&app.id);
+    }
+
+    /// It's starting: it hops until it's here.
+    pub(crate) unsafe fn dock_hop(&mut self, id: &str) {
         let Some(d) = self.desk.as_mut().map(|d| &mut d.dock) else { return };
-        let hops = d.mods.hops;
-        if let Some(tile) = d.tiles.iter_mut().find(|t| t.button.id == app.id) {
-            tile.hop = hops.then_some(0.0);
+        if let Some(tile) = d.tiles.iter_mut().find(|t| t.button.id.eq_ignore_ascii_case(id) && t.button.running == 0) {
+            tile.hop = Some(0.0);
         }
         self.start_animation();
     }
@@ -637,16 +677,15 @@ impl App {
         }
     }
 
-    /// `keys`: Ctrl, Alt, Shift. Ctrl goes through the app's windows one by one, Shift opens
+    /// `keys`: Ctrl, Shift. Ctrl goes through the app's windows one by one, Shift opens
     /// another, as on Windows' taskbar.
-    unsafe fn dock_click(&mut self, x: f32, y: f32, button: u32, keys: (bool, bool, bool)) {
-        let (ctrl, _, shift) = keys;
+    unsafe fn dock_click(&mut self, x: f32, y: f32, button: u32, (ctrl, shift): (bool, bool)) {
         if button != WM_RBUTTONUP {
             self.close_menu(false);
         }
         self.dock_move(x, y);
         let Some(d) = self.desk.as_mut().map(|d| &mut d.dock) else { return };
-        d.pressed = false;
+        d.press.set_target(0.0, look::TOUCH);
         match d.hover {
             Some(Spot::Close(w)) | Some(Spot::Window(w)) if button == WM_MBUTTONUP || button == WM_LBUTTONUP && matches!(d.hover, Some(Spot::Close(_))) => {
                 if PostMessageW(Some(HWND(w as *mut _)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)).is_err() {
@@ -668,7 +707,9 @@ impl App {
                 if button == WM_MBUTTONUP && b.id != MORE {
                     let app = b.clone();
                     d.pop.on.set_target(0.0, spring::VANISH);
-                    if !self.dock_middle(&app, front, keys) && !app.starts.is_empty() {
+                    if closes(self.prefs.middle_closes, app.windows.len(), shift) {
+                        self.dock_close(&app);
+                    } else if !app.starts.is_empty() {
                         self.dock_start(&app);
                     }
                     if let Some(desk) = &self.desk {
@@ -725,31 +766,9 @@ impl App {
     }
 }
 
-extern "system" fn strip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+pub(crate) extern "system" fn strip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: Windows' own answer to everything.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
-
-/// End a window's program at once, unsaved work and all. `Some(false)`: Windows won't let us.
-/// None: it's only to be closed, as the program does more than this window.
-unsafe fn end_program(window: HWND) -> Option<bool> {
-    let mut class = [0u16; 40];
-    let n = GetClassNameW(window, &mut class).max(0) as usize;
-    let (mut pid, mut shell) = (0, 0);
-    GetWindowThreadProcessId(window, Some(&mut pid));
-    GetWindowThreadProcessId(GetShellWindow(), Some(&mut shell));
-    if !can_end(&String::from_utf16_lossy(&class[..n]), pid, shell) {
-        return None;
-    }
-    let Ok(program) = OpenProcess(PROCESS_TERMINATE, false, pid) else { return Some(false) };
-    let ended = TerminateProcess(program, 1).is_ok();
-    let _ = CloseHandle(program);
-    Some(ended)
-}
-
-/// Not Store apps, which share a program with others, nor Explorer, which is the desktop too.
-fn can_end(class: &str, pid: u32, shell: u32) -> bool {
-    class != "ApplicationFrameWindow" && pid != 0 && pid != shell && pid != std::process::id()
 }
 
 pub(crate) unsafe fn switch_to(window: HWND) {
@@ -784,16 +803,16 @@ extern "system" fn dock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     app.start_animation();
                 });
             }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN => {
                 window::with_app(|app| {
                     if let Some(d) = app.desk.as_mut().map(|d| &mut d.dock) {
-                        d.pressed = true;
+                        d.press.set_target(100.0, look::TOUCH);
                     }
-                    let _ = app.draw_dock();
+                    app.start_animation();
                 });
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
-                window::with_app(|app| app.dock_click(x, y, msg, (wparam.0 & 8 != 0, GetKeyState(VK_MENU.0 as i32) < 0, wparam.0 & 4 != 0))); // MK_CONTROL, MK_SHIFT
+                window::with_app(|app| app.dock_click(x, y, msg, (wparam.0 & 8 != 0, wparam.0 & 4 != 0))); // MK_CONTROL, MK_SHIFT
             }
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }

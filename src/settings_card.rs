@@ -13,7 +13,7 @@ impl App {
             TAB_GENERAL => SETTINGS_CONTENT + (self.general_rows().len() + 2) as f32 * SETTINGS_ROW + extra(2.0) + 8.0,
             TAB_MOTION => SETTINGS_CONTENT + 6.0 * SETTINGS_ROW + extra(5.0) + 8.0,
             TAB_PAGES => SETTINGS_TOP + (self.prefs.order.len() + 1) as f32 * SETTINGS_ROW + 8.0,
-            _ => SETTINGS_CONTENT + if self.prefs.edge.sideways() { 120.0 } else { 64.0 },
+            _ => SETTINGS_CONTENT + if self.prefs.edge.sideways() { 184.0 } else { 104.0 },
         }
     }
 
@@ -23,7 +23,7 @@ impl App {
             (Action::Startup, "Launch at startup", "Start with Windows", self.startup),
             (Action::StartFirst, "Start before other apps", "Ahead of everything else that starts with Windows", self.first),
             (Action::AlwaysShow, "Always show", "Stay full size over full-screen and maximised apps", self.prefs.always_show),
-            (Action::ReplaceFlyouts, "Replace Windows pop-ups", "The notch's slider instead of Windows' volume pop-up", self.prefs.replace_flyouts),
+            (Action::ReplaceFlyouts, "Replace Windows pop-ups", if self.fancy() { "Volume and notifications show in the notch instead" } else { "The notch's slider instead of Windows' volume pop-up" }, self.prefs.replace_flyouts),
             (Action::MusicFull, "Full size with music", "Stay full size over maximised apps while music plays", self.prefs.music_full),
             (Action::Lyrics, "Synced lyrics", "Looks up the playing song on lrclib.net", self.prefs.lyrics),
             (Action::Redesign, "Redesigned desktop", "Our own bar, dock, Start and search", self.prefs.redesigned),
@@ -197,13 +197,22 @@ impl App {
                     let line = format!("Version {ABOUT_VERSION} · Made by {ABOUT_AUTHOR}");
                     self.gfx.text(t, &line, &self.gfx.fonts.time, rect(at(0.0), y(top + 24.0), at(w_box), y(top + 40.0)), brush);
                 }
-                let (qx, qy) = if self.prefs.edge.sideways() { (0.0, top + 70.0) } else { (w_box - 128.0, top + 8.0) };
-                let (r, quit) = (rect(at(qx), y(qy), at(qx + 128.0), y(qy + 28.0)), Action::Quit);
-                set(look::mix(0x2C2C2E, DAY_RED, self.hot(&quit)), 1.0);
-                t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(14.0), radiusY: y(14.0) }, brush);
-                set(0xFFFFFF, 1.0);
-                self.gfx.text(t, "Quit OpenNotch", &self.gfx.fonts.ring_value, r, brush);
-                hits.push((r, quit));
+                let side = self.prefs.edge.sideways();
+                let (bx, quit_y, look_y) = if side { (0.0, top + 70.0, top + 126.0) } else { (w_box - 144.0, top + 8.0, top + 46.0) };
+                let (note, does) = update::words(&update::state());
+                let note_y = if side { top + 106.0 } else { look_y + 6.0 };
+                set(0x98989F, 1.0);
+                self.gfx.text(t, &note, &self.gfx.fonts.time, rect(at(0.0), y(note_y), at(if side { w_box } else { bx - 8.0 }), y(note_y + 16.0)), brush);
+                let buttons = [(Some("Quit OpenNotch"), Action::Quit, quit_y, DAY_RED), (does, Action::Update, look_y, 0x48484A)];
+                for (label, action, by, lit) in buttons {
+                    let Some(label) = label else { continue };
+                    let r = rect(at(bx), y(by), at(bx + 144.0), y(by + 28.0));
+                    set(look::mix(0x2C2C2E, lit, self.hot(&action)), 1.0);
+                    t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: y(14.0), radiusY: y(14.0) }, brush);
+                    set(0xFFFFFF, 1.0);
+                    self.gfx.text(t, label, &self.gfx.fonts.ring_value, r, brush);
+                    hits.push((r, action));
+                }
                 return hits;
             }
         }
@@ -257,6 +266,7 @@ impl App {
                 Page::Shelf => "Shows when it holds files",
                 Page::Claude => "Shows when Claude Code is signed in",
                 Page::Clipboard => "Shows once you copy something",
+                Page::Timer | Page::Todo | Page::Codex | Page::Copilot | Page::Antigravity => "Only in the new look",
                 _ => "",
             };
             let name_w = self.gfx.measure(name, &self.gfx.fonts.pill) / s;

@@ -107,13 +107,19 @@ impl App {
             return if side { self.draw_claude_closed_side(t, brush, alpha) } else { self.draw_claude_closed(t, brush, alpha) };
         }
         let mix = self.music_mix.value.clamp(0.0, 1.0);
+        // One goes up and out, the other comes from below (new look).
+        let far = if self.fancy() { 13.0 * self.dpi_scale } else { 0.0 };
         if mix < 0.999 {
             let a = alpha * (1.0 - mix);
+            let was = desk::shifted(t, -far * mix);
             if side { self.draw_clock_closed_side(t, brush, a) } else { self.draw_clock_closed(t, brush, a) }
+            t.SetTransform(&was);
         }
         if mix > 0.001 {
             let a = alpha * mix;
+            let was = desk::shifted(t, far * (1.0 - mix));
             if side { self.draw_now_playing_closed_side(t, brush, a) } else { self.draw_now_playing_closed(t, brush, a) }
+            t.SetTransform(&was);
         }
     }
 
@@ -167,12 +173,13 @@ impl App {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let h = self.layout.1 * s;
-        let size = 28.0 * s;
-        self.draw_art(t, brush, session, cx - size / 2.0, 8.0 * s, size, 7.0 * s, alpha, false);
+        // In a pill it's round, in the middle of the pill's end.
+        let (top, size, round) = if self.pill() { let (x, d) = head::nested(SIDE_CLOSED.0); (x, d, d / 2.0) } else { (8.0, 28.0, 7.0) };
+        self.draw_art(t, brush, session, cx - size / 2.0 * s, top * s, size * s, round * s, alpha, false);
         // The title, turned to read top to bottom between the art and the dots (down to the
         // waveform when no camera/mic dots need the room).
         let dots = !self.privacy_colours().is_empty();
-        let (top, bottom) = (42.0 * s, h - if dots { 50.0 } else { 36.0 } * s);
+        let (top, bottom) = ((top + size + 6.0) * s, h - if dots { 50.0 } else { 36.0 } * s);
         if bottom - top > 20.0 * s {
             let mid = (top + bottom) / 2.0;
             let half = (bottom - top) / 2.0;
@@ -316,6 +323,21 @@ impl App {
         self.draw_privacy_dots(t, brush, cx + row / 2.0, cy, alpha);
     }
 
+    /// How thick a closed pill is.
+    fn closed_depth(&self) -> f32 {
+        CLOSED.1 - if self.in_bar() { 2.0 * sizes::INSET } else { 0.0 }
+    }
+
+    /// The closed notch's album art: how far in from the left, how large, and its corners. In a
+    /// pill it's round, in the middle of the pill's own end.
+    pub(crate) fn closed_art(&self) -> (f32, f32, f32) {
+        if !self.pill() {
+            return (12.0, 22.0, 6.0);
+        }
+        let (x, size) = head::nested(self.closed_depth());
+        (x, size, size / 2.0)
+    }
+
     /// Closed while music plays, as the iPhone: album art on the left, a waveform in the
     /// album's colour on the right (camera/mic dots stay, just left of it).
     pub(crate) unsafe fn draw_now_playing_closed(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
@@ -325,19 +347,21 @@ impl App {
         let cx = self.px_w as f32 / 2.0;
         let (left, right) = (cx - w / 2.0, cx + w / 2.0);
         let h = 32.0 * s;
-        let size = 22.0 * s;
+        let (art_x, art, round) = self.closed_art();
+        let size = art * s;
         let flying = self.hero().is_some(); // the art and title are drawn by draw_hero
         if !flying {
-            self.draw_art(t, brush, session, left + 12.0 * s, (h - size) / 2.0, size, 6.0 * s, alpha, false);
+            self.draw_art(t, brush, session, left + art_x * s, (h - size) / 2.0, size, round * s, alpha, false);
         }
-        let wave_right = right - 14.0 * s;
+        let wave_right = right - if self.pill() { 13.0 } else { 14.0 } * s;
         self.draw_waveform(t, brush, wave_right, h / 2.0, 2.5 * s, 2.0 * s, 16.0 * s, alpha);
         let wave_w = WAVE_BARS as f32 * 4.5 * s;
         let dots_right = wave_right - wave_w - 8.0 * s;
+        let dots_right = dots_right - self.draw_timer_chip(t, brush, dots_right, h / 2.0, alpha);
         self.draw_privacy_dots(t, brush, dots_right, h / 2.0, alpha);
         // The song between the art and the waveform: title, then the artist if there's room.
         let dots_w = self.privacy_colours().len() as f32 * 11.0 * s;
-        let (text_left, text_right) = (left + 42.0 * s, dots_right - dots_w - 6.0 * s);
+        let (text_left, text_right) = (left + (art_x + art + 8.0) * s, dots_right - dots_w - 6.0 * s);
         if flying || text_right - text_left < 20.0 * s {
             return; // the notch is mid-animation and too narrow for text
         }
@@ -351,14 +375,22 @@ impl App {
             self.gfx.text(t, words, &fonts.closed_song, rect(text_left, dy, text_right, h + dy), brush);
             return;
         }
-        self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
-        self.brush.SetOpacity(alpha);
-        self.gfx.text(t, &session.title, &fonts.closed_song, rect(text_left, 0.0, text_right, h), brush);
-        let artist_left = text_left + self.gfx.measure(&session.title, &fonts.closed_song) + 6.0 * s;
-        if !session.artist.is_empty() && text_right - artist_left > 30.0 * s {
-            self.brush.SetColor(&rgb(0x8E8E93, 1.0));
-            self.gfx.text(t, &session.artist, &fonts.closed_song, rect(artist_left, 0.0, text_right, h), brush);
+        let song = |title: &str, artist: &str, dy: f32, alpha: f32| {
+            self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+            self.brush.SetOpacity(alpha);
+            self.gfx.text(t, title, &fonts.closed_song, rect(text_left, dy, text_right, h + dy), brush);
+            let artist_left = text_left + self.gfx.measure(title, &fonts.closed_song) + 6.0 * s;
+            if !artist.is_empty() && text_right - artist_left > 30.0 * s {
+                self.brush.SetColor(&rgb(0x8E8E93, 1.0));
+                self.gfx.text(t, artist, &fonts.closed_song, rect(artist_left, dy, text_right, h + dy), brush);
+            }
+        };
+        // The song before goes up and out as this one comes from below.
+        let new = (self.song_in.value / 100.0).clamp(0.0, 1.0);
+        if new < 0.99 {
+            song(&self.song_was.0, &self.song_was.1, -13.0 * new * s, alpha * (1.0 - new));
         }
+        song(&session.title, &session.artist, 13.0 * (1.0 - new) * s, alpha * new);
     }
 
     /// The new-song pop-up: [art] title / artist … time left, waveform.
@@ -424,13 +456,15 @@ impl App {
         let mut dots_right = right - 15.0 * s;
         if let Some(b) = &self.battery {
             let (r, width) = (8.5 * s, 2.75 * s);
-            let ring_cx = right - 15.0 * s - r;
+            // In a pill, in the middle of its end.
+            let ring_cx = right - if self.pill() { self.closed_depth() / 2.0 * s } else { 15.0 * s + r };
             self.brush.SetColor(&rgb(0x3A3A3C, 1.0));
             t.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: ring_cx, Y: h / 2.0 }, radiusX: r, radiusY: r }, brush, width, None);
             self.brush.SetColor(&rgb(Self::battery_colour(b), 1.0));
             self.gfx.arc(t, ring_cx, h / 2.0, r, width, b.percent as f32 / 100.0, brush);
             dots_right = ring_cx - r - 10.0 * s;
         }
+        dots_right -= self.draw_timer_chip(t, brush, dots_right, h / 2.0, alpha);
         self.draw_privacy_dots(t, brush, dots_right, h / 2.0, alpha);
     }
 
@@ -548,20 +582,29 @@ impl App {
 
     /// Closed: always the Home view, with now playing while music is loaded.
     /// After a volume/brightness key press the clock crossfades into a slider for a moment.
-    pub(crate) unsafe fn draw_closed(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_closed(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+        let mut hits = Vec::new();
         let mix = self.hud_mix.value.clamp(0.0, 1.0);
+        let far = if self.fancy() { 13.0 * self.dpi_scale } else { 0.0 };
         if mix < 0.999 {
+            let was = desk::shifted(t, -far * mix);
             self.draw_idle_closed(t, brush, alpha * (1.0 - mix));
+            t.SetTransform(&was);
         }
         if mix > 0.001 {
-            if self.hud_kind == Hud::Track {
+            let was = desk::shifted(t, far * (1.0 - mix));
+            if self.hud_kind == Hud::Toast {
+                hits = self.draw_pop_closed(t, brush, alpha * mix);
+            } else if self.hud_kind == Hud::Track {
                 self.draw_track_hud(t, brush, alpha * mix);
             } else if self.hud_kind == Hud::Note {
                 self.draw_note(t, brush, alpha * mix);
             } else {
                 self.draw_hud(t, brush, alpha * mix);
             }
+            t.SetTransform(&was);
         }
+        hits
     }
 
     /// Volume (0–1) and brightness (0–1) as the sliders show them.
@@ -569,7 +612,7 @@ impl App {
         match hud {
             Hud::Volume => self.sound.volume,
             Hud::Brightness => self.bright.unwrap_or(0) as f32 / 100.0,
-            Hud::Track | Hud::Note => 0.0,
+            Hud::Track | Hud::Note | Hud::Toast => 0.0,
             Hud::Claude => self.claude_peak(),
         }
     }
@@ -577,7 +620,7 @@ impl App {
     /// A fat rounded slider: dark track, white/yellow fill, icon (and label) on top. The
     /// icon and label are white over the track and black over the fill.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_pill(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, r: D2D_RECT_F, level: f32, fill: u32, icon: Icon, label: &str, alpha: f32) {
+    pub(crate) unsafe fn draw_pill(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, r: D2D_RECT_F, level: f32, fill: u32, icon: Icon, label: &str, value: &str, alpha: f32) {
         let s = self.dpi_scale;
         let id = (label, icon == Icon::Sun);
         let level = if label.is_empty() { self.fx_grip(look::kept(id), level, level) } else { self.fx_grip(look::fx_id(id), level, 0.0) };
@@ -603,6 +646,11 @@ impl App {
             self.gfx.icon(t, icon, icon_x, (r.top + r.bottom) / 2.0, icon_size, brush);
             if !label.is_empty() {
                 self.gfx.text(t, label, &self.gfx.fonts.pill, rect(text_x, r.top, r.right - h / 2.0, r.bottom), brush);
+            }
+            if !value.is_empty() {
+                self.brush.SetOpacity(alpha * 0.75);
+                self.gfx.text(t, value, &self.gfx.fonts.time_right, rect(text_x, r.top, r.right - h * 0.4, r.bottom), brush);
+                self.brush.SetOpacity(alpha);
             }
         };
         content(0xFFFFFF);
@@ -631,7 +679,7 @@ impl App {
         }
         let pill_h = 22.0 * s;
         let pill = rect(left + 10.0 * s, (h - pill_h) / 2.0, right - 50.0 * s, (h + pill_h) / 2.0);
-        self.draw_pill(t, brush, pill, level, fill, icon, "", alpha);
+        self.draw_pill(t, brush, pill, level, fill, icon, "", "", alpha);
         self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
         self.brush.SetOpacity(alpha);
         let text = format!("{}%", (level * 100.0).round() as u32);
@@ -645,7 +693,7 @@ impl App {
             Hud::Volume => (0xFFFFFF, Icon::Speaker),
             Hud::Brightness | Hud::Track => (BRIGHT_YELLOW, Icon::Sun),
             Hud::Claude => (CLAUDE_ORANGE, Icon::Bolt),
-            Hud::Note => (self.note.colour, self.note.icon),
+            Hud::Note | Hud::Toast => (self.note.colour, self.note.icon),
         }
     }
 

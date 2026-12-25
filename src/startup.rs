@@ -23,7 +23,8 @@ const TASK: &str = "OpenNotch";
 
 /// Starts with Windows: the sign-in task, or our Run value if Task Manager hasn't disabled it.
 pub fn enabled() -> bool {
-    first() || unsafe { read(RUN, NAME).is_some() && read(APPROVED, NAME).is_none_or(|data| approved(&data)) }
+    let listed = |name| unsafe { read(RUN, name).is_some() && read(APPROVED, name).is_none_or(|data| approved(&data)) };
+    first() || listed(NAME) || listed(OLD_NAME)
 }
 
 /// Turn it on or off. Returns the state afterwards (what the switch should show).
@@ -41,6 +42,43 @@ pub fn set(on: bool) -> bool {
         }
     }
     enabled()
+}
+
+/// Setup: `exe` is the one that starts with Windows from now on, in the way it did; or none is.
+pub fn take_over(exe: &str, on: bool) {
+    unsafe {
+        delete(RUN, OLD_NAME); // or the notch would take it for its own, on or off
+        delete(APPROVED, OLD_NAME);
+        if !on {
+            set(false);
+        } else if first() {
+            let _ = add_task(exe);
+        } else {
+            write(&command(exe));
+            delete(APPROVED, NAME);
+        }
+    }
+}
+
+/// `exe` is being removed: don't start it with Windows. Another copy that does is left alone.
+pub fn forget(exe: &str) {
+    unsafe {
+        if read(RUN, NAME).is_some_and(|run| text(&run).eq_ignore_ascii_case(&command(exe))) {
+            delete(RUN, NAME);
+        }
+        if task().and_then(|t| t.Xml()).ok().and_then(|x| task_exe(&x.to_string())).is_some_and(|run| run.eq_ignore_ascii_case(exe)) {
+            let _ = remove_task();
+        }
+    }
+}
+
+/// The programs that start with Windows as OpenNotch.
+pub fn starts() -> impl Iterator<Item = String> {
+    unsafe {
+        let listed = [NAME, OLD_NAME].map(|name| read(RUN, name).map(|run| text(&run).trim().trim_matches('"').to_string()));
+        let task = task().and_then(|t| t.Xml()).ok().and_then(|x| task_exe(&x.to_string()));
+        listed.into_iter().chain([task]).flatten()
+    }
 }
 
 /// Starts ahead of the other startup apps: the sign-in task exists and is on.
@@ -155,12 +193,12 @@ fn approved(data: &[u8]) -> bool {
 }
 
 /// UTF-16LE registry string bytes -> String (without the trailing NUL).
-fn text(data: &[u8]) -> String {
+pub(crate) fn text(data: &[u8]) -> String {
     let wide: Vec<u16> = data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     String::from_utf16_lossy(&wide).trim_end_matches('\0').to_string()
 }
 
-unsafe fn read(key: PCWSTR, name: PCWSTR) -> Option<Vec<u8>> {
+pub(crate) unsafe fn read(key: PCWSTR, name: PCWSTR) -> Option<Vec<u8>> {
     let mut size = 0u32;
     let flags = RRF_RT_REG_SZ | RRF_RT_REG_BINARY;
     if RegGetValueW(HKEY_CURRENT_USER, key, name, flags, None, None, Some(&mut size)).is_err() {
@@ -173,9 +211,14 @@ unsafe fn read(key: PCWSTR, name: PCWSTR) -> Option<Vec<u8>> {
 }
 
 unsafe fn write(value: &str) {
+    write_text(RUN, NAME, value);
+}
+
+/// Note a text in the registry, for this user.
+pub(crate) unsafe fn write_text(key: PCWSTR, name: PCWSTR, value: &str) {
     let wide: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
     let bytes = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
-    let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(bytes.as_ptr().cast()), bytes.len() as u32);
+    let _ = RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_SZ.0, Some(bytes.as_ptr().cast()), bytes.len() as u32);
 }
 
 unsafe fn delete(key: PCWSTR, name: PCWSTR) {

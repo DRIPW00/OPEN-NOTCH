@@ -55,17 +55,31 @@ struct Shown {
     lang: Option<String>,
     clock: String,
     battery: Option<(u8, bool)>,
+    /// A notification you haven't seen.
+    news: bool,
 }
 
 pub(crate) struct Desk {
     pub(crate) sheet: Sheet,
     shown: Option<Shown>,
-    hits: Vec<(f32, f32, BarItem)>,
+    pub(crate) hits: Vec<(f32, f32, BarItem)>,
     hover: Option<BarItem>,
     /// Each item's highlight, by its number.
     glow: [Spring; settings::BAR_ITEMS.len() + 1],
+    /// The one that's pressed gives.
+    pressed: Option<BarItem>,
+    press: Spring,
     /// How far the left and right piece reach in, px.
     reach: [Spring; 2],
+    /// The name of the app you were in, on its way out; how far that is, to 100.
+    name_was: String,
+    name: Spring,
+    /// The tray's arrow, turned over while its menu is open; the bell's dot; how long ago the
+    /// bell started to ring, s; and how much longer the clock's digits may be rolling.
+    arrow: Spring,
+    dot: Spring,
+    ring: Option<f32>,
+    rolling: f32,
     /// The strip's colour.
     pub(crate) tone: Tone,
     tracking: bool,
@@ -94,6 +108,11 @@ pub(crate) struct Desk {
     pub(crate) dock: DockView,
     pub(crate) tray: TrayHost,
     pub(crate) apps: apps::Apps,
+    pub(crate) notes: notes::Notes,
+    /// When the newest notification came that you've seen.
+    pub(crate) seen: i64,
+    /// Windows' own Start, kept out of sight.
+    pub(crate) theirs: winstart::Theirs,
     /// Windows' taskbar, to know when Explorer has made a new one.
     taskbar: Option<isize>,
 }
@@ -114,6 +133,23 @@ impl Desk {
     pub(crate) fn look_again(&mut self) {
         self.below = -1;
     }
+}
+
+/// The bell rings this long, and the clock's digits are done rolling after this.
+const RING_S: f32 = 1.5;
+const ROLL_S: f32 = 0.9;
+
+/// How far a ringing bell has swung, degrees, `t` seconds in: less each time.
+fn swing(t: f32) -> f32 {
+    24.0 * (t * 15.0).sin() * (-2.6 * t).exp() * (1.0 - t / RING_S).max(0.0)
+}
+
+/// What follows is drawn this much lower, px. Returns the transform to put back.
+pub(crate) unsafe fn shifted(t: &ID2D1RenderTarget, dy: f32) -> Matrix3x2 {
+    let mut was = Matrix3x2::identity();
+    t.GetTransform(&mut was);
+    t.SetTransform(&(Matrix3x2::translation(0.0, dy) * was));
+    was
 }
 
 fn strip(hwnd: HWND) -> APPBARDATA {
@@ -175,22 +211,35 @@ fn main_colour(px: &[u32]) -> Option<u32> {
     all.chunk_by(|a, b| a == b).max_by_key(|same| same.len()).map(|same| same[0])
 }
 
-/// The maximised windows on that screen, the front-most first, whatever smaller ones are over them.
-unsafe fn maximised_on(screen: HMONITOR) -> Vec<isize> {
+/// The maximised windows on that screen, the front-most first, whatever smaller ones are over them;
+/// and whether there's any window on it at all, or only the desktop.
+unsafe fn windows_on(screen: HMONITOR) -> (Vec<isize>, bool) {
     let leaving = LEAVING.with(|l| l.get());
-    let mut found = Vec::new();
+    let (mut found, mut any) = (Vec::new(), false);
     let mut next = GetTopWindow(None).ok();
     while let Some(h) = next.filter(|h| !h.is_invalid()) {
-        if h.0 as isize != leaving && IsZoomed(h).as_bool() && IsWindowVisible(h).as_bool() && MonitorFromWindow(h, MONITOR_DEFAULTTONULL) == screen {
+        let zoomed = IsZoomed(h).as_bool();
+        if h.0 as isize != leaving && (zoomed || !any && is_app(h)) && IsWindowVisible(h).as_bool() && MonitorFromWindow(h, MONITOR_DEFAULTTONULL) == screen {
             let mut cloaked = 0u32;
             let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
             if cloaked == 0 {
-                found.push(h.0 as isize);
+                any = true;
+                if zoomed {
+                    found.push(h.0 as isize);
+                }
             }
         }
         next = GetWindow(h, GW_HWNDNEXT).ok();
     }
-    found
+    (found, any)
+}
+
+/// A window you'd call open: one with a title that Alt+Tab shows, not minimised, nor the desktop.
+unsafe fn is_app(h: HWND) -> bool {
+    let style = WINDOW_EX_STYLE(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32);
+    let owned = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+    let listed = style.contains(WS_EX_APPWINDOW) || !owned && !style.contains(WS_EX_TOOLWINDOW);
+    listed && !IsIconic(h).as_bool() && h != GetShellWindow() && GetWindowTextLengthW(h) > 0
 }
 
 fn colour(c: u32) -> [f32; 3] {
@@ -201,7 +250,7 @@ fn colour(c: u32) -> [f32; 3] {
 /// run along it, or the main one if they jump about. None: too much is over it to tell.
 unsafe fn colours_along(window: HWND, bar: RECT, y: i32) -> Option<Colours> {
     let w = bar.right - bar.left;
-    let line = line_of_screen(bar.left, y, w)?;
+    let line = part_of_screen(bar.left, y, w, 1)?;
     let part = w as usize / STOPS;
     // The notch, a menu or another window may be over some of it.
     let clear = |x: i32| GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == window;
@@ -219,24 +268,25 @@ unsafe fn colours_along(window: HWND, bar: RECT, y: i32) -> Option<Colours> {
     })
 }
 
-/// A line of what's on the screen.
-pub(crate) unsafe fn line_of_screen(x: i32, y: i32, w: i32) -> Option<Vec<u32>> {
+/// A part of what's on the screen.
+pub(crate) unsafe fn part_of_screen(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u32>> {
     let (screen, dc) = (GetDC(None), CreateCompatibleDC(None));
-    let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -1, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+    let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
     let mut bits = std::ptr::null_mut();
-    let mut line = None;
+    let mut part = None;
     if let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
         let old = SelectObject(dc, bitmap.into());
-        if BitBlt(dc, 0, 0, w, 1, Some(screen), x, y, SRCCOPY).is_ok() {
+        if BitBlt(dc, 0, 0, w, h, Some(screen), x, y, SRCCOPY).is_ok() {
             let _ = GdiFlush();
-            line = Some(std::slice::from_raw_parts(bits as *const u32, w as usize).to_vec());
+            // SAFETY: the bitmap made above, this large.
+            part = Some(std::slice::from_raw_parts(bits as *const u32, (w * h) as usize).to_vec());
         }
         SelectObject(dc, old);
         let _ = DeleteObject(bitmap.into());
     }
     let _ = DeleteDC(dc);
     ReleaseDC(None, screen);
-    line
+    part
 }
 
 impl App {
@@ -245,11 +295,11 @@ impl App {
         if self.prefs.redesigned == self.desk.is_some() {
             return;
         }
-        self.menu = None;
+        (self.menu, self.menu_was) = (None, None);
         self.start = None;
+        apps::leave(); // it fills the list of the desk that goes
         self.desk = if self.prefs.redesigned { self.new_desk().ok() } else { None };
         self.update_key_catcher();
-        self.follow_mods();
         if self.desk.is_some() {
             self.place_bar(true);
             self.update_hiding();
@@ -258,7 +308,7 @@ impl App {
             // Not before the strip is ours: taking it needs the tray window out of the way, and
             // an app that answers in that moment would be missed.
             desk.tray.ask();
-            apps::load(&desk.apps, desk.sheet.hwnd, WM_MENU);
+            apps::load(&desk.apps, self.pins(), false, desk.sheet.hwnd, WM_MENU);
         }
         self.position_window();
         self.covered = !self.covered; // look again: maximised apps count differently now
@@ -269,14 +319,22 @@ impl App {
     unsafe fn new_desk(&self) -> Result<Desk> {
         let sheet = Sheet::new(w!("OpenNotchBar"), bar_proc, WS_EX_NOACTIVATE)?;
         TASKBAR_CREATED.with(|m| m.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
-        let dock = DockView::new(sheet.hwnd)?;
+        let dock = DockView::new(sheet.hwnd, self.prefs.dock.clone())?;
         WINDOWS.with(|w| w.set([sheet.hwnd, dock.sheet.hwnd, dock.strip.hwnd].map(|h| h.0 as isize)));
         Ok(Desk {
             shown: None,
             hits: Vec::new(),
             hover: None,
             glow: std::array::from_fn(|_| Spring::new(0.0)),
+            pressed: None,
+            press: Spring::new(0.0),
             reach: std::array::from_fn(|_| Spring::new(0.0)),
+            name_was: String::new(),
+            name: Spring::new(100.0),
+            arrow: Spring::new(0.0),
+            dot: Spring::new(0.0),
+            ring: None,
+            rolling: 0.0,
             tone: Tone::new(),
             tracking: false,
             below: 0,
@@ -288,13 +346,16 @@ impl App {
             there: Vec::new(),
             known: HashMap::new(),
             gone: None,
-            hiding: Hiding::new(),
+            hiding: Hiding::coming(),
             strip_taken: false,
 
             front: (0, String::new()),
             dock,
             tray: TrayHost::start(sheet.hwnd, WM_MENU),
             apps: apps::Apps::default(),
+            notes: notes::Notes::start(sheet.hwnd, WM_MENU),
+            theirs: winstart::Theirs::start(HWND(window::NOTCH_HWND.with(|h| h.get()) as *mut _)),
+            seen: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64),
             taskbar: dock::taskbar().map(|h| h.0 as isize),
             sheet,
         })
@@ -360,12 +421,13 @@ impl App {
         if !on {
             self.close_menu(false);
             self.close_start(false);
+            self.peek.want(None);
         }
         if let Some(desk) = &self.desk {
             let how = if on { SW_SHOWNOACTIVATE } else { SW_HIDE };
-            let _ = ShowWindow(desk.sheet.hwnd, how);
+            glass::show_window(desk.sheet.hwnd, how);
             for part in [&desk.dock.strip, &desk.dock.sheet] {
-                let _ = ShowWindow(part.hwnd, how);
+                glass::show_window(part.hwnd, how);
             }
             if on {
                 stay_on_top(self.hwnd);
@@ -414,11 +476,13 @@ impl App {
     /// The strips: clear, or the colours of the maximised window next to them. True while they
     /// change.
     unsafe fn follow_windows(&mut self) -> bool {
-        let all = maximised_on(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY));
+        let (all, any) = windows_on(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY));
         // Nor is there over a full-screen app: that shows between them.
         let over = self.over_full.is_some();
         let (bar_hides, dock_hides) = (self.prefs.bar_hides || over, self.prefs.dock_hides || over);
         let Some(desk) = &mut self.desk else { return false };
+        // The dock comes out over an empty desktop, and goes again when something opens.
+        let came = std::mem::replace(&mut desk.dock.alone, !any) == any && dock_hides;
         // Behind something that hides there is no strip to fill, nor one to leave behind.
         if bar_hides {
             desk.tone.clear();
@@ -444,7 +508,7 @@ impl App {
             self.watch_windows();
             let Some(desk) = &mut self.desk else { return false };
             desk.there = all;
-            return !desk.tone.is_settled() || !desk.dock.tone.is_settled();
+            return came || !desk.tone.is_settled() || !desk.dock.tone.is_settled();
         }
         desk.there = all;
         let due = !desk.taken || now < desk.watch || desk.tone.due(!bar_hides, TONE_EVERY) || desk.dock.tone.due(!dock_hides, TONE_EVERY);
@@ -488,7 +552,7 @@ impl App {
             }
             (desk.tone.seen, desk.dock.tone.seen) = (Some(now), Some(now));
         }
-        !desk.tone.is_settled() || !desk.dock.tone.is_settled()
+        came || !desk.tone.is_settled() || !desk.dock.tone.is_settled()
     }
 
     /// Something the bar shows may have changed: draw it again if so.
@@ -520,7 +584,7 @@ impl App {
             None => {}
         }
         // After one of its menus the taskbar itself is in front: that's no app.
-        if desk.front.0 != front.0 as isize && !front.is_invalid() && dock::taskbar() != Some(front) {
+        if desk.front.0 != front.0 as isize && !front.is_invalid() && dock::taskbar() != Some(front) && !winstart::is(front) {
             let mut pid = 0;
             GetWindowThreadProcessId(front, Some(&mut pid));
             if pid != std::process::id() {
@@ -543,10 +607,25 @@ impl App {
         if other {
             desk.dock.front = desk.front.0;
         }
-        let shown = Shown { app: desk.front.1.clone(), lang: if items.contains(&BarItem::Lang) { language(front) } else { None }, clock, battery, items };
+        let bell = items.contains(&BarItem::Bell);
+        desk.notes.set_wanted(bell);
+        let shown = Shown { news: bell && desk.notes.newest() > desk.seen, app: desk.front.1.clone(), lang: if items.contains(&BarItem::Lang) { language(front) } else { None }, clock, battery, items };
         let changed = desk.shown.as_ref() != Some(&shown);
         if changed {
-            desk.shown = Some(shown);
+            if let Some(was) = desk.shown.replace(shown.clone()) {
+                if was.app != shown.app {
+                    desk.name_was = was.app;
+                    desk.name = Spring::new(0.0);
+                    desk.name.set_target(100.0, spring::MOVE);
+                }
+                if was.clock != shown.clock {
+                    desk.rolling = ROLL_S;
+                }
+                if shown.news && !was.news {
+                    desk.ring = Some(0.0);
+                }
+            }
+            desk.dot.set_target(if shown.news { 100.0 } else { 0.0 }, if shown.news { spring::APPEAR } else { spring::VANISH });
             let _ = self.draw_bar();
         }
         if changed {
@@ -560,9 +639,11 @@ impl App {
     /// Step the highlights, the pieces' ends and the strip's colour. True while any is moving.
     pub(crate) unsafe fn step_bar(&mut self, dt: f32) -> bool {
         let Some(desk) = &mut self.desk else { return false };
-        let all = |d: &Desk| d.glow.iter().chain(&d.reach).all(Spring::is_settled);
+        let open = self.menu.as_ref().is_some_and(|m| m.kind == Kind::Tray && !m.closing());
+        let all = |d: &Desk| d.glow.iter().chain(&d.reach).chain([&d.press, &d.name, &d.arrow, &d.dot]).all(Spring::is_settled) && d.ring.is_none() && d.rolling <= 0.0;
+        desk.arrow.set_target(if open { 100.0 } else { 0.0 }, spring::MOVE);
         let used = desk.hover.is_some() || self.menu.as_ref().is_some_and(|m| m.kind != Kind::App);
-        if self.over_full.is_none() {
+        if self.over_full.is_none() && self.quitting.is_none() {
             desk.hiding.follow(used || !self.prefs.bar_hides);
         }
         let hiding = desk.hiding.step(dt);
@@ -572,12 +653,18 @@ impl App {
         }
         let Some(desk) = &mut self.desk else { return false };
         if all(desk) && desk.tone.is_settled() && !hiding {
+            desk.sheet.rest();
             return false;
         }
-        desk.glow.iter_mut().chain(&mut desk.reach).for_each(|g| g.step(dt));
+        desk.glow.iter_mut().chain(&mut desk.reach).chain([&mut desk.press, &mut desk.name, &mut desk.arrow, &mut desk.dot]).for_each(|g| g.step(dt));
+        desk.ring = desk.ring.map(|t| t + dt).filter(|t| *t < RING_S);
+        desk.rolling -= dt;
         desk.tone.step(dt);
         let moving = !all(desk) || !desk.tone.is_settled() || hiding;
         let _ = self.draw_bar();
+        if let Some(desk) = self.desk.as_ref().filter(|_| !moving) {
+            desk.sheet.rest();
+        }
         moving
     }
 
@@ -629,6 +716,9 @@ impl App {
         if has(BarItem::Search) {
             right.push((BarItem::Search, button));
         }
+        if has(BarItem::Bell) {
+            right.push((BarItem::Bell, button));
+        }
         if has(BarItem::Tray) {
             right.push((BarItem::Tray, button));
         }
@@ -669,16 +759,44 @@ impl App {
                     hits.push((x0, x1, item));
                 }
                 self.ink(0xFFFFFF, 0.88 + 0.12 * on);
-                let icon = |i: Icon, size: f32| self.gfx.icon(t, i, (x0 + x1) / 2.0, mid, (size + 2.0 * on) * s, brush);
+                // Each icon does its own thing under the pointer, and gives when it's pressed.
+                let give = 1.0 - if desk.pressed == Some(item) { 0.2 * (desk.press.value / 100.0).clamp(0.0, 1.0) } else { 0.0 };
+                let icon = |i: Icon, size: f32, degrees: f32| self.turned(t, ((x0 + x1) / 2.0, mid), degrees, give * (1.0 + 0.13 * on), || self.gfx.icon(t, i, (x0 + x1) / 2.0, mid, size * s, brush));
                 let words = |text: &str, x: f32| self.gfx.text(t, text, &fonts.pill, rect(x, 0.0, x1, h - s), brush);
                 match item {
-                    BarItem::Start => icon(Icon::Apps, 14.0),
-                    BarItem::Search => icon(Icon::Search, 14.0),
-                    BarItem::Tray => icon(Icon::ChevronDown, 13.0),
-                    BarItem::Power => icon(Icon::Power, 14.0),
-                    BarItem::Settings => icon(Icon::Gear, 14.0),
-                    BarItem::App => words(&shown.app, x0 + 5.0 * s),
-                    BarItem::Clock => words(&shown.clock, x0 + 8.0 * s),
+                    BarItem::Start => icon(Icon::Apps, 14.0, 90.0 * on),
+                    BarItem::Search => icon(Icon::Search, 14.0, -16.0 * on),
+                    BarItem::Tray => icon(Icon::ChevronDown, 13.0, 1.8 * desk.arrow.value),
+                    BarItem::Bell => {
+                        icon(Icon::Bell, 14.0, desk.ring.map_or(10.0 * on, swing));
+                        let dot = (desk.dot.value / 100.0).max(0.0);
+                        if dot > 0.02 {
+                            self.brush.SetColor(&self.accent_now());
+                            self.brush.SetOpacity(1.0);
+                            t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: (x0 + x1) / 2.0 + 5.5 * s, Y: mid - 5.5 * s }, radiusX: 3.2 * dot * s, radiusY: 3.2 * dot * s }, brush);
+                        }
+                    }
+                    BarItem::Power => icon(Icon::Power, 14.0, 0.0),
+                    BarItem::Settings => icon(Icon::Gear, 14.0, 60.0 * on),
+                    BarItem::App => {
+                        // The name before goes up and out, this one comes from below.
+                        let k = (desk.name.value / 100.0).clamp(0.0, 1.0);
+                        let was = shifted(t, -14.0 * k * s);
+                        if k < 0.99 {
+                            self.ink(0xFFFFFF, 0.88 * (1.0 - k));
+                            self.gfx.text(t, &desk.name_was, &fonts.pill, rect(x0 + 5.0 * s, 0.0, x0 + 400.0 * s, h - s), brush);
+                        }
+                        t.SetTransform(&was);
+                        let was = shifted(t, 14.0 * (1.0 - k) * s);
+                        self.ink(0xFFFFFF, 0.88 * k);
+                        words(&shown.app, x0 + 5.0 * s);
+                        t.SetTransform(&was);
+                    }
+                    // Digit by digit only while they roll: they're all as wide as each other.
+                    BarItem::Clock if desk.rolling <= 0.0 => words(&shown.clock, x0 + 8.0 * s),
+                    BarItem::Clock => {
+                        self.draw_rolling(t, brush, "bar", &shown.clock, &fonts.pill, x0 + 8.0 * s, 0.0, h - s, 0.88);
+                    }
                     BarItem::Lang => self.gfx.text(t, shown.lang.as_deref().unwrap_or_default(), &fonts.ring_value, rect(x0, 0.0, x1, h - s), brush),
                     BarItem::Battery => {
                         let (percent, charging) = shown.battery.unwrap_or_default();
@@ -727,12 +845,25 @@ impl App {
         }
     }
 
+    unsafe fn bar_press(&mut self, x: Option<f32>) {
+        let Some(desk) = &mut self.desk else { return };
+        if let Some(x) = x {
+            desk.pressed = desk.hits.iter().find(|(a, b, _)| x >= *a && x < *b).map(|h| h.2);
+        }
+        desk.press.set_target(if x.is_some() { 100.0 } else { 0.0 }, look::TOUCH);
+        self.start_animation();
+    }
+
+    /// The button came up at `x`: a click if it went down on the same item.
     unsafe fn bar_click(&mut self, x: f32) {
-        let Some((x0, x1, item)) = self.desk.as_ref().and_then(|d| d.hits.iter().find(|(a, b, _)| x >= *a && x < *b).copied()) else { return };
+        self.bar_press(None);
+        let pressed = self.desk.as_ref().and_then(|d| d.pressed);
+        let Some((x0, x1, item)) = self.desk.as_ref().and_then(|d| d.hits.iter().find(|(a, b, _)| x >= *a && x < *b).copied()).filter(|h| Some(h.2) == pressed) else { return };
         match item {
             BarItem::Start => self.toggle_start(false),
             BarItem::Search => self.toggle_start(true),
             BarItem::Tray => self.toggle_menu(Kind::Tray, x0, x1),
+            BarItem::Bell => self.toggle_menu(Kind::Notes, x0, x1),
             BarItem::Lang => self.toggle_menu(Kind::Lang, x0, x1),
             BarItem::Power => self.toggle_menu(Kind::Power, x0, x1),
             BarItem::Settings => self.toggle_prefs(),
@@ -771,6 +902,10 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 });
                 return LRESULT(0);
             }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                window::with_app(|app| app.bar_press(Some(window::mouse_pos(lparam).0)));
+                return LRESULT(0);
+            }
             WM_LBUTTONUP => {
                 window::with_app(|app| app.bar_click(window::mouse_pos(lparam).0));
                 return LRESULT(0);
@@ -778,7 +913,9 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             WM_MENU => {
                 window::with_app(|app| {
                     app.menu_changed();
+                    app.refresh_bar();
                     app.start_changed();
+                    app.choose_ready();
                 });
                 return LRESULT(0);
             }
@@ -805,6 +942,14 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+impl crate::App {
+    /// Nothing of ours has been open for a while: only what the closed notch, bar and dock need stays.
+    pub(crate) unsafe fn rest_desk(&mut self) {
+        // Icons in the sizes they were drawn at: those still needed are made again when they're drawn.
+        self.pics.borrow_mut().clear();
     }
 }
 

@@ -1,6 +1,9 @@
 //! Drawing helpers for the notch: icons (vector, from SVG path data), text and album art.
 
-use windows::core::{w, Result, HSTRING, PCWSTR};
+use std::cell::RefCell;
+use std::collections::hash_map::{Entry, HashMap};
+
+use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
 use windows::core::BOOL;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -9,12 +12,20 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub fn rgb(hex: u32, alpha: f32) -> D2D1_COLOR_F {
+    if let Some(faint) = crate::glass::patch(hex) {
+        return D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha * faint };
+    }
     D2D1_COLOR_F {
         r: ((hex >> 16) & 0xFF) as f32 / 255.0,
         g: ((hex >> 8) & 0xFF) as f32 / 255.0,
         b: (hex & 0xFF) as f32 / 255.0,
         a: alpha,
     }
+}
+
+/// Is it one that has colours of its own, or makes the one before it?
+fn is_emoji(c: char) -> bool {
+    matches!(c as u32, 0x1F000..=0x1FBFF | 0x2300..=0x23FF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0xFE0F)
 }
 
 pub fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
@@ -63,11 +74,67 @@ pub enum Icon {
     Search,
     Apps,
     Info,
+    Bell,
+    Palette,
+    Home,
+    Chip,
+    Tray,
+    Clock,
+    Star,
+    Send,
+    Todo,
+    Plus,
+    Cloud,
+    Rain,
+    Snow,
+    Fog,
+    Storm,
+    Dropper,
+    Scan,
+    Layout,
+    Keyboard,
+    Globe,
+    Equals,
+    Face,
+    Shield,
+    Folder,
+    Trash,
+    Code,
+    Pilot,
+    Arch,
 }
 
 /// Icons as 24×24 SVG-style paths (same shapes as the design).
 /// `true` = filled, `false` = drawn as a 2px line.
-const ICONS: [(Icon, bool, &str); 43] = [
+const ICONS: [(Icon, bool, &str); 71] = [
+    (Icon::Shield, false, "M12 3 L19 5.8 V11.5 A9.5 9.5 0 0 1 12 20.8 A9.5 9.5 0 0 1 5 11.5 V5.8 Z"),
+    (Icon::Folder, false, "M3.5 7 A1.8 1.8 0 0 1 5.3 5.2 H9.2 L11.4 7.6 H18.7 A1.8 1.8 0 0 1 20.5 9.4 V17 A1.8 1.8 0 0 1 18.7 18.8 H5.3 A1.8 1.8 0 0 1 3.5 17 Z"),
+    (Icon::Trash, false, "M4.5 7 H19.5 M9.5 7 V4.5 H14.5 V7 M6.5 7 L7.4 19.5 H16.6 L17.5 7 M10.2 10.5 V16 M13.8 10.5 V16"),
+    (Icon::Code, false, "M5 7 L10 12 L5 17 M12.5 17.5 H19"),
+    (Icon::Pilot, false, "M4 13.5 A8 7.5 0 0 1 20 13.5 V16.2 A9.5 6 0 0 1 4 16.2 Z M9.2 13 V15.6 M14.8 13 V15.6"),
+    (Icon::Arch, false, "M3.5 20 A22.8 22.8 0 0 0 8.4 7 A3.65 3.65 0 0 1 15.6 7 A22.8 22.8 0 0 0 20.5 20 A14 14 0 0 1 15.4 15.6 A4.2 4.2 0 0 0 8.6 15.6 A14 14 0 0 1 3.5 20 Z"),
+    (Icon::Face, false, "M12 3 A9 9 0 1 1 12 21 A9 9 0 1 1 12 3 Z M9 9.5 V10 M15 9.5 V10 M8 14 A4.8 4.8 0 0 0 16 14"),
+    (Icon::Equals, false, "M6 9.5 H18 M6 14.5 H18"),
+    (Icon::Todo, false, "M3.5 6.5 L5.5 8.5 L8.5 4.5 M12 6.5 H21 M3.5 16.5 L5.5 18.5 L8.5 14.5 M12 16.5 H21"),
+    (Icon::Plus, false, "M12 5 V19 M5 12 H19"),
+    (Icon::Cloud, false, "M7 18 H17 A4 4 0 0 0 17.6 10.1 A6 6 0 0 0 6.2 9.6 A4.3 4.3 0 0 0 7 18 Z"),
+    (Icon::Rain, false, "M7 14 H17 A3.7 3.7 0 0 0 17.5 6.8 A5.8 5.8 0 0 0 6.4 6.4 A3.9 3.9 0 0 0 7 14 Z M8.5 17.5 L7.5 20.5 M12.5 17.5 L11.5 20.5 M16.5 17.5 L15.5 20.5"),
+    (Icon::Snow, false, "M7 14 H17 A3.7 3.7 0 0 0 17.5 6.8 A5.8 5.8 0 0 0 6.4 6.4 A3.9 3.9 0 0 0 7 14 Z M8 18 V18.1 M12 20 V20.1 M16 18 V18.1"),
+    (Icon::Fog, false, "M7 13 H17 A3.7 3.7 0 0 0 17.5 5.8 A5.8 5.8 0 0 0 6.4 5.4 A3.9 3.9 0 0 0 7 13 Z M5 17 H19 M8 20.5 H16"),
+    (Icon::Storm, false, "M7 14 H17 A3.7 3.7 0 0 0 17.5 6.8 A5.8 5.8 0 0 0 6.4 6.4 A3.9 3.9 0 0 0 7 14 Z M12.5 15 L10 18.5 H13.5 L11.5 22"),
+    (Icon::Dropper, false, "M20.5 3.5 A2.6 2.6 0 0 0 16.8 3.5 L13.5 6.8 L17.2 10.5 L20.5 7.2 A2.6 2.6 0 0 0 20.5 3.5 M12 5.5 L18.5 12 M14 7.5 L5 16.5 V19 H7.5 L16.5 10"),
+    (Icon::Scan, false, "M4 8 V4 H8 M16 4 H20 V8 M20 16 V20 H16 M8 20 H4 V16 M8 9 H16 M8 12 H16 M8 15 H13"),
+    (Icon::Layout, false, "M4 5 H20 V19 H4 Z M12 5 V19 M12 12 H20"),
+    (Icon::Keyboard, false, "M3 7 H21 V17 H3 Z M7 10.5 V10.6 M12 10.5 V10.6 M17 10.5 V10.6 M8 14 H16"),
+    (Icon::Globe, false, "M12 3 A9 9 0 1 1 12 21 A9 9 0 1 1 12 3 Z M3 12 H21 M12 3 A13 13 0 0 1 12 21 M12 3 A13 13 0 0 0 12 21"),
+    (Icon::Home, false, "M4 11 L12 4 L20 11 V20 H14.5 V14.5 H9.5 V20 H4 Z"),
+    (Icon::Chip, false, "M7 7 H17 V17 H7 Z M10 3 V7 M14 3 V7 M10 17 V21 M14 17 V21 M3 10 H7 M3 14 H7 M17 10 H21 M17 14 H21"),
+    (Icon::Tray, false, "M4 13 L6.5 5 H17.5 L20 13 V19 H4 Z M4 13 H9 A3 3 0 0 0 15 13 H20"),
+    (Icon::Clock, false, "M12 3 A9 9 0 1 1 12 21 A9 9 0 1 1 12 3 Z M12 7 V12 L15.5 14"),
+    (Icon::Star, false, "M12 3.5 V20.5 M4.6 7.75 L19.4 16.25 M19.4 7.75 L4.6 16.25"),
+    (Icon::Send, false, "M12 20 V5 M6 11 L12 5 L18 11"),
+    (Icon::Bell, false, "M6 16 V11 A6 6 0 0 1 18 11 V16 L20 18.5 H4 L6 16 M10 21.5 H14 M12 3 V5"),
+    (Icon::Palette, false, "M12 3 A9 9 0 1 0 12 21 A2 2 0 0 0 13.5 17.6 A2 2 0 0 1 15 14.5 H17.5 A3.5 3.5 0 0 0 21 11 A9 8 0 0 0 12 3 M7.5 11.5 V11.6 M10 7.5 V7.6 M14.5 7.5 V7.6"),
     (Icon::Info, false, "M12 3 A9 9 0 1 1 12 21 A9 9 0 1 1 12 3 Z M12 11 V16.5 M12 7.4 V7.8"),
     (Icon::Previous, true, "M19 20 L9 12 L19 4 Z M4 4 H6.5 V20 H4 Z"),
     (Icon::Next, true, "M5 4 L15 12 L5 20 Z M17.5 4 H20 V20 H17.5 Z"),
@@ -188,14 +255,18 @@ pub struct Fonts {
     pub small_center: IDWriteTextFormat,
 }
 
+/// A text, its font, and its size and colour.
+type Line = (String, usize, [u32; 6]);
+
 pub struct Gfx {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
-    family: HSTRING,
     pub fonts: Fonts,
     icons: Vec<(Icon, bool, ID2D1PathGeometry)>,
     round: ID2D1StrokeStyle,
     dashed: ID2D1StrokeStyle,
+    /// Lines with emoji in them, drawn.
+    lines: RefCell<HashMap<Line, ID2D1Bitmap>>,
 }
 
 impl Gfx {
@@ -231,13 +302,7 @@ impl Gfx {
             },
             Some(&[3.0, 2.5]),
         )?;
-        Ok(Gfx { factory: factory.clone(), dwrite, family, fonts, icons, round, dashed })
-    }
-
-    /// Text sizes follow the monitor's scaling.
-    pub unsafe fn set_scale(&mut self, scale: f32) -> Result<()> {
-        self.fonts = make_fonts(&self.dwrite, &self.family, scale)?;
-        Ok(())
+        Ok(Gfx { factory: factory.clone(), dwrite, fonts, icons, round, dashed, lines: Default::default() })
     }
 
     /// Draw an icon centred at (cx, cy), `size` px across.
@@ -327,6 +392,43 @@ impl Gfx {
         target.DrawText(&wide, format, &r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     }
 
+    /// Like `text`, for what people write: emoji in their colours. Drawing one of those takes
+    /// milliseconds, so such a line is drawn once and kept as a picture.
+    pub unsafe fn rich(&self, target: &ID2D1RenderTarget, text: &str, format: &IDWriteTextFormat, r: D2D_RECT_F, brush: &ID2D1Brush) {
+        /// So many are kept.
+        const MOST: usize = 48;
+        if !text.chars().any(is_emoji) {
+            return self.text(target, text, format, r, brush);
+        }
+        let Ok(ink) = brush.cast::<ID2D1SolidColorBrush>().map(|b| b.GetColor()) else { return };
+        let (w, h) = ((r.right - r.left).ceil().max(1.0), (r.bottom - r.top).ceil().max(1.0));
+        let key = (text.to_string(), format.as_raw() as usize, [w, h, ink.r, ink.g, ink.b, ink.a].map(f32::to_bits));
+        let mut lines = self.lines.borrow_mut();
+        if lines.len() >= MOST && !lines.contains_key(&key) {
+            lines.clear();
+        }
+        let line = match lines.entry(key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let draw = || -> Result<ID2D1Bitmap> {
+                    let on = target.CreateCompatibleRenderTarget(Some(&D2D_SIZE_F { width: w, height: h }), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)?;
+                    on.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                    let ink = on.CreateSolidColorBrush(&ink, None)?;
+                    let wide: Vec<u16> = text.encode_utf16().collect();
+                    on.BeginDraw();
+                    on.Clear(None);
+                    on.DrawText(&wide, format, &rect(0.0, 0.0, w, h), &ink, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
+                    on.EndDraw(None, None)?;
+                    on.GetBitmap()
+                };
+                let Ok(line) = draw() else { return self.text(target, text, format, r, brush) };
+                e.insert(line)
+            }
+        };
+        let (x, y) = (r.left.round(), r.top.round());
+        target.DrawBitmap(&*line, Some(&rect(x, y, x + w, y + h)), brush.GetOpacity(), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+    }
+
     /// One line of text laid out once, to draw and measure many times (no wrapping).
     pub unsafe fn layout(&self, text: &str, format: &IDWriteTextFormat, height: f32) -> Option<IDWriteTextLayout> {
         let wide: Vec<u16> = text.encode_utf16().collect();
@@ -358,6 +460,12 @@ pub unsafe fn bitmap(target: &ID2D1RenderTarget, pixels: &[u8], size: u32) -> Re
             dpiY: 96.0,
         },
     )
+}
+
+/// A picture without transparency, its rows one after another: blue, green, red and nothing.
+pub unsafe fn picture(target: &ID2D1RenderTarget, pixels: *const core::ffi::c_void, w: u32, h: u32) -> Result<ID2D1Bitmap> {
+    let how = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: 96.0, dpiY: 96.0 };
+    target.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(pixels), w * 4, &how)
 }
 
 /// Draw a square bitmap into a rounded square.
@@ -537,6 +645,23 @@ unsafe fn svg_path(factory: &ID2D1Factory, d: &str, filled: bool) -> Result<ID2D
     }
     sink.Close()?;
     Ok(geometry)
+}
+
+impl crate::App {
+    /// Nothing has been open or drawn for a while: what's drawn with goes, and room on the window
+    /// that isn't needed. Windows keeps showing the last picture.
+    pub(crate) unsafe fn rest_drawing(&mut self) {
+        if self.animating || self.grab.is_some() {
+            return self.rest_later();
+        }
+        let size = self.room();
+        if size != (self.px_w, self.px_h) && self.fit_surface(size).is_ok() && crate::glass::on() {
+            self.redraw(); // the glass goes by where things are on the window
+        }
+        if !crate::glass::keeps_outlines() {
+            self.drop_drawing();
+        }
+    }
 }
 
 #[cfg(test)]
