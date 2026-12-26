@@ -247,6 +247,9 @@ enum Target {
     Kept(usize),
 }
 
+/// Width and height, px.
+type Size = (i32, i32);
+
 enum Cell {
     Parts(Vec<Zone>),
     Kept(usize),
@@ -294,7 +297,7 @@ pub(crate) struct Tiles {
     bar: Option<Bar>,
     mark: Option<Mark>,
     /// Windows we put somewhere: how large they are there, and were before.
-    sizes: HashMap<isize, ((i32, i32), (i32, i32))>,
+    sizes: HashMap<isize, (Size, Size)>,
 }
 
 impl Drop for Tiles {
@@ -305,7 +308,7 @@ impl Drop for Tiles {
     }
 }
 
-fn size(r: &RECT) -> (i32, i32) {
+fn size(r: &RECT) -> Size {
     (r.right - r.left, r.bottom - r.top)
 }
 
