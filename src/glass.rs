@@ -80,6 +80,7 @@ thread_local! {
     static PANES: RefCell<Panes> = RefCell::new(Panes::default());
     /// What was drawn on the sheet being drawn.
     static DRAWN: RefCell<Vec<Shape>> = const { RefCell::new(Vec::new()) };
+    static GROWING: RefCell<Growing> = RefCell::default();
 }
 
 /// A black shape was drawn on `t`, as solid as `tint()`.
@@ -234,7 +235,14 @@ pub(crate) fn holding() -> bool {
 pub(crate) unsafe fn step(dt: f32) -> bool {
     PANES.with(|p| {
         let Ok(mut p) = p.try_borrow_mut() else { return false };
-        let Some(since) = p.stills.since else { return false };
+        let p = &mut *p;
+        let mut left = false;
+        if let Some((maker, _)) = &p.maker {
+            for pane in p.all.values_mut() {
+                left |= pane.view.tidy(maker);
+            }
+        }
+        let Some(since) = p.stills.since else { return left };
         p.stills.all.retain(|s| s.holds());
         let there = !on() || p.cuts.iter().all(|(w, shapes)| shapes.is_empty() || !IsWindowVisible(HWND(*w as *mut _)).as_bool() || p.all.contains_key(w));
         if p.stills.gone.is_none() && (there && since.elapsed() > SETTLED || since.elapsed() > PATIENCE) {
@@ -255,7 +263,7 @@ pub(crate) unsafe fn step(dt: f32) -> bool {
         if p.stills.all.is_empty() {
             p.stills = Stills::default();
         }
-        p.stills.since.is_some()
+        left || p.stills.since.is_some()
     })
 }
 
@@ -400,6 +408,7 @@ impl Pane {
         if self.view.root.Size()? != size {
             self.view.root.SetSize(size)?;
             self.view.dark.SetSize(size)?;
+            self.view.base.SetSize(size)?;
         }
         if self.shown.as_ref() == Some(&now) {
             return Ok(());
@@ -522,6 +531,23 @@ impl Cut {
     }
 }
 
+/// Something behind one of them has changed (`behind::watch`). True if there's more to do (`step`).
+pub(crate) unsafe fn renew() -> bool {
+    PANES.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return false };
+        let Panes { maker: Some((maker, _)), all, .. } = &mut *p else { return false };
+        let mut some = false;
+        for (window, pane) in all.iter_mut() {
+            let window = HWND(*window as *mut _);
+            some |= IsWindowVisible(pane.hwnd).as_bool() && pane.view.renew(maker, window).unwrap_or(false);
+        }
+        if some {
+            let _ = maker.commit();
+        }
+        some
+    })
+}
+
 /// Windows' window manager or its desktop has started again: all panes are made anew.
 pub(crate) fn again() {
     PANES.with(|p| {
@@ -556,9 +582,73 @@ unsafe fn put_below(pane: HWND, window: HWND, show: bool) {
     let _ = SetWindowPos(pane, Some(window), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW });
 }
 
+/// What a layered window gets: where it is, its pixels, and how solid it is. None: as it was.
+#[derive(Clone, Copy)]
+pub(crate) struct Layer {
+    pub(crate) to: Option<POINT>,
+    pub(crate) pixels: Option<(HDC, SIZE)>,
+    pub(crate) alpha: u8,
+}
+
+impl Layer {
+    unsafe fn put(&self, window: HWND) -> Result<()> {
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: self.alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let (from, pixels) = (POINT::default(), self.pixels.as_ref());
+        UpdateLayeredWindow(window, None, self.to.as_ref().map(|p| p as *const _), pixels.map(|p| &raw const p.1), pixels.map(|p| p.0), pixels.map(|_| &raw const from), COLORREF(0), Some(&blend), ULW_ALPHA)
+    }
+}
+
+/// Windows shows a pane and the window over it as they come, at times in two frames. The pane may
+/// be larger than its window for one, which hardly shows under the shadow, but never smaller: that's a
+/// bright line around it. So what grows gets its pane now, and its own pixels as the next frame begins.
+#[derive(Default)]
+struct Growing {
+    /// In a frame of an animation: there will be a next one.
+    on: bool,
+    all: Vec<(HWND, RECT, Layer)>,
+}
+
+/// A frame of an animation begins, and what the one before left is put on the screen; or it ends,
+/// and no other comes (`on`: false).
+pub(crate) unsafe fn frame(on: bool) {
+    let left = GROWING.with(|g| {
+        let mut g = g.borrow_mut();
+        g.on = on;
+        std::mem::take(&mut g.all)
+    });
+    for (window, place, layer) in left {
+        let _ = layer.put(window);
+        PANES.with(|p| p.try_borrow_mut().map(|mut p| p.show(window, place)).ok());
+    }
+}
+
+/// How much of its window that covers, about.
+fn area(shapes: &[Shape]) -> f32 {
+    shapes.iter().map(|s| { let b = s.cut.bounds(); (b.right - b.left) * (b.bottom - b.top) }).sum()
+}
+
+/// `window` gets this `layer`, with these shapes on it, as solid as `alpha`, and what's behind them.
+pub(crate) unsafe fn layer(window: HWND, shapes: &[Shape], alpha: f32, layer: Layer, size: (i32, i32)) -> Result<()> {
+    let at = layer.to.map(|p| (p.x, p.y));
+    let was = PANES.with(|p| p.try_borrow().ok()?.all.get(&(window.0 as isize)).filter(|p| IsWindowVisible(p.hwnd).as_bool()).map(|p| area(&p.shapes)));
+    let grows = GROWING.with(|g| {
+        let mut g = g.borrow_mut();
+        g.all.retain(|a| a.0 != window);
+        g.on && was.is_some_and(|was| area(shapes) > was)
+    });
+    follow(window, shapes, alpha, at, size, |place| {
+        if grows {
+            GROWING.with(|g| g.borrow_mut().all.push((window, place, layer)));
+            return Ok(false);
+        }
+        layer.put(window).map(|_| true)
+    })
+}
+
 /// `show` puts `window` at `place` (or leaves it there: None) with these shapes on it, as solid as
-/// `alpha`. What's behind them is made ready first and shown right after, so the two never part.
-pub(crate) unsafe fn follow(window: HWND, shapes: &[Shape], alpha: f32, at: Option<(i32, i32)>, size: (i32, i32), show: impl FnOnce() -> Result<()>) -> Result<()> {
+/// `alpha`. What's behind them is made ready first and shown right after, so the two never part; or
+/// later, if it says so (false).
+unsafe fn follow(window: HWND, shapes: &[Shape], alpha: f32, at: Option<(i32, i32)>, size: (i32, i32), show: impl FnOnce(RECT) -> Result<bool>) -> Result<()> {
     let (x, y) = at.unwrap_or_else(|| {
         let mut r = RECT::default();
         let _ = GetWindowRect(window, &mut r);
@@ -576,8 +666,9 @@ pub(crate) unsafe fn follow(window: HWND, shapes: &[Shape], alpha: f32, at: Opti
         })
     };
     panes(&mut |p| p.ready(window, shapes, alpha, place).and_then(|_| p.change(window, place)));
-    show()?;
-    panes(&mut |p| p.show(window, place));
+    if show(place)? {
+        panes(&mut |p| p.show(window, place));
+    }
     Ok(())
 }
 
@@ -587,7 +678,7 @@ pub(crate) unsafe fn move_window(window: HWND, (x, y): (i32, i32)) {
     let mut r = RECT::default();
     let _ = GetWindowRect(window, &mut r);
     let (pane, shapes, alpha) = PANES.with(|p| p.try_borrow().ok().and_then(|p| p.all.get(&(window.0 as isize)).map(|p| (Some(p.hwnd), p.shapes.clone(), p.alpha)))).unwrap_or_default();
-    let _ = follow(window, &shapes, alpha, Some((x, y)), (r.right - r.left, r.bottom - r.top), || {
+    let _ = follow(window, &shapes, alpha, Some((x, y)), (r.right - r.left, r.bottom - r.top), |_| {
         let how = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         let mut both = DeferWindowPos(BeginDeferWindowPos(2)?, window, None, x, y, 0, 0, how)?;
         if let Some(pane) = pane {
@@ -595,7 +686,7 @@ pub(crate) unsafe fn move_window(window: HWND, (x, y): (i32, i32)) {
             GetWindowRect(pane, &mut p)?;
             both = DeferWindowPos(both, pane, None, p.left + x - r.left, p.top + y - r.top, 0, 0, how)?;
         }
-        EndDeferWindowPos(both)
+        EndDeferWindowPos(both).map(|_| true)
     });
 }
 
@@ -603,12 +694,13 @@ pub(crate) unsafe fn move_window(window: HWND, (x, y): (i32, i32)) {
 pub(crate) unsafe fn below(window: HWND) -> Option<HWND> {
     let pane = PANES.with(|p| p.try_borrow().ok()?.all.get(&(window.0 as isize)).map(|p| p.hwnd))?;
     keep_below(pane, window);
-    PANES.with(|p| p.try_borrow().ok()?.all.get(&(window.0 as isize)).map(|p| p.view.look(window)));
+    PANES.with(|p| p.try_borrow_mut().ok()?.all.get_mut(&(window.0 as isize)).map(|p| p.view.look(window)));
     Some(pane)
 }
 
 /// `window` is gone, and its pane with it.
 pub(crate) fn forget(window: HWND) {
+    GROWING.with(|g| g.borrow_mut().all.retain(|a| a.0 != window));
     PANES.with(|p| p.try_borrow_mut().ok().and_then(|mut p| {
         p.cuts.remove(&(window.0 as isize));
         p.stills.all.retain(|s| s.over != window);

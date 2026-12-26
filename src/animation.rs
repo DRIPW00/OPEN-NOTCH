@@ -87,6 +87,14 @@ impl App {
         }
     }
 
+    /// The same for something that isn't drawn (`glass::step`): the notch stays as it is.
+    pub(crate) fn keep_going(&mut self) {
+        if !self.animating {
+            self.animating = true;
+            self.last_frame = None;
+        }
+    }
+
     /// Something opens or closes, and getting it ready took a moment: that's no time it moved in.
     pub(crate) fn start_afresh(&mut self) {
         self.start_animation();
@@ -170,6 +178,7 @@ impl App {
 
     /// Draw one animation frame. Called once per screen refresh while animating.
     pub(crate) unsafe fn tick(&mut self) {
+        glass::frame(true);
         let now = Instant::now();
         // First frame of an animation: assume one refresh has passed, so it starts moving
         // straight away. Cap long gaps (e.g. after a hitch) so nothing jumps.
@@ -211,6 +220,7 @@ impl App {
                 self.page_pos = Ease::new(self.page as f32);
             }
             self.animating = false;
+            glass::frame(false);
         }
         // After a rest the first frame takes longer: it moves on from here, not from before it.
         if first && now.elapsed().as_secs_f32() > 1.0 / self.refresh_hz {

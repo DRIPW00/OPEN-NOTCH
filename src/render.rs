@@ -96,16 +96,7 @@ impl App {
 
         // Hand the finished bitmap to Windows.
         let size = SIZE { cx: self.px_w, cy: self.px_h };
-        let src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        glass::follow(self.hwnd, &behind, 1.0, None, (self.px_w, self.px_h), || {
-            UpdateLayeredWindow(self.hwnd, None, None, Some(&size), Some(self.mem_dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA)
-        })
+        glass::layer(self.hwnd, &behind, 1.0, glass::Layer { to: None, pixels: Some((self.mem_dc, size)), alpha: 255 }, (self.px_w, self.px_h))
     }
 
     /// The notch's shape without anything in it.

@@ -743,6 +743,13 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 LRESULT(0)
             }
 
+            behind::WM_BEHIND if wparam.0 == 2 => {
+                if glass::renew() {
+                    with_app(|app| app.keep_going());
+                }
+                LRESULT(0)
+            }
+
             behind::WM_BEHIND => {
                 if wparam.0 == 0 {
                     glass::go_blind();

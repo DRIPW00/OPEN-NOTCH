@@ -121,13 +121,10 @@ impl Sheet {
 
     /// Put its pixels on the screen, moved to `at`, as solid as `alpha`.
     pub(crate) unsafe fn show(&self, at: Option<(i32, i32)>, alpha: f32) -> Result<()> {
-        let to = at.map(|(x, y)| POINT { x, y });
-        let size = SIZE { cx: self.size.0, cy: self.size.1 };
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (alpha.clamp(0.0, 1.0) * 255.0) as u8, AlphaFormat: AC_SRC_ALPHA as u8 };
         // While it rests it can still be moved or fade: it keeps the pixels it has.
-        let new = !self.bitmap.get().is_invalid();
-        let from = POINT::default();
-        glass::follow(self.hwnd, &self.shapes.borrow(), alpha, at, self.size, || UpdateLayeredWindow(self.hwnd, None, to.as_ref().map(|p| p as *const _), new.then_some(&raw const size), new.then_some(self.dc.get()), new.then_some(&raw const from), COLORREF(0), Some(&blend), ULW_ALPHA))
+        let pixels = (!self.bitmap.get().is_invalid()).then_some((self.dc.get(), SIZE { cx: self.size.0, cy: self.size.1 }));
+        let layer = glass::Layer { to: at.map(|(x, y)| POINT { x, y }), pixels, alpha: (alpha.clamp(0.0, 1.0) * 255.0) as u8 };
+        glass::layer(self.hwnd, &self.shapes.borrow(), alpha, layer, self.size)
     }
 }
 

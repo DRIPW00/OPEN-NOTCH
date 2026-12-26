@@ -8,10 +8,14 @@
 //! - A picture has to be told what to show once before its pane's first commit, or it stays empty.
 //! - What's painted behind it is live. What's moved, opened or closed there shows only once it's
 //!   told again: 1.5 ms, all but 0.1 of it waiting, so a thread of its own does that (`watch`).
-//! - It keeps the size it was made with, whatever it's told; it can be moved.
-//! - Every window is in it that isn't named, also those over the pane, and those made clear, like
-//!   Windows' taskbar under our dock, as if they weren't. The desktop never is, and lies under it
-//!   as a picture of its own.
+//! - Each time it's told, it's put together anew, and for a frame some or all of the windows aren't in
+//!   it: what's covered shows, or nothing. So one that can be seen is never told anything. Once
+//!   something in it has changed (`watch`), another is made under it, and it goes when that's there.
+//! - Now and then it isn't there for a frame, whatever we do, mostly as its pane opens: what's right
+//!   behind shows sharp and bright. So there's a plain colour under it, about what it would be.
+//! - It has the windows that are named, or, if none are, all but those named the other way. Those
+//!   made clear, like Windows' taskbar under our dock, would be in it as if they weren't. The
+//!   desktop never is, and lies under it as a picture of its own.
 //! - Windows' documented ways (CreateHostBackdropBrush, DWMWA_SYSTEMBACKDROP_TYPE) are black or
 //!   plain grey for windows that never come to the front, whatever Transparency effects says.
 
@@ -28,8 +32,16 @@ use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{Compositor, ContainerVisual, SpriteVisual, Visual};
 
-/// Posted to the notch. WPARAM 0: there can't be any glass; 1: all of it has to be made again.
+/// Posted to the notch. WPARAM 0: there can't be any glass; 1: all of it has to be made again; 2:
+/// something behind it has changed.
 pub(crate) const WM_BEHIND: u32 = WM_APP + 23;
+
+/// A new picture is there after so long, at the latest.
+const THERE: Duration = Duration::from_millis(50);
+
+/// A picture that's quite solid would keep Windows from drawing the colour under it, also when the
+/// picture isn't there.
+const ALMOST: f32 = 0.99;
 
 /// While windows move, and for a while after, ms; and in between, for what nobody told us of.
 const QUICK: u32 = 15;
@@ -192,6 +204,20 @@ fn calm(v: f32) -> f32 {
     v / (1.0 + v)
 }
 
+/// A colour as `frost` makes it.
+fn frosted(c: [f32; 3]) -> [f32; 3] {
+    let (held, m) = (c.map(calm), stronger());
+    std::array::from_fn(|to| (0..3).map(|from| held[from] * m[from][to]).sum::<f32>().clamp(0.0, 1.0))
+}
+
+/// What's on the screen there now, on the whole.
+unsafe fn mean(of: RECT) -> Option<[f32; 3]> {
+    const EACH: usize = 7; // enough of them
+    let px = desk::part_of_screen(of.left, of.top, of.right - of.left, of.bottom - of.top)?;
+    let some: Vec<u32> = px.into_iter().step_by(EACH).collect();
+    Some([16, 8, 0].map(|shift| some.iter().map(|p| (p >> shift & 0xFF) as f32).sum::<f32>() / some.len().max(1) as f32 / 255.0))
+}
+
 /// What of red, green and blue (rows) goes into each of them.
 fn stronger() -> [[f32; 3]; 3] {
     std::array::from_fn(|from| std::array::from_fn(|to| LIGHT[from] * (1.0 - VIVID) + if from == to { VIVID } else { 0.0 }))
@@ -204,6 +230,8 @@ struct Layers {
     desktop: isize,
     /// Which part.
     of: RECT,
+    /// What it was told is there.
+    told: Vec<Placed>,
 }
 
 impl Drop for Layers {
@@ -223,8 +251,10 @@ impl Layers {
         let (mut raw, mut windows) = (std::ptr::null_mut(), 0);
         (calls.many)(pane, maker.device.as_raw(), &mut raw, &mut windows).ok()?;
         let front = IUnknown::from_raw(raw).cast::<IDCompositionVisual2>()?;
-        let mut new = Layers { all: maker.device.CreateVisual()?.cast()?, windows, desktop: 0, of };
-        tell(&calls, windows, &over(&stack(), pane, window), of).ok()?;
+        let stack = stack();
+        let told = under(&stack, pane, window, of, over_strip(window));
+        let mut new = Layers { all: maker.device.CreateVisual()?.cast()?, windows, desktop: 0, of, told };
+        tell(&calls, windows, &new.told, &stack, of).ok()?;
         new.all.AddVisual(&front, true, None)?;
         // Without Explorer there's no desktop.
         let (shell, mut raw) = (GetShellWindow(), std::ptr::null_mut());
@@ -232,6 +262,7 @@ impl Layers {
             new.all.AddVisual(&IUnknown::from_raw(raw).cast::<IDCompositionVisual2>()?, false, &front)?;
         }
         new.all.SetEffect(&maker.frost()?)?;
+        new.all.cast::<IDCompositionVisual3>()?.SetOpacity2(ALMOST)?;
         Ok(new)
     }
 }
@@ -242,7 +273,11 @@ pub(crate) struct View {
     /// All of it: cut to shape, and as solid as the window over it.
     pub(crate) root: ContainerVisual,
     pub(crate) dark: SpriteVisual,
+    /// About the picture's colour, under it.
+    pub(crate) base: SpriteVisual,
     layers: Layers,
+    /// Those before it, over it until it's there.
+    before: Vec<(Layers, Instant)>,
     /// Where the pane was last.
     was: RECT,
     _target: DesktopWindowTarget,
@@ -265,11 +300,17 @@ impl View {
         let target = maker.c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(pane, false)?;
         let (root, dark) = (maker.c.CreateContainerVisual()?, maker.c.CreateSpriteVisual()?);
         dark.SetBrush(&maker.c.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: 0, G: 0, B: 0 })?)?;
+        // There's next to nothing on its window yet, so that's what will be behind it.
+        let base = maker.c.CreateSpriteVisual()?;
+        if let Some([r, g, b]) = mean(part(place, screen_of(place), 0)).map(|c| frosted(c).map(|v| (v * 255.0) as u8)) {
+            base.SetBrush(&maker.c.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: r, G: g, B: b })?)?;
+        }
         let all = root.Children()?;
+        all.InsertAtTop(&base)?;
         all.InsertAtTop(&layers.all.cast::<Visual>()?)?;
         all.InsertAtTop(&dark)?;
         target.SetRoot(&root)?;
-        let view = View { pane, root, dark, layers, was: place, _target: target };
+        let view = View { pane, root, dark, base, layers, before: Vec::new(), was: place, _target: target };
         view.watched(window);
         view.aim(place)?;
         Ok(view)
@@ -279,7 +320,7 @@ impl View {
         NOTCH.store(window::NOTCH_HWND.with(|h| h.get()), Relaxed);
         let start = {
             let Ok(mut all) = SEEN.lock() else { return };
-            let new = Seen { pane: self.pane.0 as isize, window: window.0 as isize, picture: self.layers.windows, of: self.layers.of };
+            let new = Seen { pane: self.pane.0 as isize, window: window.0 as isize, of: self.layers.of, strips: over_strip(window), told: self.layers.told.clone() };
             match all.0.iter_mut().find(|s| s.pane == new.pane) {
                 Some(old) => *old = new,
                 None => all.0.push(new),
@@ -293,17 +334,60 @@ impl View {
         stir();
     }
 
-    /// `window` has been moved up or down: what's behind it now is seen at once. `watch` would only
-    /// tell it later, and until then what was behind it before shows, which may be covered now.
-    pub(crate) unsafe fn look(&self, window: HWND) {
-        if let Some(calls) = calls() {
-            let _ = tell(&calls, self.layers.windows, &over(&stack(), self.pane, window), self.layers.of);
+    /// `window` has been moved up or down: what's behind it now is seen at once. What was behind it
+    /// before may be covered now, so that isn't what stays until then.
+    pub(crate) unsafe fn look(&mut self, window: HWND) {
+        let (stack, of) = (stack(), self.layers.of);
+        let now = under(&stack, self.pane, window, of, over_strip(window));
+        if let Some(calls) = calls().filter(|_| now != self.layers.told) {
+            let _ = tell(&calls, self.layers.windows, &now, &stack, of);
+            self.layers.told = now;
+            self.watched(window);
         }
     }
 
+    /// Something behind it may have changed. True if it has, and another picture is on its way.
+    pub(crate) unsafe fn renew(&mut self, maker: &Maker, window: HWND) -> Result<bool> {
+        let of = self.layers.of;
+        if !self.before.is_empty() || under(&stack(), self.pane, window, of, over_strip(window)) == self.layers.told {
+            return Ok(false); // the next look sees it, once that's through
+        }
+        self.replace(maker, window, of)?;
+        self.aim(self.was)?;
+        Ok(true)
+    }
+
+    /// Another picture, of this part of the screen, under the one there is.
+    unsafe fn replace(&mut self, maker: &Maker, window: HWND, of: RECT) -> Result<()> {
+        let layers = Layers::new(maker, self.pane, window, of)?;
+        self.root.Children()?.InsertAbove(&layers.all.cast::<Visual>()?, &self.base)?;
+        self.before.push((std::mem::replace(&mut self.layers, layers), Instant::now()));
+        self.watched(window);
+        Ok(())
+    }
+
     unsafe fn aim(&self, place: RECT) -> Result<()> {
-        self.layers.all.SetOffsetX2((self.layers.of.left - place.left) as f32)?;
-        self.layers.all.SetOffsetY2((self.layers.of.top - place.top) as f32)
+        for layers in self.before.iter().map(|b| &b.0).chain([&self.layers]) {
+            layers.all.SetOffsetX2((layers.of.left - place.left) as f32)?;
+            layers.all.SetOffsetY2((layers.of.top - place.top) as f32)?;
+        }
+        Ok(())
+    }
+
+    /// Take away what isn't needed any more. True while there's some of it left.
+    pub(crate) unsafe fn tidy(&mut self, maker: &Maker) -> bool {
+        let (all, n) = (self.root.Children(), self.before.len());
+        self.before.retain(|(layers, since)| {
+            let stays = since.elapsed() < THERE;
+            if let (false, Ok(all), Ok(old)) = (stays, &all, layers.all.cast::<Visual>()) {
+                let _ = all.Remove(&old);
+            }
+            stays
+        });
+        if self.before.len() < n {
+            let _ = maker.commit();
+        }
+        !self.before.is_empty()
     }
 
     /// The pane goes to `place`.
@@ -312,21 +396,7 @@ impl View {
         let need = part(place, screen, AROUND);
         if !holds(self.layers.of, need) {
             let moves = size(place) == size(self.was) && place != self.was;
-            let new = next(self.layers.of, need, screen, moves);
-            if size(new) == size(self.layers.of) {
-                tell(&calls().ok_or(E_NOTIMPL)?, self.layers.windows, &over(&stack(), self.pane, window), new).ok()?;
-                if self.layers.desktop != 0 {
-                    let _ = DwmUpdateThumbnailProperties(self.layers.desktop, &desktop_part(GetShellWindow(), new));
-                }
-                self.layers.of = new;
-            } else {
-                let layers = Layers::new(maker, self.pane, window, new)?;
-                let all = self.root.Children()?;
-                all.InsertAtBottom(&layers.all.cast::<Visual>()?)?;
-                all.Remove(&self.layers.all.cast::<Visual>()?)?;
-                self.layers = layers;
-            }
-            self.watched(window);
+            self.replace(maker, window, next(self.layers.of, need, screen, moves))?;
         }
         self.was = place;
         self.aim(place)
@@ -391,15 +461,32 @@ unsafe fn desktop_part(shell: HWND, of: RECT) -> DWM_THUMBNAIL_PROPERTIES {
     }
 }
 
-unsafe fn tell(calls: &Calls, picture: isize, without: &[HWND], of: RECT) -> HRESULT {
+/// It's to show these windows, of all there are.
+unsafe fn tell(calls: &Calls, picture: isize, these: &[Placed], all: &[Placed], of: RECT) -> HRESULT {
     let size = SIZE { cx: of.right - of.left, cy: of.bottom - of.top };
-    (calls.tell)(picture, std::ptr::null(), 0, without.as_ptr(), without.len() as u32, &of, &size, 1)
+    let names = |of: &[Placed]| of.iter().map(|w| HWND(w.0 as *mut _)).collect::<Vec<_>>();
+    // None would mean every one: then it's all but every one.
+    let (with, without) = (names(these), if these.is_empty() { names(all) } else { Vec::new() });
+    let list = |l: &Vec<HWND>| if l.is_empty() { std::ptr::null() } else { l.as_ptr() };
+    (calls.tell)(picture, list(&with), with.len() as u32, list(&without), without.len() as u32, &of, &size, 1)
 }
 
 // ---- What moves back there
 
-/// A window that's shown, where, and whether it has been made too clear to see.
-type Placed = (isize, (i32, i32, i32, i32), bool);
+/// What a window is to what's over it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Seen,
+    /// The colours behind our bar or dock (`Desk::strip`): only those lie over them, and the notch.
+    /// They come and go as a menu opens, which would make its picture anew right then.
+    Strip,
+    /// Nothing to look at: made too clear to see, kept off the screen by Windows, the desktop (a
+    /// picture of its own), or one of ours that's always on top, and only ever beside the others.
+    Nothing,
+}
+
+/// A window that's shown, where, and what it is.
+type Placed = (isize, (i32, i32, i32, i32), Kind);
 
 /// All of them, the topmost first.
 unsafe fn stack() -> Vec<Placed> {
@@ -412,7 +499,18 @@ unsafe fn stack() -> Vec<Placed> {
                 let (mut alpha, mut how) = (255, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
                 let layered = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32).contains(WS_EX_LAYERED);
                 let clear = layered && GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut how)).is_ok() && how.contains(LWA_ALPHA) && alpha < 8;
-                (*(out.0 as *mut Vec<Placed>)).push((hwnd.0 as isize, (r.left, r.top, r.right, r.bottom), clear));
+                let (mut cloaked, mut class) = (0u32, [0u16; 20]);
+                let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
+                let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
+                let one_of = |all: &[PCWSTR]| all.iter().any(|c| class[..n] == *c.as_wide());
+                let kind = if clear || cloaked != 0 || one_of(&[w!("Progman"), w!("WorkerW"), w!("OpenNotchGlass"), w!("OpenNotchWindow"), w!("OpenNotchShadow"), w!("OpenNotchBar"), w!("OpenNotchDock"), w!("OpenNotchMenu")]) {
+                    Kind::Nothing
+                } else if one_of(&[w!("OpenNotchBarStrip"), w!("OpenNotchStrip")]) {
+                    Kind::Strip
+                } else {
+                    Kind::Seen
+                };
+                (*(out.0 as *mut Vec<Placed>)).push((hwnd.0 as isize, (r.left, r.top, r.right, r.bottom), kind));
             }
         }
         true.into()
@@ -422,21 +520,29 @@ unsafe fn stack() -> Vec<Placed> {
     all
 }
 
-/// What may not be in the picture behind `window`: itself, its pane, all that's over them, and what
-/// nobody can see.
-fn over(stack: &[Placed], pane: HWND, window: HWND) -> Vec<HWND> {
-    let (pane, window) = (pane.0 as isize, window.0 as isize);
-    let last = stack.iter().rposition(|w| w.0 == pane || w.0 == window).map_or(0, |i| i + 1);
-    let more = stack.iter().enumerate().filter(|(i, w)| (*i < last || w.2) && w.0 != pane && w.0 != window).map(|(_, w)| w.0);
-    [pane, window].into_iter().chain(more).map(|w| HWND(w as *mut _)).collect()
+/// Is it one of those that lie over a strip?
+unsafe fn over_strip(window: HWND) -> bool {
+    let mut class = [0u16; 20];
+    let n = GetClassNameW(window, &mut class).max(0) as usize;
+    [w!("OpenNotchBar"), w!("OpenNotchDock"), w!("OpenNotchWindow")].iter().any(|c| class[..n] == *c.as_wide())
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// What's in the picture behind `window` of this part of the screen: what's under it and its pane
+/// there, and can be seen. Strips as well?
+fn under(stack: &[Placed], pane: HWND, window: HWND, of: RECT, strips: bool) -> Vec<Placed> {
+    let (pane, window) = (pane.0 as isize, window.0 as isize);
+    let last = stack.iter().rposition(|w| w.0 == pane || w.0 == window).map_or(0, |i| i + 1);
+    let there = |r: (i32, i32, i32, i32)| r.0 < of.right && r.2 > of.left && r.1 < of.bottom && r.3 > of.top;
+    stack[last..].iter().filter(|w| (w.2 == Kind::Seen || strips && w.2 == Kind::Strip) && there(w.1)).copied().collect()
+}
+
+#[derive(Clone, PartialEq)]
 struct Seen {
     pane: isize,
     window: isize,
-    picture: isize,
     of: RECT,
+    strips: bool,
+    told: Vec<Placed>,
 }
 
 /// The pictures there are, and whether the thread is.
@@ -454,16 +560,16 @@ pub(crate) fn stir() {
     }
 }
 
-/// Tell Windows again whenever a window behind the glass isn't where it was.
+/// Say so whenever a window behind the glass isn't where it was.
 unsafe fn watch() {
     let mut msg = MSG::default();
     let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); // so messages can be posted to it
     THREAD.store(GetCurrentThreadId(), Relaxed);
-    let Some(calls) = calls() else { return };
-    let (mut last, mut quick, shell) = ((Vec::new(), Vec::new()), Instant::now() + AFTER, GetShellWindow());
+    let (mut last, mut quick, shell) = (Vec::new(), Instant::now() + AFTER, GetShellWindow());
     let mut again = false;
     loop {
-        let seen = {
+        let (mut any, mut other) = (false, false);
+        {
             let Ok(mut all) = SEEN.lock() else { return };
             if all.0.is_empty() {
                 // Under the lock: whoever makes one from now on starts another thread.
@@ -471,17 +577,19 @@ unsafe fn watch() {
                 THREAD.store(0, Relaxed);
                 return;
             }
-            all.0.clone()
-        };
-        let shown: Vec<Seen> = seen.into_iter().filter(|s| IsWindowVisible(HWND(s.pane as *mut _)).as_bool()).collect();
-        if !shown.is_empty() {
-            let now = (stack(), shown);
-            if now != last {
-                for s in &now.1 {
-                    let _ = tell(&calls, s.picture, &over(&now.0, HWND(s.pane as *mut _), HWND(s.window as *mut _)), s.of);
-                }
+            let mut stacked = None;
+            for s in all.0.iter().filter(|s| IsWindowVisible(HWND(s.pane as *mut _)).as_bool()) {
+                any = true;
+                other |= under(stacked.get_or_insert_with(|| stack()), HWND(s.pane as *mut _), HWND(s.window as *mut _), s.of, s.strips) != s.told;
+            }
+            if let Some(now) = stacked.filter(|now| *now != last) {
                 (last, quick) = (now, Instant::now() + AFTER);
             }
+        }
+        if other {
+            let _ = PostMessageW(Some(HWND(NOTCH.load(Relaxed) as *mut _)), WM_BEHIND, WPARAM(2), LPARAM(0));
+        }
+        if any {
             // Another Explorer has another desktop.
             let there = GetShellWindow();
             if !again && !there.is_invalid() && there != shell {
@@ -489,7 +597,7 @@ unsafe fn watch() {
                 let _ = PostMessageW(Some(HWND(NOTCH.load(Relaxed) as *mut _)), WM_BEHIND, WPARAM(1), LPARAM(0));
             }
         }
-        let wait = if last.1.is_empty() && games::resting() { ASLEEP } else if Instant::now() < quick { QUICK } else { SLOW };
+        let wait = if !any && games::resting() { ASLEEP } else if Instant::now() < quick { QUICK } else { SLOW };
         MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_BEHIND {
