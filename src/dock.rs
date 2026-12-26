@@ -20,12 +20,12 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, GetWindowRgnBox, MonitorFromWindow, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, RGN_ERROR};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{IEnumFullIDList, SHAppBarMessage, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA};
+use windows::Win32::UI::Shell::{IEnumFullIDList, SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::audio::take_string;
@@ -454,19 +454,30 @@ pub(crate) fn mind(dock: bool, on: bool, was: Hides) -> (Option<bool>, Hides) {
     }
 }
 
-/// Switch it, as Windows' own setting does. Not through a tray window of ours (`TrayHost::aside`).
+/// Is it on? Asked of the taskbar: what the registry says may be from long ago. Not through a tray
+/// window of ours (`TrayHost::aside`), nor often.
+pub(crate) unsafe fn hides_itself() -> bool {
+    let mut data = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, ..Default::default() };
+    SHAppBarMessage(ABM_GETSTATE, &mut data) as u32 & ABS_AUTOHIDE != 0
+}
+
+/// Switch it, as Windows' own setting does; the same goes for asking.
 pub(crate) unsafe fn set_hides(on: bool) {
     let state = if on { ABS_AUTOHIDE } else { ABS_ALWAYSONTOP };
-    let mut data = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: taskbar().unwrap_or_default(), lParam: LPARAM(state as isize), ..Default::default() };
+    let mut data = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, lParam: LPARAM(state as isize), ..Default::default() };
     SHAppBarMessage(ABM_SETSTATE, &mut data);
 }
 
-/// Is it on? Then it has to notice the pointer itself, and is left alone.
-pub(crate) unsafe fn hides_itself() -> bool {
-    let mut data = [0u8; 128];
-    let mut size = data.len() as u32;
-    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StuckRects3");
-    RegGetValueW(HKEY_CURRENT_USER, key, w!("Settings"), RRF_RT_REG_BINARY, None, Some(data.as_mut_ptr().cast()), Some(&mut size)).is_ok() && data[8] & 1 != 0
+/// Has the taskbar gone below the screen's edge, but for a line? Then it hides itself.
+pub(crate) unsafe fn tucked() -> bool {
+    let Some(bar) = taskbar() else { return false };
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut r = RECT::default();
+    GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTOPRIMARY), &mut info).as_bool() && GetWindowRect(bar, &mut r).is_ok() && is_tucked(r, info.rcMonitor)
+}
+
+fn is_tucked(bar: RECT, screen: RECT) -> bool {
+    bar.bottom - bar.top > 0 && screen.bottom - bar.top < (bar.bottom - bar.top) / 3
 }
 
 unsafe fn run(said: Receiver<Say>, now: &Mutex<Taskbar>, pins: &Mutex<Pins>, tell: impl Fn()) {
@@ -515,8 +526,8 @@ unsafe fn run(said: Receiver<Say>, now: &Mutex<Taskbar>, pins: &Mutex<Pins>, tel
         }
         // None: Explorer is restarting, or busy; what we know stays.
         let (Some(finder), Some(bar)) = (&mut finder, taskbar()) else { continue };
-        let found_hiding = hides_itself();
-        let found = if found_hiding {
+        let away = tucked();
+        let found = if away {
             finder.helper = Helper::default();
             Some(Taskbar::default())
         } else {
@@ -530,7 +541,7 @@ unsafe fn run(said: Receiver<Say>, now: &Mutex<Taskbar>, pins: &Mutex<Pins>, tel
             changed
         });
         // The notch's thread does something about that (`mind_hiding`).
-        if changed || found_hiding && WANT.load(Ordering::SeqCst) {
+        if changed || away && WANT.load(Ordering::SeqCst) {
             tell();
         }
         if !empty && WANT.load(Ordering::SeqCst) {

@@ -307,6 +307,7 @@ impl App {
             dock::stand_in(self.prefs.has(Part::Dock));
             self.place_bar(true);
             self.update_hiding();
+            self.mind_hiding(self.prefs.has(Part::Dock));
         }
         if let Some(desk) = &self.desk {
             // Not before the strip is ours: taking it needs the tray window out of the way, and
@@ -422,9 +423,12 @@ impl App {
     /// Windows' "Automatically hide the taskbar" gives way to our dock, which hides instead, and is
     /// put back when that goes. `dock`: it's there.
     pub(crate) unsafe fn mind_hiding(&mut self, dock: bool) {
-        let was = self.prefs.their_hiding;
-        let (switch, now) = dock::mind(dock, dock::hides_itself(), was);
-        if let (Some(on), Some(desk)) = (switch, &self.desk) {
+        let (was, Some(desk)) = (self.prefs.their_hiding, &self.desk) else { return };
+        if dock && was != dock::Hides::On && !dock::tucked() {
+            return; // nothing to ask for: each time apps' icons may go past us
+        }
+        let (switch, now) = dock::mind(dock, dock && desk.tray.aside(|| dock::hides_itself()), was);
+        if let Some(on) = switch {
             desk.tray.aside(|| dock::set_hides(on));
         }
         if now == was {
