@@ -401,6 +401,9 @@ impl App {
         // The notch stands on it, or did.
         if self.end_middle() != was && !self.fullscreen {
             if self.end_middle().is_some() != was.is_some() {
+                if was.is_none() && !self.hovered {
+                    self.height = Spring::new(self.closed_size().1); // all that was seen of it is in the dock now
+                }
                 let _ = self.resize_surface();
             }
             self.position_window();
@@ -721,6 +724,12 @@ impl App {
             d.menu = (true, false);
             d.dock.menu(id);
         }
+    }
+
+    /// Open windows without a title, as the dock knows them from Windows' taskbar.
+    pub(crate) unsafe fn untitled(&self) -> Vec<HWND> {
+        let all = self.desk.iter().flat_map(|d| &d.dock.tiles).flat_map(|t| &t.button.windows).map(|w| HWND(w.0 as *mut _));
+        all.filter(|h| IsWindow(Some(*h)).as_bool() && GetWindowTextLengthW(*h) == 0).collect()
     }
 
     /// Is it in the dock for good?

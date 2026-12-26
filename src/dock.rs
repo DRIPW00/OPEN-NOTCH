@@ -620,9 +620,9 @@ impl Finder {
         Ok(Finder { all: uia.CreateTrueCondition()?, uia, want, pics: Pics::new()?, resolver: CoCreateInstance(&APP_RESOLVER, None, CLSCTX_INPROC_SERVER).ok(), helper, facts: HashMap::new(), pinned: None })
     }
 
-    /// The open windows, and whose button each is under.
-    unsafe fn windows(&self) -> Vec<Open> {
-        let mut open = open_windows();
+    /// The open windows, and whose button each is under: those with a title, or those without.
+    unsafe fn windows(&self, titled: bool) -> Vec<Open> {
+        let mut open: Vec<Open> = every().into_iter().filter(|w| w.1.is_empty() != titled).map(|w| whose(w)).collect();
         if let Some(resolver) = &self.resolver {
             for w in &mut open {
                 let (mut id, mut no) = (PWSTR::null(), [BOOL(0); 3]);
@@ -674,7 +674,8 @@ impl Finder {
         let mut rect = RECT::default();
         let _ = GetWindowRect(bar, &mut rect);
         let mut buttons = self.buttons(bar).ok()?;
-        let open = self.windows();
+        let open = self.windows(true);
+        let mut untitled = None; // most of the time nobody asks
         let ids: Vec<String> = buttons.iter().map(|b| b.id.clone()).collect();
         let theirs = self.windows_pins();
         for b in &mut buttons {
@@ -687,6 +688,9 @@ impl Finder {
             (b.pic, b.starts, b.target) = (facts.pic, facts.starts, facts.target.clone());
             if b.running > 0 {
                 b.windows = windows_of(&b.id, &b.name, facts.target.as_deref(), &open, &ids).into_iter().map(|w| (w.hwnd, w.title.clone())).collect();
+                if b.windows.len() < b.running as usize {
+                    b.windows.extend(nameless(&b.id, &b.name, b.running as usize - b.windows.len(), untitled.get_or_insert_with(|| self.windows(false))));
+                }
                 b.windows.sort_by_key(|w| w.0); // not changing places as you switch
             }
             b.pinned = b.running == 0 || has(&theirs, &b.id);
@@ -830,6 +834,12 @@ fn windows_of<'a>(id: &str, name: &str, target: Option<&str>, open: &'a [Open], 
     found
 }
 
+/// Some of an app's windows have no title. Windows' button says how many there are, so as many of the
+/// `untitled` under it are taken as are `missing`, by the app's name; the others are helpers.
+fn nameless(id: &str, name: &str, missing: usize, untitled: &[Open]) -> Vec<(isize, String)> {
+    untitled.iter().filter(|w| w.button.eq_ignore_ascii_case(id)).take(missing).map(|w| (w.hwnd, name.to_string())).collect()
+}
+
 /// Is it one of this app's? `target`: the program behind the app's shortcut.
 fn belongs(id: &str, name: &str, target: Option<&str>, w: &Open) -> bool {
     if !w.app.is_empty() {
@@ -894,6 +904,12 @@ pub(crate) unsafe fn who(h: HWND) -> Option<Open> {
 
 /// The windows Alt+Tab would show, in front first, and their titles.
 pub(crate) unsafe fn listed() -> Vec<(HWND, String)> {
+    every().into_iter().filter(|w| !w.1.is_empty()).collect()
+}
+
+/// ...with those that have none. Most of them are nobody's business: whether one is a window you'd call
+/// that, only Windows' taskbar knows (`nameless`).
+unsafe fn every() -> Vec<(HWND, String)> {
     unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
         let out = &mut *(out.0 as *mut Vec<(HWND, String)>);
         let mut pid = 0;
@@ -913,9 +929,7 @@ pub(crate) unsafe fn listed() -> Vec<(HWND, String)> {
         }
         let mut title = [0u16; 200];
         let n = GetWindowTextW(h, &mut title).max(0) as usize;
-        if n > 0 {
-            out.push((h, String::from_utf16_lossy(&title[..n])));
-        }
+        out.push((h, String::from_utf16_lossy(&title[..n])));
         true.into()
     }
     let mut out = Vec::new();
@@ -925,11 +939,13 @@ pub(crate) unsafe fn listed() -> Vec<(HWND, String)> {
 
 /// ...and whose they are, which takes longer.
 pub(crate) unsafe fn open_windows() -> Vec<Open> {
-    listed().into_iter().map(|(h, title)| {
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        Open { hwnd: h.0 as isize, title, app: app_of(h, pid), path: crate::privacy::process_path(pid).unwrap_or_default(), ..Default::default() }
-    }).collect()
+    listed().into_iter().map(|w| whose(w)).collect()
+}
+
+unsafe fn whose((h, title): (HWND, String)) -> Open {
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    Open { hwnd: h.0 as isize, title, app: app_of(h, pid), path: crate::privacy::process_path(pid).unwrap_or_default(), ..Default::default() }
 }
 
 #[cfg(test)]

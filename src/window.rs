@@ -1001,11 +1001,13 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
             WM_POWERBROADCAST => {
                 match wparam.0 as u32 {
-                    PBT_APMSUSPEND => with_app(|app| app.usage_shut(true)),
-                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => with_app(|app| app.usage_shut(false)),
+                    PBT_APMSUSPEND => with_app(|app| app.usage_shut(usage::ASLEEP, true)),
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => with_app(|app| app.usage_shut(usage::ASLEEP, false)),
                     _ => None,
                 };
-                if let Some(level) = brightness::parse(wparam, lparam) {
+                if let Some(dark) = usage::went_dark(wparam, lparam) {
+                    with_app(|app| app.usage_shut(usage::DARK, dark));
+                } else if let Some(level) = brightness::parse(wparam, lparam) {
                     with_app(|app| app.on_brightness(level));
                 } else if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
                     with_app(|app| {
@@ -1033,8 +1035,8 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
             WM_WTSSESSION_CHANGE => {
                 match wparam.0 as u32 {
-                    WTS_SESSION_LOCK | WTS_SESSION_LOGOFF | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => with_app(|app| app.usage_shut(true)),
-                    WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => with_app(|app| app.usage_shut(false)),
+                    WTS_SESSION_LOCK | WTS_SESSION_LOGOFF | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => with_app(|app| app.usage_shut(usage::LOCKED, true)),
+                    WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => with_app(|app| app.usage_shut(usage::LOCKED, false)),
                     _ => None,
                 };
                 LRESULT(0)

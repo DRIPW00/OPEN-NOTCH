@@ -5,11 +5,13 @@
 //!
 //! Open is what has a window, minimised or not; what only sits in the tray has none. Those that are
 //! open together are a `Session`, until one comes or goes, the PC is locked or it goes to sleep. The
-//! day's total is the time you were there, not theirs added up. Every five seconds it's all counted
-//! up to the last sign of you:
-//! the mouse or keyboard, or something that plays or keeps the screen on, like a film or a call.
-//! After two minutes without any you're away, and the session ended at the last of them: those two
-//! minutes don't count either. It goes on with your next move.
+//! day's total is the time you were there, not theirs added up. (The user, 27 Dec 2026: twenty minutes
+//! for a whole evening makes no sense.) So:
+//! - A day goes from four to four, and a night that's still going on belongs to the evening before.
+//! - Each sign of you counts for five minutes: the mouse or keyboard, or something that plays or keeps
+//!   the screen on, like a film or a call. Reading is being there. After that you're away until your next.
+//! - Nothing counts while the PC is locked or asleep, or its screen is off.
+//! - What went by while OpenNotch was closed isn't known, so it's said, not guessed.
 
 use super::*;
 use std::sync::Arc;
@@ -19,9 +21,15 @@ use windows::Win32::System::SystemInformation::GetTickCount;
 
 pub(crate) const USAGE_TIMER: usize = 26;
 const BEAT_MS: u32 = 5_000;
-/// Without a sign of you for so long, s, you're away; less than this after one you're back.
-const AWAY: f64 = 120.0;
+/// A sign of you counts for so long, s; less than this after one you're back.
+const STAYS: f64 = 300.0;
 const BACK: f64 = 5.0;
+/// When a day begins, s; but not while you're still at it, without a pause as long as this, up to noon.
+const DAWN: f64 = 4.0 * 3600.0;
+const PAUSE: f64 = 3600.0;
+const NOON: f64 = 12.0 * 3600.0;
+/// Closed for less than this isn't worth a word, s.
+const SHORT: f64 = 300.0;
 /// No beat for this long, s: the PC slept, or the clock was set.
 const GAP: f64 = 20.0;
 const KEEP: usize = 14;
@@ -46,6 +54,8 @@ struct Day {
     day: i64,
     /// With any app open, s.
     total: f32,
+    /// The PC was on, but OpenNotch wasn't there to count, s.
+    missed: f32,
     apps: Vec<Use>,
 }
 
@@ -68,12 +78,17 @@ struct Tracker {
     /// None while you're away, or nothing is open.
     open: Option<Session>,
     away: bool,
-    /// Locked, or asleep.
-    shut: bool,
+    /// Why nothing counts just now: `LOCKED`, `ASLEEP`, `DARK`.
+    shut: u8,
     /// When something last played or kept the screen on, and the last beat.
     kept: f64,
     beat: f64,
 }
+
+pub(crate) const LOCKED: u8 = 1;
+pub(crate) const ASLEEP: u8 = 2;
+/// The screen is off.
+pub(crate) const DARK: u8 = 4;
 
 impl Tracker {
     /// These are open now. What's returned is over, or as far as it goes.
@@ -90,7 +105,7 @@ impl Tracker {
     }
 
     fn begin(&mut self, from: f64) {
-        if !self.away && !self.shut && !self.apps.is_empty() {
+        if !self.away && self.shut == 0 && !self.apps.is_empty() {
             self.open = Some(Session { apps: self.apps.clone(), start: from, end: from });
         }
     }
@@ -121,23 +136,23 @@ impl Tracker {
             }
             return None;
         }
-        if now - there >= AWAY {
+        if now - there >= STAYS {
             self.away = true;
-            return self.end(there);
+            return self.end(there + STAYS);
         }
-        // It goes on from there: counted up to now, a pause could turn out to be one too many.
         let s = self.open.as_mut()?;
-        let done = Session { end: there.max(s.start), ..s.clone() };
+        let done = Session { end: now.max(s.start), ..s.clone() };
         s.start = done.end;
         Some(done)
     }
 
-    /// Locked or put to sleep, or that's over.
-    fn shut(&mut self, now: f64, on: bool) -> Option<Session> {
-        if self.shut == on {
+    /// Locked, put to sleep or its screen off, or that's over. One of them is enough.
+    fn shut(&mut self, now: f64, why: u8, on: bool) -> Option<Session> {
+        let was = self.shut;
+        self.shut = if on { was | why } else { was & !why };
+        if (was == 0) == (self.shut == 0) {
             return None;
         }
-        self.shut = on;
         self.beat = 0.0; // however long it takes
         if on {
             return self.end(now);
@@ -148,18 +163,6 @@ impl Tracker {
     }
 }
 
-/// The parts of a session on each day it was on: (day, seconds).
-fn by_day(start: f64, end: f64) -> Vec<(i64, f32)> {
-    let mut parts = Vec::new();
-    let (mut from, end) = (start, end.max(start));
-    while from < end {
-        let day = (from / DAY_S).floor();
-        let to = end.min((day + 1.0) * DAY_S);
-        parts.push((day as i64, (to - from).max(0.0) as f32));
-        from = to;
-    }
-    parts
-}
 const DAY_S: f64 = when::DAY as f64;
 
 #[derive(Default)]
@@ -171,14 +174,19 @@ pub(crate) struct Usage {
     windows: HashMap<isize, Option<Known>>,
     on: bool,
     saved: Option<Instant>,
+    /// The day that was counted last, until when, and how long the PC had been awake when OpenNotch last ran.
+    last: Option<(i64, f64, f64)>,
     /// The list is open.
     pub(crate) open: bool,
     icons: HashMap<String, Option<Arc<pics::Pic>>>,
 }
 
-fn text(days: &[Day]) -> String {
+/// Its lines are for earlier versions too: they read past what they don't know.
+fn text(days: &[Day], last: Option<(i64, f64, f64)>) -> String {
     let clean = |t: &str| t.replace(['\t', '\n', '\r'], " ");
-    days.iter().map(|d| format!("D\t{}\t{}\n{}", d.day, d.total.round() as u32, d.apps.iter().map(|a| format!("{}\t{}\t{}\n", a.secs.round() as u32, clean(&a.key), clean(&a.name))).collect::<String>())).collect()
+    let missed = |d: &Day| if d.missed > 0.0 { format!("M\t{}\n", d.missed.round() as u32) } else { String::new() };
+    let until = last.map_or(String::new(), |(day, until, awake)| format!("E\t{day}\t{until:.0}\t{awake:.0}\n"));
+    until + &days.iter().map(|d| format!("D\t{}\t{}\n{}{}", d.day, d.total.round() as u32, missed(d), d.apps.iter().map(|a| format!("{}\t{}\t{}\n", a.secs.round() as u32, clean(&a.key), clean(&a.name))).collect::<String>())).collect::<String>()
 }
 
 fn parse(text: &str) -> Vec<Day> {
@@ -188,7 +196,9 @@ fn parse(text: &str) -> Vec<Day> {
         let (Some(a), Some(b)) = (parts.next(), parts.next()) else { continue };
         if let ("D", Ok(day)) = (a, b.parse()) {
             // Up to 1.08 only the app in front counted, and the total was all of them.
-            days.push(Day { day, total: parts.next().and_then(|t| t.parse::<u32>().ok()).map_or(f32::NAN, |t| t as f32), apps: Vec::new() });
+            days.push(Day { day, total: parts.next().and_then(|t| t.parse::<u32>().ok()).map_or(f32::NAN, |t| t as f32), missed: 0.0, apps: Vec::new() });
+        } else if let (Some(day), "M", Ok(secs)) = (days.last_mut(), a, b.parse::<u32>()) {
+            day.missed = secs as f32;
         } else if let (Some(day), Ok(secs), Some(name)) = (days.last_mut(), a.parse::<u32>(), parts.next()) {
             day.apps.push(Use { key: b.to_string(), name: name.to_string(), secs: secs as f32 });
         }
@@ -199,19 +209,33 @@ fn parse(text: &str) -> Vec<Day> {
     days
 }
 
+fn parse_last(text: &str) -> Option<(i64, f64, f64)> {
+    let mut parts = text.lines().next()?.strip_prefix("E\t")?.split('\t');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
 impl Usage {
     pub(crate) fn load() -> Usage {
-        let mut usage = Usage { days: parse(&store::read_text(store::TIMES)), ..Default::default() };
+        let kept = store::read_text(store::TIMES);
+        let mut usage = Usage { days: parse(&kept), last: parse_last(&kept), ..Default::default() };
         // Also once it's switched off: nothing older stays.
-        if usage.forget_old(today()) {
-            store::write(store::TIMES, text(&usage.days).as_bytes());
+        if usage.forget_old(usage.day_of(local_now())) {
+            store::write(store::TIMES, text(&usage.days, usage.last).as_bytes());
         }
         usage
     }
 
-    pub(crate) fn save(&self) {
+    pub(crate) fn save(&mut self) {
         if self.saved.is_some() {
-            store::write(store::TIMES, text(&self.days).as_bytes());
+            self.here(awake());
+            store::write(store::TIMES, text(&self.days, self.last).as_bytes());
+        }
+    }
+
+    /// OpenNotch runs, also while you're away and nothing is counted: that isn't missed.
+    fn here(&mut self, awake: f64) {
+        if let Some(last) = &mut self.last {
+            last.2 = awake;
         }
     }
 
@@ -222,20 +246,48 @@ impl Usage {
         self.days.len() < before
     }
 
-    fn count(&mut self, s: Option<Session>) {
-        let Some(s) = s else { return };
-        for (day, secs) in by_day(s.start, s.end) {
-            self.add(day, &s.apps, secs);
+    /// The day that time belongs to.
+    fn day_of(&self, t: f64) -> i64 {
+        let day = ((t - DAWN) / DAY_S).floor();
+        match self.last {
+            Some((was, until, _)) if was as f64 == day - 1.0 && t - until < PAUSE && t - day * DAY_S < NOON => was,
+            _ => day as i64,
         }
     }
 
-    /// `secs` more with those apps open, today.
-    fn add(&mut self, today: i64, apps: &[Known], secs: f32) {
-        if self.days.last().is_none_or(|d| d.day != today) {
-            self.days.push(Day { day: today, total: 0.0, apps: Vec::new() });
-            self.forget_old(today);
+    /// It comes a few seconds at a time, so all of it goes to the day it began on. More at once is a
+    /// sleep nobody told us of.
+    fn count(&mut self, s: Option<Session>) {
+        let Some(s) = s.filter(|s| s.end > s.start) else { return };
+        let (day, end) = (self.day_of(s.start), s.end.min(s.start + GAP));
+        self.add(day, &s.apps, (end - s.start) as f32);
+        self.last = Some((day, end, awake()));
+    }
+
+    /// It begins to count again at `now`, the PC having been `awake` for so long. How much was missed since?
+    fn resume(&mut self, now: f64, awake: f64) {
+        let Some((_, until, then)) = self.last else { return };
+        // Less than it was: it has started anew since.
+        let gap = (if awake >= then { awake - then } else { awake }).min(now - until);
+        if gap >= SHORT {
+            let day = self.day_of(now);
+            let gap = gap.min(now - day as f64 * DAY_S - DAWN); // the rest was on days gone by
+            self.today(day).missed += gap as f32;
+            self.last = Some((day, now, awake)); // once
         }
-        let Some(day) = self.days.last_mut() else { return };
+    }
+
+    fn today(&mut self, day: i64) -> &mut Day {
+        if self.days.last().is_none_or(|d| d.day != day) {
+            self.days.push(Day { day, total: 0.0, missed: 0.0, apps: Vec::new() });
+            self.forget_old(day);
+        }
+        self.days.last_mut().expect("one was just put there")
+    }
+
+    /// `secs` more with those apps open, that day.
+    fn add(&mut self, day: i64, apps: &[Known], secs: f32) {
+        let day = self.today(day);
         day.total += secs;
         for (key, name) in apps {
             match day.apps.iter_mut().find(|a| a.key == *key) {
@@ -247,6 +299,10 @@ impl Usage {
 
     fn total(&self, day: i64) -> f32 {
         self.days.iter().find(|d| d.day == day).map_or(0.0, |d| d.total)
+    }
+
+    fn missed(&self, day: i64) -> f32 {
+        self.days.iter().find(|d| d.day == day).map_or(0.0, |d| d.missed)
     }
 
     /// Today's, the most used first.
@@ -278,8 +334,12 @@ pub(crate) fn is_lock(path: &str) -> bool {
     path.to_lowercase().ends_with("\\lockapp.exe")
 }
 
-fn today() -> i64 {
-    (local_now() / DAY_S).floor() as i64
+/// How long the PC has been on without its sleep, s; from its last real start.
+fn awake() -> f64 {
+    let mut time = 0u64;
+    // SAFETY: writes one number.
+    let _ = unsafe { windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime(&mut time) };
+    time as f64 / 1e7
 }
 
 fn local_now() -> f64 {
@@ -299,6 +359,28 @@ unsafe fn screen_held() -> bool {
     CallNtPowerInformation(SystemExecutionState, None, 0, Some((&raw mut state).cast()), 4).is_ok() && state & ES_DISPLAY_REQUIRED.0 != 0
 }
 
+const DISPLAY: windows::core::GUID = windows::core::GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47); // GUID_CONSOLE_DISPLAY_STATE
+
+/// From now on Windows says when the screen goes off and on. It says at once how it is.
+unsafe fn screen_state(hwnd: HWND) {
+    use windows::Win32::System::Power::RegisterPowerSettingNotification;
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), &DISPLAY, DEVICE_NOTIFY_WINDOW_HANDLE);
+    });
+}
+
+/// Is that message about the screen? Then: is it off?
+pub(crate) unsafe fn went_dark(wparam: WPARAM, lparam: LPARAM) -> Option<bool> {
+    use windows::Win32::System::Power::POWERBROADCAST_SETTING;
+    if wparam.0 as u32 != PBT_POWERSETTINGCHANGE || lparam.0 == 0 {
+        return None;
+    }
+    // SAFETY: that message comes with one of these.
+    let said = &*(lparam.0 as *const POWERBROADCAST_SETTING);
+    (said.PowerSetting == DISPLAY && said.DataLength >= 4).then(|| said.Data[0] == 0)
+}
+
 impl App {
     /// Settings > Extras > Screen time, or the look, may have changed.
     pub(crate) unsafe fn update_usage(&mut self) {
@@ -310,19 +392,23 @@ impl App {
         if on {
             let _ = WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION); // again: fails harmlessly
             (self.usage.now, self.usage.windows) = Default::default();
+            self.usage.resume(local_now(), awake());
+            screen_state(self.hwnd);
             SetTimer(Some(self.hwnd), USAGE_TIMER, BEAT_MS, None);
             self.usage_open();
         } else {
             let _ = KillTimer(Some(self.hwnd), USAGE_TIMER);
             let over = self.usage.now.end(local_now());
             self.usage.count(over);
+            self.usage.last = None; // off isn't closed: nothing is missed
             self.usage.save();
         }
     }
 
     /// See which apps are open. A window's title is only for one without a name of its own.
     unsafe fn usage_open(&mut self) {
-        let there = dock::listed();
+        let mut there = dock::listed();
+        there.extend(self.untitled().into_iter().map(|h| (h, String::new())));
         let windows = &mut self.usage.windows;
         windows.retain(|h, _| there.iter().any(|t| t.0 .0 as isize == *h));
         for (h, title) in there {
@@ -355,12 +441,12 @@ impl App {
         }
     }
 
-    /// The PC is locked, goes to sleep or changes hands; or it's yours again.
-    pub(crate) unsafe fn usage_shut(&mut self, on: bool) {
+    /// The PC is locked, asleep, dark or in other hands; or it's yours again.
+    pub(crate) unsafe fn usage_shut(&mut self, why: u8, on: bool) {
         if !self.usage.on {
             return;
         }
-        let over = self.usage.now.shut(local_now(), on);
+        let over = self.usage.now.shut(local_now(), why, on);
         self.usage.count(over);
         if on {
             self.usage.saved.get_or_insert_with(Instant::now);
@@ -379,7 +465,7 @@ impl App {
 
     /// Icons for those it shows.
     pub(crate) unsafe fn usage_icons(&mut self) {
-        let keys: Vec<String> = self.usage.top(today()).iter().take(ROWS).map(|u| u.key.clone()).filter(|k| !self.usage.icons.contains_key(k)).collect();
+        let keys: Vec<String> = self.usage.top(self.usage.day_of(local_now())).iter().take(ROWS).map(|u| u.key.clone()).filter(|k| !self.usage.icons.contains_key(k)).collect();
         if let (false, Ok(pics)) = (keys.is_empty(), pics::Pics::new()) {
             for key in keys {
                 let pic = if key.contains(":\\") { apps::picture_of(&pics, &key) } else { apps::picture_of(&pics, &format!("shell:AppsFolder\\{key}")) };
@@ -390,7 +476,8 @@ impl App {
 
     /// The tile under the System page's rings, and the list when it's open. With the space over it.
     pub(crate) fn usage_h(&self) -> f32 {
-        let rows = self.usage.top(today()).len().clamp(1, ROWS) as f32;
+        let day = self.usage.day_of(local_now());
+        let rows = self.usage.top(day).len().clamp(1, ROWS) as f32 + (self.usage.missed(day) > 0.0) as u8 as f32;
         head::GAP + TILE_H + if self.usage.open && self.prefs.screen_time { rows * ROW_H + 10.0 } else { 0.0 }
     }
 
@@ -433,9 +520,14 @@ impl App {
             hits.push((whole, action));
             return hits;
         }
-        let day = today();
+        let day = self.usage.day_of(local_now());
         let spent = long(self.usage.total(day));
-        if self.tall() { words(&spent, "Today") } else { words(&format!("{spent} today"), "Screen time") }
+        let missed = self.usage.missed(day);
+        if self.tall() {
+            words(&spent, "Today");
+        } else {
+            words(&format!("{spent} today"), &if missed > 0.0 { format!("Screen time  \u{b7}  not counted: {}, OpenNotch was closed", long(missed)) } else { "Screen time".into() });
+        }
         // The last seven days, today's lit.
         let week: Vec<f32> = (0..7).map(|i| self.usage.total(day - 6 + i)).collect();
         let most = week.iter().copied().fold(3600.0, f32::max);
@@ -468,15 +560,21 @@ impl App {
                 let (px, py) = (at(26.0).round(), y(mid).round());
                 self.draw_pic(t, brush, self.usage.icons.get(&a.key).and_then(|p| p.as_deref()), &a.name, rect(px - half, py - half, px + half, py + half), alpha);
                 set(0xFFFFFF, 1.0);
-                self.gfx.text(t, &a.name, &fonts.bubble_text, rect(at(48.0), y(row), at(200.0), y(row + ROW_H)), brush);
-                let (x0, x1) = (210.0, w_box - 104.0);
+                // The bar's between the two, or in the tall card under them, as the drives'.
+                let (name_end, x0, x1, bar, thick) = if self.tall() { (w_box - 92.0, 48.0, w_box - 14.0, row + ROW_H - 3.0, 1.5) } else { (200.0, 210.0, w_box - 104.0, mid, 3.0) };
+                self.gfx.text(t, &a.name, &fonts.bubble_text, rect(at(48.0), y(row), at(name_end), y(row + ROW_H)), brush);
                 set(0xFFFFFF, 0.1);
-                round(rect(at(x0), y(mid - 3.0), at(x1), y(mid + 3.0)), 3.0);
+                round(rect(at(x0), y(bar - thick), at(x1), y(bar + thick)), thick);
                 let part = self.fx_val(look::fx_id(("use", &a.key)), a.secs / first, 0.0).clamp(0.02, 1.0);
                 set(COLOUR, 1.0);
-                round(rect(at(x0), y(mid - 3.0), at(x0 + (x1 - x0) * part), y(mid + 3.0)), 3.0);
+                round(rect(at(x0), y(bar - thick), at(x0 + (x1 - x0) * part), y(bar + thick)), thick);
                 set(0x98989F, 1.0);
-                self.gfx.text(t, &long(a.secs), &fonts.time_right, rect(at(x1), y(row), at(w_box - 14.0), y(row + ROW_H)), brush);
+                self.gfx.text(t, &long(a.secs), &fonts.time_right, rect(at(w_box - 104.0), y(row), at(w_box - 14.0), y(row + ROW_H)), brush);
+            }
+            if missed > 0.0 {
+                let row = self.usage_h() - head::GAP - ROW_H - 4.0;
+                set(0x98989F, 1.0);
+                self.gfx.text(t, &format!("Not counted: {} with OpenNotch closed", long(missed)), &fonts.small_center, rect(at(8.0), y(row), at(w_box - 8.0), y(row + ROW_H)), brush);
             }
         }
         hits
@@ -485,4 +583,4 @@ impl App {
 
 #[cfg(test)]
 #[path = "tests/usage.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -137,9 +137,10 @@ unsafe fn put(hwnd: HWND, p: &Place) -> bool {
 }
 
 /// Put them all back. How many wouldn't move, and how many didn't come.
-unsafe fn bring(layout: &Layout) -> (usize, usize) {
+unsafe fn bring(layout: &Layout, untitled: &[isize]) -> (usize, usize) {
     let (mut taken, mut stuck, mut missing) = (Vec::new(), 0, Vec::new());
-    let open = open_windows();
+    let mut open = open_windows();
+    open.extend(untitled.iter().filter_map(|h| dock::who(HWND(*h as *mut _))));
     let mut front = None;
     for p in layout.windows.iter().rev() {
         match fitting(p, &open, &taken) {
@@ -195,7 +196,8 @@ impl App {
                 self.mixer = false;
             }
             Action::LayoutSave => {
-                let open = open_windows();
+                let mut open = open_windows();
+                open.extend(self.untitled().into_iter().filter_map(|h| dock::who(h)));
                 let windows: Vec<Place> = open.iter().filter_map(|w| place_of(w)).collect();
                 if windows.is_empty() {
                     self.show_note(Icon::Layout, 0x8E8E93, "No windows are open".into(), "None");
@@ -213,10 +215,11 @@ impl App {
             Action::LayoutBring(i) => {
                 let Some(layout) = self.layouts.get(*i).cloned() else { return };
                 let tell = self.hwnd.0 as isize;
+                let untitled: Vec<isize> = self.untitled().iter().map(|h| h.0 as isize).collect();
                 let _ = std::thread::Builder::new().name("layout".into()).spawn(move || unsafe {
                     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
                     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                    let (stuck, missing) = bring(&layout);
+                    let (stuck, missing) = bring(&layout, &untitled);
                     let _ = PostMessageW(Some(HWND(tell as *mut _)), WM_LAYOUT, WPARAM(stuck), LPARAM(missing as isize));
                 });
                 if !self.pinned {
@@ -264,12 +267,12 @@ impl App {
             let row = top + 4.0 + i as f32 * ROW_H;
             let r = rect(at(4.0), y(row), at(w_box - 4.0), y(row + ROW_H));
             let mid = row + ROW_H / 2.0;
-            let words = rect(at(42.0), y(row), at(w_box - 120.0), y(row + ROW_H));
+            let words = rect(at(42.0), y(row), at(w_box - if self.tall() { 82.0 } else { 120.0 }), y(row + ROW_H));
             let Some(layout) = self.layouts.get(i) else {
                 let action = Action::LayoutSave;
                 set(0xFFFFFF, 0.6 + 0.4 * self.hot(&action));
                 self.gfx.icon(t, Icon::Plus, at(24.0), y(mid), y(12.0), brush);
-                self.gfx.text(t, "Save the windows as they are now", &fonts.bubble_text, words, brush);
+                self.gfx.text(t, "Save the windows as they are now", &fonts.bubble_text, rect(words.left, words.top, at(w_box - 12.0), words.bottom), brush);
                 hits.push((r, action));
                 break;
             };

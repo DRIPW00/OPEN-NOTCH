@@ -57,6 +57,7 @@ features = [
     "Win32_System_Shutdown", # LockWorkStation (Controls > Lock)
     "Win32_System_TaskScheduler", # start before other apps
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
     "Win32_System_JobObjects", # our helpers end with us (helper.rs)
     "Win32_System_IO", # ReadDirectoryChangesW (Downloads pop-up)
     "Win32_System_Diagnostics_Debug", # OutputDebugStringW (freeze watchdog)
