@@ -69,17 +69,18 @@ fn turned(z: Zone) -> Zone {
     [z[1], z[0], z[3], z[2]]
 }
 
-/// At a side it's that half, near a corner that quarter, at the very top all of it. `open`: there's no
-/// other screen past the left, top and right edge.
-fn at_edge(p: POINT, screen: RECT, open: [bool; 3]) -> Option<Zone> {
-    let part = (p.y - screen.top) as f32 / (screen.bottom - screen.top).max(1) as f32;
+/// At a side it's that half, near a corner that quarter, at the very top all of it. `work`: what's free
+/// of the screen; Windows keeps the pointer in there while a window is moved, so our top bar isn't
+/// reached. `open`: there's no other screen past the left, top and right edge.
+fn at_edge(p: POINT, work: RECT, open: [bool; 3]) -> Option<Zone> {
+    let part = (p.y - work.top) as f32 / (work.bottom - work.top).max(1) as f32;
     let (top, bottom) = if part < 0.15 { (0, 500) } else if part > 0.85 { (500, 1000) } else { (0, 1000) };
-    if open[0] && p.x <= screen.left {
+    if open[0] && p.x <= work.left {
         Some([0, top, 500, bottom])
-    } else if open[2] && p.x >= screen.right - 1 {
+    } else if open[2] && p.x >= work.right - 1 {
         Some([500, top, 1000, bottom])
     } else {
-        (open[1] && p.y <= screen.top).then_some(ALL)
+        (open[1] && p.y <= work.top).then_some(ALL)
     }
 }
 
@@ -485,7 +486,7 @@ impl App {
         if target.is_none() && snaps() {
             let alone = |x: i32, y: i32| MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).is_invalid();
             let open = [alone(screen.left - 1, p.y), alone(p.x, screen.top - 1), alone(screen.right, p.y)];
-            target = at_edge(p, screen, open).map(|z| if z == ALL { Target::Whole(work) } else { Target::Place(place(z, work, gap)) });
+            target = at_edge(p, work, open).map(|z| if z == ALL { Target::Whole(work) } else { Target::Place(place(z, work, gap)) });
         }
         if let Some(drag) = &mut tiles.drag {
             drag.target = target;

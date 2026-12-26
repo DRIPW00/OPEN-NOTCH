@@ -155,14 +155,15 @@ impl App {
 
     /// How much lower a page is drawn than it's laid out. The tabs are at the screen's side.
     pub(crate) fn page_down(&self, page: Page) -> f32 {
+        let (from, h) = self.page_box(page);
         if self.tall() {
-            let (from, h) = self.page_box(page);
             return ((self.layout.1 - h) / 2.0).round() - from;
         }
         if !self.staged() {
             return 0.0;
         }
-        (if self.prefs.edge == Edge::Bottom { PAD + self.pop_row() } else { HEAD }) - self.page_box(page).0
+        // Beside the tabs also while the card isn't as large yet: it's uncovered, and doesn't run over them.
+        (if self.prefs.edge == Edge::Bottom { self.layout.1 - HEAD - h } else { HEAD }) - from
     }
 
     /// The row: a tab for each page, the one showing with its name; at the other end camera and
@@ -191,7 +192,7 @@ impl App {
         let round = |l: f32, r: f32| D2D1_ROUNDED_RECT { rect: span(l, r, half), radiusX: half, radiusY: half };
 
         // How much each is the one showing, and so how wide.
-        let near: Vec<f32> = (0..pages.len()).map(|i| (1.0 - pages::ring_offset(i, self.page_pos.value, pages.len()).abs()).clamp(0.0, 1.0)).collect();
+        let near: Vec<f32> = (0..pages.len()).map(|i| (1.0 - self.page_off(i, pages.len()).abs()).clamp(0.0, 1.0)).collect();
         let names: Vec<f32> = pages.iter().map(|p| self.gfx.measure(self.word(*p), font) / s + 5.0).collect();
         // With many tabs they stand closer: the buttons at the other end keep their room.
         let tab = if tall { TAB } else { tab_w(pages.len(), names.iter().fold(0.0, |a, b| b.max(a)), self.others(), w) };

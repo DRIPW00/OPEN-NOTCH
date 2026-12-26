@@ -12,6 +12,8 @@
 - **Your own dock size** (Settings > Dock and Start): Height and Length. The icons share the room there is, so they get larger in a taller dock and smaller when there are many. Maximised windows end where the dock begins.
 
 ### Changed
+- A click on a tab further off goes straight there; the pages between no longer flash by (new look).
+- On the bottom edge a page stays above the tabs while the card opens, where it ran over them for a moment.
 - **Setup installs the newest version**, also from an old setup file: it asks GitHub as it opens. Without internet it installs its own, and says so.
 
 ### Fixed

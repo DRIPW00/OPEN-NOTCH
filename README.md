@@ -67,7 +67,7 @@ its left or right edge); the pages go round in a loop, and it opens on the page 
 - **Clipboard**: the last 20 things you copied: text, files or pictures. Click one to copy it again, pin what should
   stay, or search. Windows+V opens it, and Enter then puts the chosen one where you were typing.
 - **To-do**: type a task and press Enter; add a time if it has one, like "call mum tomorrow 5pm". It then pops up in
-  the notch at that time, with Done and Later (ten minutes). Click a task to tick it off.
+  the notch at that time, with Done and Later (ten minutes). "gym every monday 6pm" comes again each week. Click a task to tick it off.
 - **Notifications**: what's waiting, an app's together. Click one to open it, take it away with its cross, or clear them all.
   A red dot on the tab says that something new came. A new one also shows for a few seconds in the closed notch: point at it to
   read all of it and open it.
@@ -98,7 +98,8 @@ its left or right edge); the pages go round in a loop, and it opens on the page 
   to the thin bar there too); Synced lyrics (off until you
   turn it on); and Position, which puts the notch on the top, bottom, left or
   right edge of the screen (also in the tray icon's menu). On the left and right the closed
-  notch is a tall pill and every page has a narrow, tall layout.
+  notch is a tall pill, and the open one has its tabs in a column beside a tall page. On the bottom edge,
+  with the dock on, notch and dock are one piece: your apps on the left, the notch on the right.
 - **Appearance**: Look (New, or Classic for the original interface); Material (Black or Acrylic, with a slider for how
   much shows through); Windows' own transparency effects; Shape (a notch joined to the screen's edge, or a floating pill); Music colours, which puts
   everything in the cover's colours; and Soft shadows.
@@ -110,13 +111,15 @@ its left or right edge); the pages go round in a loop, and it opens on the page 
   animation speed, how long the pointer rests on the notch before it opens (0.15 to
   1.5 seconds), and whether it opens on hover, click or both.
 - **Pages**: turn pages on or off and drag them into your own order.
-- **Extras**: the weather on Home and your city, currency rates in search, and screen time. All off until you turn them on.
+- **Extras**: the weather on Home and your city (click it for the next hours and days), currency rates in search, and screen time. All off until you turn them on.
 - **Shortcuts**: Windows+Alt+Space opens the notch (arrow keys, Enter, Esc), +T adds a task, +C copies text from the
   screen, +P picks a colour, +M switches the microphone; Windows+V opens the Clipboard page. Switch off any you don't want.
 - **Top bar** and **Dock and Start** (with Redesigned desktop on): switch the bar, the dock, or Start and search off by
   themselves; hide either until the pointer comes to its
-  edge; whether the dock has a Start button; whether a middle click in the dock closes an app; and what the top bar holds. The app in front, Start, search, tray
+  edge; how tall and long the dock is; whether it has a Start button; whether a middle click in it closes an app; and what the top bar holds. The app in front, Start, search, tray
   icons, notifications, keyboard language, battery, date and time, and the power menu.
+- **Windows** (with Redesigned desktop on): the layout bar that comes out when you drag a window to the top of the
+  screen, in place of Windows' own; the gap between windows; and layouts of your own.
 
 **Redesigned desktop**: two black pieces in the top corners are the bar, and your taskbar's apps
 stand in a dock at the bottom. Point at an icon for its name or live pictures of its windows,

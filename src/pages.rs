@@ -213,7 +213,8 @@ impl App {
             card_w
         };
         for (i, page) in pages.iter().enumerate().take(count) {
-            let offset = ring_offset(i, pos, count) * extent;
+            let off = self.page_off(i, count);
+            let offset = off * extent;
             if offset.abs() >= extent {
                 continue; // off-screen
             }
@@ -221,7 +222,7 @@ impl App {
             let (mut base, mut alpha) = (shift * self.view, alpha);
             if self.fancy() {
                 // A short glide and a cross-fade; the page's items follow it in (`stagger`).
-                let (fade, moved) = look::crossing(ring_offset(i, pos, count));
+                let (fade, moved) = look::crossing(off);
                 if fade <= 0.0 {
                     continue;
                 }
@@ -256,7 +257,7 @@ impl App {
                 Page::Todo => self.draw_todo(t, brush, alpha),
                 Page::Notes => self.draw_notes(t, brush, alpha),
             } };
-            if ring_offset(i, pos, count).abs() < 0.001 {
+            if off.abs() < 0.001 {
                 // Only the settled page is clickable.
                 hits.extend(page_hits.into_iter().map(|(r, a)| (rect(r.left, r.top + down, r.right, r.bottom + down), a)));
             }
@@ -861,6 +862,17 @@ impl App {
         self.slide_to(page, Some(dir));
     }
 
+    /// How many pages `i` is from the middle. From one tab to another further off it's straight there: the
+    /// one that's left stands in for the new one's neighbour, and those between don't flash by.
+    pub(crate) fn page_off(&self, i: usize, count: usize) -> f32 {
+        let i = match self.jumped.filter(|_| !self.page_pos.is_settled()) {
+            Some((from, beside)) if i == from => beside,
+            Some((_, beside)) if i == beside => return count as f32,
+            _ => i,
+        };
+        ring_offset(i, self.page_pos.value, count)
+    }
+
     /// Slide to `page`, `dir` pages along the ring (or the shorter way round if None).
     pub(crate) unsafe fn slide_to(&mut self, page: usize, dir: Option<i32>) {
         let count = self.page_count();
@@ -868,6 +880,12 @@ impl App {
             return;
         }
         let step = dir.unwrap_or_else(|| ring_offset(page, self.page_pos.target, count).round() as i32);
+        self.jumped = None;
+        if self.fancy() && step.abs() > 1 {
+            let beside = page as i32 - step.signum();
+            self.jumped = Some((self.page, beside.rem_euclid(count as i32) as usize));
+            self.page_pos = Ease::new(beside as f32);
+        }
         self.page = page;
         self.key_at = None;
         if self.focus.is_some_and(|f| f != field::Focus::Card) {
@@ -883,7 +901,7 @@ impl App {
         self.update_stats_wanted();
         self.page_opened();
         self.fx_turn(step);
-        let to = self.page_pos.target + step as f32;
+        let to = if self.jumped.is_some() { page as f32 } else { self.page_pos.target + step as f32 };
         if self.fancy() { self.page_pos.glide(to) } else { self.page_pos.set_target(to) }
         self.last_page_switch = Instant::now();
         if self.prefs.last != self.page_kind() {

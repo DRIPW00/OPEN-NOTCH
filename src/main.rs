@@ -475,6 +475,8 @@ struct App {
     page: usize,
     /// Animated page position: 0.0 = Home, 1.0 = Music; drives the slide.
     page_pos: Ease,
+    /// The page that was left for one further off, and the one whose place it has meanwhile (`page_off`).
+    jumped: Option<(usize, usize)>,
     wheel: i32,
     last_page_switch: Instant,
     // Camera/mic bubble
@@ -779,6 +781,7 @@ impl App {
             privacy_info: None,
             page: 0,
             page_pos: Ease::new(0.0),
+            jumped: None,
             wheel: 0,
             last_page_switch: Instant::now(),
             bubble: Spring::new(0.0),
