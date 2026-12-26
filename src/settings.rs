@@ -71,6 +71,9 @@ pub struct Prefs {
     /// apps need.
     pub dock_h: u32,
     pub dock_len: u32,
+    /// Between windows put into a layout, design px; and layouts of your own (tiles.rs).
+    pub tile_gap: u32,
+    pub own_tiles: Vec<Vec<crate::tiles::Zone>>,
     /// The apps pinned in Start, by ID; until you change them, those on the taskbar.
     pub pins: Option<Vec<String>>,
     /// Apps you pinned to the dock, and took off it, by ID: beside those Windows' taskbar has.
@@ -200,7 +203,7 @@ pub enum Part {
     Notes, Song, Brightness, Caps, Battery, Device, Download, Limits,
     Colours, Shadow, Wave, Dots, Chip, ClaudeBar, Calendar, Facts,
     Mixer, Mic, Awake, Dark, Lock, ScreenOff, Shot, Desktop, GrabText, GrabColour, Mirror, Layouts,
-    Bar, Dock, Start, Previews, Strips,
+    Bar, Dock, Start, Previews, Strips, Tiles,
     Forecast, Drives,
     Updates,
 }
@@ -210,7 +213,7 @@ pub enum Part {
 pub enum Place { PopUps, Looks, Closed, Home, Controls, Desk, Extras, About }
 
 /// (part, name in the file, where it is, label, note), as listed in Settings.
-pub const PARTS: [(Part, &str, Place, &str, &str); 36] = [
+pub const PARTS: [(Part, &str, Place, &str, &str); 37] = [
     (Part::Notes, "notes", Place::PopUps, "Notifications", "In the notch instead of Windows' own pop-ups"),
     (Part::Song, "song", Place::PopUps, "New song", "Its cover, title and artist as it starts; not in the top bar"),
     (Part::Brightness, "brightness", Place::PopUps, "Brightness", "The notch's slider as you change it"),
@@ -244,6 +247,7 @@ pub const PARTS: [(Part, &str, Place, &str, &str); 36] = [
     (Part::Start, "start", Place::Desk, "Start and search", "Without it the Windows key opens Windows' own"),
     (Part::Previews, "previews", Place::Desk, "Live pictures", "Of an app's windows, when you point at it in the dock"),
     (Part::Strips, "strips", Place::Desk, "Window colours", "The bar and the dock take those of a maximised window"),
+    (Part::Tiles, "tiles", Place::Desk, "Layout bar", "Drag a window to the top and drop it on a part of a layout"),
     (Part::Forecast, "forecast", Place::Extras, "Forecast", "A click on Home's weather shows the next hours and days"),
     (Part::Drives, "drives", Place::Extras, "All drives", "Your other drives and partitions on the System page, if you have any"),
     (Part::Updates, "updates", Place::About, "Look for updates", "Asks GitHub each time OpenNotch starts. Nothing is installed by itself"),
@@ -290,7 +294,7 @@ impl Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, clear: CLEAR, off: Vec::new(), redesigned: false, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, dock_h: 0, dock_len: 0, pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, glass: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
+        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, clear: CLEAR, off: Vec::new(), redesigned: false, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, dock_h: 0, dock_len: 0, tile_gap: 0, own_tiles: Vec::new(), pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, glass: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
     }
 }
 
@@ -497,6 +501,8 @@ impl Prefs {
                 "taskbar_hides" => prefs.their_hiding = match v.trim() { "on" => crate::dock::Hides::On, "held" => crate::dock::Hides::Held, _ => crate::dock::Hides::Off },
                 "dock_start" => prefs.dock_start = v.trim() == "1",
                 "dock_height" => prefs.dock_h = v.trim().parse().ok().filter(|h| crate::onepiece::HEIGHTS.contains(h)).unwrap_or(0),
+                "tile_gap" => prefs.tile_gap = v.trim().parse().unwrap_or(0).min(crate::tiles::MOST_GAP),
+                "own_tiles" => prefs.own_tiles = crate::tiles::parse(v),
                 "dock_length" => prefs.dock_len = v.trim().parse().ok().filter(|l| crate::onepiece::LENGTHS.contains(l)).unwrap_or(0),
                 "mac" => prefs.redesigned = v.trim() == "1",
                 "bar" => prefs.bar = BAR_ITEMS.iter().filter(|b| v.split(',').any(|k| k.trim() == b.1)).map(|b| b.0).collect(),
@@ -600,8 +606,9 @@ impl Prefs {
         let looks = format!("material={}\nshape={}\nclear={}\noff={off}\n", if self.material == 0 { "black" } else { "acrylic" }, if self.pill { "pill" } else { "notch" }, self.clear);
         let glass = if self.glass.is_empty() { String::new() } else { format!("glass={}\n", self.glass) };
         let theirs = match self.their_hiding { crate::dock::Hides::Off => "", crate::dock::Hides::On => "taskbar_hides=on\n", crate::dock::Hides::Held => "taskbar_hides=held\n" };
-        let size = [("dock_height", self.dock_h), ("dock_length", self.dock_len)].iter().filter(|v| v.1 > 0).map(|v| format!("{}={}\n", v.0, v.1)).collect::<String>();
-        text + &looks + &glass + &pins + theirs + &size + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides"), (self.dock_start, "dock_start"), (self.weather, "weather"), (self.rates, "rates"), (self.screen_time, "screen_time")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
+        let own = if self.own_tiles.is_empty() { String::new() } else { format!("own_tiles={}\n", crate::tiles::text(&self.own_tiles)) };
+        let size = [("dock_height", self.dock_h), ("dock_length", self.dock_len), ("tile_gap", self.tile_gap)].iter().filter(|v| v.1 > 0).map(|v| format!("{}={}\n", v.0, v.1)).collect::<String>();
+        text + &looks + &glass + &pins + theirs + &size + &own + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides"), (self.dock_start, "dock_start"), (self.weather, "weather"), (self.rates, "rates"), (self.screen_time, "screen_time")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
     }
 
     /// Resting the pointer on the notch opens it (Hover or Both).

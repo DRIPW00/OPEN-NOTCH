@@ -214,7 +214,7 @@ impl App {
             let _ = self.render();
         }
         self.frames = self.frames.wrapping_add(1);
-        let bar_moving = self.step_bar(dt) | dock | self.step_peek(dt) | self.step_menu(dt) | self.step_start(dt) | self.step_prefs(dt) | self.step_grab(dt);
+        let bar_moving = self.step_bar(dt) | dock | self.step_peek(dt) | self.step_menu(dt) | self.step_start(dt) | self.step_prefs(dt) | self.step_grab(dt) | self.step_tiles(dt);
 
         self.card_out &= self.hovered || self.dropping || self.in_settings || !(self.width.is_settled() && self.height.is_settled());
         if !bar_moving && !fading && !self.stale && self.still() {

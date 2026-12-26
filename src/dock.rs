@@ -351,6 +351,7 @@ pub(crate) fn end_guard() {
 /// We're crashing: give the taskbar back.
 pub(crate) fn emergency() {
     crate::missing::restore();
+    crate::tiles::restore();
     let bar = HIDDEN.swap(0, Ordering::SeqCst);
     if bar != 0 {
         // SAFETY: plain calls; a window that's gone just fails.
@@ -392,6 +393,7 @@ pub(crate) fn guarding() -> bool {
             crate::osd::restore_any();
             crate::winstart::restore();
             crate::missing::restore();
+            crate::tiles::restore();
         }
     }
     true

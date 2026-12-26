@@ -895,6 +895,14 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 with_app(|app| app.refresh_bar());
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == tiles::DRAG_TIMER => {
+                with_app(|app| app.drag_tick());
+                LRESULT(0)
+            }
+            tiles::WM_DRAG => {
+                with_app(|app| app.on_drag(wparam.0 == 1, HWND(lparam.0 as *mut _)));
+                LRESULT(0)
+            }
             WM_TIMER if wparam.0 == STRIP_TIMER => {
                 with_app(|app| app.watch_tick());
                 LRESULT(0)

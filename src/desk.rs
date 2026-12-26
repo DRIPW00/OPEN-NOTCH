@@ -324,6 +324,7 @@ impl App {
         apps::leave(); // it fills the list of the desk that goes
         self.desk = if self.prefs.redesigned { self.new_desk().ok() } else { None };
         self.update_key_catcher();
+        self.update_tiles();
         if self.desk.is_some() {
             dock::stand_in(self.prefs.has(Part::Dock));
             self.place_bar(true);

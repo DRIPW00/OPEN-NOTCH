@@ -91,6 +91,7 @@ mod when;
 mod behind;
 mod oldcopies;
 mod sheet;
+mod tiles;
 mod timer;
 mod toast;
 mod todo;
@@ -498,6 +499,8 @@ struct App {
     /// Windows' pop-ups, the one we show, those waiting, and the numbers of all that are up.
     banner: Option<banner::Banner>,
     osd: Option<osd::Osd>,
+    /// Windows dragged to the top or a side (tiles.rs).
+    tiles: Option<tiles::Tiles>,
     pop: Option<toast::Pop>,
     waiting: Vec<banner::Toast>,
     known: Vec<u32>,
@@ -792,6 +795,7 @@ impl App {
             hud: None,
             banner: None,
             osd: None,
+            tiles: None,
             pop: None,
             waiting: Vec::new(),
             known: Vec::new(),

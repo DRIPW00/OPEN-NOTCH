@@ -24,7 +24,7 @@ const PAGE_ROW: f32 = 43.0;
 const PAGE_GAP: f32 = 5.0;
 const CONTROL_W: f32 = 230.0;
 const CONTROL_H: f32 = 28.0;
-const TAB_H: f32 = 33.0;
+const TAB_H: f32 = 31.0;
 const TAB_GAP: f32 = 3.0;
 /// Around it, for the moment it's a little larger than itself.
 const MARGIN: f32 = 20.0;
@@ -41,13 +41,14 @@ enum Tab {
     Pages,
     Bar,
     Dock,
+    Tiles,
     Ai,
     Extras,
     Keys,
     About,
 }
 
-const TABS: [(Tab, &str, Icon); 14] = [
+const TABS: [(Tab, &str, Icon); 15] = [
     (Tab::General, "General", Icon::Gear),
     (Tab::Looks, "Appearance", Icon::Palette),
     (Tab::Motion, "Opening", Icon::Bolt),
@@ -58,6 +59,7 @@ const TABS: [(Tab, &str, Icon); 14] = [
     (Tab::Pages, "Pages", Icon::Clip),
     (Tab::Bar, "Top bar", Icon::ChevronDown),
     (Tab::Dock, "Dock and Start", Icon::Apps),
+    (Tab::Tiles, "Windows", Icon::Layout),
     (Tab::Ai, "AI", Icon::Star),
     (Tab::Extras, "Extras", Icon::Globe),
     (Tab::Keys, "Shortcuts", Icon::Keyboard),
@@ -72,6 +74,13 @@ enum Spot {
     Do(Action),
     /// A slider: drag it.
     Slide(Slide),
+    /// One of your own layouts, or the place for another; a part of the one that's shown large, which is
+    /// split; a line between two, which is dragged; and to begin it again, or take it away.
+    Own(usize),
+    Part(usize),
+    Edge(tiles::Line),
+    Fresh,
+    Gone,
 }
 
 /// What a slider is for.
@@ -80,6 +89,7 @@ enum Slide {
     Clear,
     DockHeight,
     DockLength,
+    TileGap,
 }
 
 /// A row's control.
@@ -126,18 +136,26 @@ pub(crate) struct PrefsView {
     slid: Option<(Slide, (f32, f32))>,
     /// How far down the rows are, design px; more of them than fit are scrolled.
     scroll: Spring,
+    /// Which of your own layouts is shown large, and where; and a line of it being dragged: how it all was
+    /// before, and where the line is now.
+    own: usize,
+    canvas: D2D_RECT_F,
+    edge: Option<(tiles::Line, Vec<tiles::Zone>, u16)>,
+    /// The screen's width by its height.
+    wide: f32,
     /// The hover delay as it's typed.
     typed: Option<(Action, field::Field)>,
 }
 
 fn tabs(redesigned: bool) -> Vec<(Tab, &'static str, Icon)> {
-    TABS.into_iter().filter(|t| redesigned || !matches!(t.0, Tab::Bar | Tab::Dock)).collect()
+    TABS.into_iter().filter(|t| redesigned || !matches!(t.0, Tab::Bar | Tab::Dock | Tab::Tiles)).collect()
 }
 
 /// How far a slider goes. The dock's length has a place before its shortest: as long as its apps.
 fn most_of(what: Slide) -> u32 {
     match what {
         Slide::Clear => CLEAR_MAX,
+        Slide::TileGap => tiles::MOST_GAP,
         Slide::DockHeight => onepiece::HEIGHTS.end() - onepiece::HEIGHTS.start(),
         Slide::DockLength => onepiece::LENGTHS.end() - onepiece::LENGTHS.start() + 1,
     }
@@ -234,6 +252,10 @@ impl App {
             moved: None,
             slid: None,
             scroll: Spring::new(0.0),
+            own: 0,
+            canvas: D2D_RECT_F::default(),
+            edge: None,
+            wide: (m.right - m.left) as f32 / (m.bottom - m.top).max(1) as f32,
             typed: None,
         })
     }
@@ -367,6 +389,7 @@ impl App {
                 }
                 rows
             }
+            Tab::Tiles => part(Part::Tiles).into_iter().chain([Row { name: "Gap".into(), note: "Between windows, and around them".into(), control: Control::Slider(Slide::TileGap, p.tile_gap, tiles::MOST_GAP, if p.tile_gap == 0 { "None".into() } else { format!("{} px", p.tile_gap) }) }]).collect(),
             Tab::Ai => {
                 let mut rows = vec![pills("Show them on", "A tab for each, or all on one", &["Own tabs", "One tab"], p.ai_one as usize, Action::AiTabs)];
                 for (who, name, note) in [
@@ -625,6 +648,74 @@ impl App {
             }
             spots.retain(|(r, _)| r.bottom > r.top);
 
+            if view.tab == Tab::Tiles && self.prefs.has(Part::Tiles) {
+                let own = &self.prefs.own_tiles;
+                let top = row_top(rows.len()) + 8.0;
+                self.arriving(t, view.pour.row(2), || {
+                    words("Your own layouts", "Click a part to split it. Drag a line to move it, or right over a part to take that away", left + 2.0, top - 6.0, 1.0);
+                });
+                let parts = |zones: &[tiles::Zone], b: &D2D_RECT_F, space: f32, round: f32, a: &dyn Fn(usize) -> f32| for (i, z) in zones.iter().enumerate() {
+                    self.ink(0xFFFFFF, a(i));
+                    self.round_box(t, brush, tiles::part_box(b, z, y(space)), round);
+                };
+                const SLOT: (f32, f32) = (112.0, 63.0);
+                for i in 0..(own.len() + 1).min(tiles::MOST_OWN) {
+                    let at = top + 48.0 + i as f32 * (SLOT.1 + GAP + 4.0);
+                    let b = rect(y(left), y(at), y(left + SLOT.0), y(at + SLOT.1));
+                    let hot = view.hover == Some(Spot::Own(i));
+                    self.arriving(t, view.pour.row(3 + i), || match own.get(i) {
+                        Some(zones) => parts(zones, &b, 3.0, 5.0, &|_| if i == view.own { 0.5 } else if hot { 0.28 } else { 0.16 }),
+                        None => {
+                            self.ink(0xFFFFFF, if hot { 0.16 } else { 0.07 });
+                            self.round_box(t, brush, b, 9.0);
+                            self.ink(0xFFFFFF, if hot { 1.0 } else { 0.6 });
+                            self.gfx.icon(t, Icon::Plus, (b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0, y(13.0), brush);
+                        }
+                    });
+                    spots.push((b, Spot::Own(i)));
+                }
+                if let Some(zones) = own.get(view.own) {
+                    let room = right - left - SLOT.0 - 16.0;
+                    let (w, h) = if room / view.wide > 270.0 { (270.0 * view.wide, 270.0) } else { (room, room / view.wide) };
+                    let (x, at) = (right - (room + w) / 2.0, top + 48.0);
+                    let b = rect(y(x), y(at), y(x + w), y(at + h));
+                    let held = view.edge.as_ref().map(|e| tiles::Line { at: e.2, ..e.0 });
+                    let lit = held.or(match view.hover { Some(Spot::Edge(l)) => Some(l), _ => None });
+                    self.arriving(t, view.pour.row(4), || {
+                        parts(zones, &b, 6.0, 8.0, &|i| if view.hover == Some(Spot::Part(i)) { 0.22 } else { 0.12 });
+                        if let Some(l) = lit {
+                            let on = |v: u16, from: f32, to: f32| from + (to - from) * v as f32 / 1000.0;
+                            let r = if l.upright { rect(on(l.at, b.left, b.right) - y(1.5), on(l.from, b.top, b.bottom) + y(6.0), on(l.at, b.left, b.right) + y(1.5), on(l.to, b.top, b.bottom) - y(6.0)) } else { rect(on(l.from, b.left, b.right) + y(6.0), on(l.at, b.top, b.bottom) - y(1.5), on(l.to, b.left, b.right) - y(6.0), on(l.at, b.top, b.bottom) + y(1.5)) };
+                            self.ink(0xFFFFFF, 0.95);
+                            self.round_box(t, brush, r, 1.5);
+                        }
+                    });
+                    // Lines first: they're over the parts.
+                    for z in zones {
+                        let mid = |a: u16, b: u16| (a as f32 + b as f32) / 2.0;
+                        for (p, upright) in [((z[2] as f32, mid(z[1], z[3])), true), ((mid(z[0], z[2]), z[3] as f32), false)] {
+                            let Some(l) = tiles::line_at(zones, p, (1.0, 1.0)).filter(|l| l.upright == upright) else { continue };
+                            let c = tiles::part_box(&b, z, 0.0);
+                            let r = if upright { rect(c.right - y(7.0), c.top, c.right + y(7.0), c.bottom) } else { rect(c.left, c.bottom - y(7.0), c.right, c.bottom + y(7.0)) };
+                            spots.push((r, Spot::Edge(l)));
+                        }
+                    }
+                    spots.extend(zones.iter().enumerate().map(|(i, z)| (tiles::part_box(&b, z, 0.0), Spot::Part(i))));
+                    view.canvas = rect(b.left + ox, b.top + oy, b.right + ox, b.bottom + oy);
+                    for (i, (label, spot)) in [("Start again", Spot::Fresh), ("Remove", Spot::Gone)].into_iter().enumerate() {
+                        let end = right - (1 - i) as f32 * 124.0;
+                        let r = rect(y(end - 116.0), y(at + h + 10.0), y(end), y(at + h + 10.0 + CONTROL_H));
+                        let hot = view.hover.as_ref() == Some(&spot);
+                        self.arriving(t, view.pour.row(5), || {
+                            self.ink(0xFFFFFF, if hot { 0.24 } else { 0.12 });
+                            self.round_box(t, brush, r, 14.0);
+                            self.ink(0xFFFFFF, 0.95);
+                            self.gfx.text(t, label, &fonts.ring_value, r, brush);
+                        });
+                        spots.push((r, spot));
+                    }
+                }
+            }
             if view.tab == Tab::Pages {
                 // The one being moved is drawn last, over the others.
                 let held = view.moved.map(|m| m.0 + 1);
@@ -690,6 +781,15 @@ impl App {
             }
             return;
         }
+        if let (Some((line, before, _)), Some((x, py))) = (&view.edge, at) {
+            let (line, c) = (*line, view.canvas);
+            let to = if line.upright { (x - c.left) / (c.right - c.left) } else { (py - c.top) / (c.bottom - c.top) } * 1000.0;
+            let (zones, now) = tiles::moved(before, &line, to);
+            if let (Some(edge), Some(own)) = (&mut view.edge, self.prefs.own_tiles.get_mut(view.own)) {
+                (edge.2, *own) = (now, zones);
+            }
+            return self.prefs_changed();
+        }
         if let (Some((what, ends)), Some((x, _))) = (view.slid, at) {
             return self.slider_to(what, slid_to(x, ends, most_of(what)));
         }
@@ -738,6 +838,11 @@ impl App {
                 SetCapture(view.sheet.hwnd);
                 self.prefs_move(Some((x, y)));
             }
+            Some(Spot::Edge(line)) => {
+                view.edge = self.prefs.own_tiles.get(view.own).map(|zones| (line, zones.clone(), line.at));
+                SetCapture(view.sheet.hwnd);
+                self.prefs_changed();
+            }
             // By any place that does nothing else.
             None => {
                 view.held = Some((x as i32, y as i32));
@@ -756,6 +861,15 @@ impl App {
         if view.held.take().is_some() {
             let _ = ReleaseCapture();
             return;
+        }
+        if let Some((line, _, at)) = view.edge.take() {
+            let _ = ReleaseCapture();
+            view.pressed = None;
+            if let Some(own) = self.prefs.own_tiles.get_mut(view.own) {
+                *own = tiles::tidy(own, &line, at);
+            }
+            self.prefs.save();
+            return self.prefs_changed();
         }
         let clicked_row = view.moved.filter(|_| view.pressed.take().is_some()).and_then(|m| self.prefs.order.get(m.0).copied());
         if view.moved.take().is_some() | view.slid.take().is_some() {
@@ -780,18 +894,39 @@ impl App {
                 view.typed.get_or_insert_with(|| (action, Default::default()));
             }
             Some(Spot::Do(action)) => self.act(action, x),
+            Some(spot @ (Spot::Own(_) | Spot::Part(_) | Spot::Fresh | Spot::Gone)) => {
+                let (own, wide) = (&mut self.prefs.own_tiles, view.wide);
+                match spot {
+                    Spot::Own(i) => {
+                        if i >= own.len() {
+                            own.push(vec![tiles::ALL]);
+                        }
+                        view.own = i;
+                    }
+                    Spot::Part(i) => own[view.own] = tiles::split(&own[view.own], i, wide),
+                    Spot::Fresh => own[view.own] = vec![tiles::ALL],
+                    _ => {
+                        own.remove(view.own);
+                        view.own = view.own.min(own.len().saturating_sub(1));
+                    }
+                }
+                self.prefs.save();
+            }
             _ => {}
         }
         self.prefs_changed();
     }
 
-    /// The transparency, as it's dragged: all that's glass is drawn in it at once.
     /// A slider was dragged there.
     unsafe fn slider_to(&mut self, what: Slide, to: u32) {
         let usual = self.desk.as_ref().map_or(0, |_| onepiece::USUAL as u32);
         let (h, len) = (self.prefs.dock_h, self.prefs.dock_len);
         match what {
             Slide::Clear => return self.set_clear(to),
+            Slide::TileGap => {
+                self.prefs.tile_gap = to;
+                return self.prefs_changed();
+            }
             // As tall as the taskbar is the usual, and stays so if that changes.
             Slide::DockHeight => self.prefs.dock_h = Some(onepiece::HEIGHTS.start() + to).filter(|h| *h != usual).unwrap_or(0),
             Slide::DockLength => self.prefs.dock_len = if to == 0 { 0 } else { onepiece::LENGTHS.start() + to - 1 },
@@ -803,6 +938,7 @@ impl App {
         }
     }
 
+    /// The transparency, as it's dragged: all that's glass is drawn in it at once.
     unsafe fn set_clear(&mut self, to: u32) {
         if self.prefs.clear != to {
             self.prefs.clear = to;
@@ -841,6 +977,7 @@ impl App {
             Part::Mirror if self.mirror.is_some() => self.toggle_mirror(),
             Part::Calendar => (self.cal, self.cal_day) = (None, None),
             Part::Bar | Part::Dock | Part::Start | Part::Strips => self.update_parts(),
+            Part::Tiles => self.update_tiles(),
             Part::Updates if self.prefs.has(part) => update::seek(self.hwnd),
             _ => {}
         }

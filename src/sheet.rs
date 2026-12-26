@@ -191,6 +191,12 @@ impl Glide {
         (self.on.value / 100.0).clamp(0.0, 1.0)
     }
 
+    /// Where it is and how strong, if it can be seen.
+    pub(crate) fn lit(&self) -> Option<(D2D_RECT_F, f32)> {
+        let [l, t, r, b] = [0, 1, 2, 3].map(|i| self.at[i].value);
+        Some((rect(l, t, r, b), self.strength())).filter(|g| g.1 > 0.01)
+    }
+
     /// True while it's moving.
     pub(crate) fn step(&mut self, dt: f32) -> bool {
         let moving = !self.on.is_settled() || !self.press.is_settled() || !self.at.iter().all(Spring::is_settled);
