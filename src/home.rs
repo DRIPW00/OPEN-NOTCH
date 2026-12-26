@@ -334,8 +334,8 @@ impl App {
     /// The closed notch's album art: how far in from the left, how large, and its corners. In a
     /// pill it's round, in the middle of the pill's own end.
     pub(crate) fn closed_art(&self) -> (f32, f32, f32) {
-        if !self.pill() {
-            return (12.0, 22.0, 6.0);
+        if !self.pill() || self.on_dock() {
+            return (12.0, 22.0, if self.pill() { 11.0 } else { 6.0 }); // there the end isn't its own
         }
         let (x, size) = head::nested(self.closed_depth());
         (x, size, size / 2.0)
@@ -605,7 +605,7 @@ impl App {
         let mut hits = Vec::new();
         let mix = self.hud_mix.value.clamp(0.0, 1.0);
         let far = if self.fancy() { 13.0 * self.dpi_scale } else { 0.0 };
-        if mix < 0.999 {
+        if mix < 0.999 && !(self.on_dock() && self.raised()) {
             let was = desk::shifted(t, -far * mix);
             self.draw_idle_closed(t, brush, alpha * (1.0 - mix));
             t.SetTransform(&was);

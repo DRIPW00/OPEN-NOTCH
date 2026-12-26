@@ -761,6 +761,9 @@ impl App {
         if GetCursorPos(&mut p).is_err() || GetWindowRect(self.hwnd, &mut win).is_err() {
             return false;
         }
+        if self.on_dock() {
+            return self.on_piece(((p.x - win.left) as f32, (p.y - win.top) as f32));
+        }
         let (canvas_w, canvas_h) = (self.px_w as f32, self.px_h as f32);
         let (a, d) = self.prefs.edge.to_edge((p.x - win.left) as f32, (p.y - win.top) as f32, canvas_w, canvas_h);
         let middle = self.prefs.edge.along_depth(canvas_w, canvas_h).0 / 2.0;
@@ -770,7 +773,7 @@ impl App {
 
     /// A point in the window → where it falls on the content as drawn (edge.rs).
     pub(crate) fn content_point(&self, (x, y): (f32, f32)) -> (f32, f32) {
-        let m = self.view_for((self.width.value.max(1.0), self.height.value.max(1.0)));
+        let m = if self.in_end() { self.end_view() } else { self.view_for((self.width.value.max(1.0), self.height.value.max(1.0))) };
         (x - m.M31, y - m.M32)
     }
 
@@ -792,8 +795,10 @@ impl App {
         if self.fullscreen {
             return; // surfaces are freed while hidden; leaving full screen rebuilds and places them
         }
+        self.dock_changed(); // they may be one now, or not any more
         let _ = self.resize_surface(); // fails only if Windows is out of memory
         self.position_window();
+        self.check_covered(); // a maximised window counts differently on the dock
         self.set_bar_mode(self.covered);
         let _ = self.render();
     }

@@ -478,7 +478,7 @@ impl Body {
         let r = &self.r;
         let most = ((r.right - r.left).min(r.bottom - r.top) / 2.0).max(0.0);
         let outline = shadow::Outline { cx: (r.left + r.right) / 2.0, w: r.right - r.left, h: r.bottom, r: self.bottom.min(most), shoulder: (-self.top).clamp(0.0, most), top: (self.top >= 0.0).then_some(r.top) };
-        glass::Cut { outline, up: self.up }
+        glass::Cut { outline, up: self.up, ends: false }
     }
 }
 
@@ -755,7 +755,7 @@ impl App {
                 let round = |v: f32| (v * self.dpi_scale).min(depth / 2.0);
                 shadow::Outline { cx: (l + r) / 2.0, w: r - l, h: depth, r: round(MIN_CORNER), shoulder: round(SHOULDER), top: None }
             };
-            glass::drawn(t, glass::Cut { outline, up }, [r.left, r.right, r.top, r.bottom, ends.0 as u8 as f32, ends.1 as u8 as f32, 1.0 + 2.0 * whole as u8 as f32], false);
+            glass::drawn(t, glass::Cut { outline, up, ends: false }, [r.left, r.right, r.top, r.bottom, ends.0 as u8 as f32, ends.1 as u8 as f32, 1.0 + 2.0 * whole as u8 as f32], false);
         }
     }
 

@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dwm::*;
 /// Something on the taskbar changed (to the bar's window).
 pub(crate) const WM_DOCK: u32 = WM_APP + 42;
 
-const ICON: f32 = 27.0;
+pub(crate) const ICON: f32 = 27.0;
 /// Under the pointer an icon is this much bigger, and this much higher.
 const SWELL: f32 = 0.42;
 const RISE: f32 = 13.0;
@@ -23,7 +23,7 @@ const NEAR: [f32; 3] = [1.0, 0.42, 0.12];
 const ABOVE: f32 = 210.0;
 const ASIDE: f32 = 220.0;
 /// From the outermost buttons to the dock's ends.
-const MARGIN: f32 = 7.0;
+pub(crate) const MARGIN: f32 = 7.0;
 const GAP: f32 = 12.0;
 const POP_PAD: f32 = 10.0;
 const POP_TITLE: f32 = 26.0;
@@ -90,7 +90,11 @@ pub(crate) struct DockView {
     tiles: Vec<Tile>,
     /// Apps that have gone, shrinking away.
     going: Vec<Tile>,
-    ends: [Spring; 2],
+    pub(crate) ends: [Spring; 2],
+    /// How large the icons are at rest, px.
+    icon: Spring,
+    /// The notch's part of it, at its right end, px (onepiece.rs); 0: none.
+    pub(crate) end: f32,
     hover: Option<Spot>,
     /// Seconds since the pointer left.
     left: Option<f32>,
@@ -189,6 +193,8 @@ impl DockView {
             tiles: Vec::new(),
             going: Vec::new(),
             ends: [zero(), zero()],
+            icon: zero(),
+            end: 0.0,
             hover: None,
             left: None,
             press: zero(),
@@ -234,6 +240,21 @@ impl DockView {
         if now.0 { Some(false) } else { back.then_some(true) }
     }
 
+    /// Is there a dock at all?
+    pub(crate) fn there(&self) -> bool {
+        !self.tiles.is_empty()
+    }
+
+    /// How tall it is, px.
+    pub(crate) fn deep(&self) -> f32 {
+        (self.bar.bottom - self.bar.top) as f32
+    }
+
+    /// How far it's gone below the screen's edge, px.
+    pub(crate) fn sunk(&self, s: f32) -> f32 {
+        (self.hiding.away() * (self.deep() + 4.0 * s)).round()
+    }
+
     /// The apps pinned to the taskbar, for a Start that has no pins yet.
     pub(crate) fn ids(&self) -> Vec<String> {
         self.tiles.iter().filter(|t| t.button.pinned && t.button.id != MORE).map(|t| t.button.id.clone()).collect()
@@ -259,7 +280,7 @@ impl DockView {
 
     fn moving(&self) -> bool {
         let still = self.going.is_empty() && self.press.is_settled() && self.tiles.iter().all(|t| t.hop.is_none() && t.wait <= 0.0 && [&t.x, &t.grow, &t.lift, &t.mark].into_iter().all(Spring::is_settled));
-        !still || self.left.is_some() || !self.ends.iter().chain(&self.pop.at).chain([&self.pop.on]).all(Spring::is_settled)
+        !still || self.left.is_some() || !self.ends.iter().chain(&self.pop.at).chain([&self.pop.on, &self.icon]).all(Spring::is_settled)
     }
 }
 
@@ -268,9 +289,12 @@ impl App {
     pub(crate) unsafe fn dock_changed(&mut self) {
         let s = self.dpi_scale;
         let start = self.prefs.dock_start && self.prefs.has(Part::Start);
-        if self.prefs.has(Part::Dock) {
+        let shows = self.prefs.has(Part::Dock);
+        if shows {
             self.mind_hiding(true);
         }
+        let (tall, long, was) = (self.prefs.dock_h, self.prefs.dock_len, self.end_middle());
+        let (end, least) = if self.joins() { (self.end_w() * s, self.least_dock() * s) } else { (0.0, 0.0) };
         let Some(d) = self.desk.as_mut().map(|d| &mut d.dock) else { return };
         let Ok(mut now) = d.dock.now.lock().map(|n| n.clone()) else { return };
         if start {
@@ -280,12 +304,35 @@ impl App {
         d.bar = now.rect;
         let ends = now.buttons.iter().map(|b| (b.rect.left, b.rect.right)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
         d.shift = ends.map_or(0, |ends| to_middle(ends, (now.rect.left, now.rect.right)));
+        // As the taskbar has them, unless it's to be another size, or the notch is one with it.
+        let deep = if tall > 0 { (tall as f32 * s).round() } else { (now.rect.bottom - now.rect.top) as f32 };
+        d.bar.top = d.bar.bottom - deep as i32;
+        dock::stand(if tall > 0 && shows { deep as i32 } else { 0 });
+        d.end = if ends.is_some() { end } else { 0.0 };
+        let screen = (now.rect.left as f32, now.rect.right as f32);
+        let own = ends.filter(|_| tall > 0 || long > 0 || end > 0.0).map(|(left, right)| {
+            let off = (now.rect.left + now.rect.right - left - right).abs() / 2;
+            onepiece::plan(now.buttons.len(), &onepiece::Room {
+                s,
+                deep,
+                screen,
+                left: (off * 8 >= now.rect.right - now.rect.left).then_some(left as f32 - MARGIN * s),
+                long: (long > 0).then(|| (screen.1 - screen.0) * long as f32 / 100.0),
+                least: if end > 0.0 { least } else { 0.0 },
+                end,
+            })
+        });
+        let icon = own.as_ref().map_or(onepiece::largest(deep, s), |p| p.icon);
+        if fresh {
+            d.icon = Spring::new(icon);
+        }
+        d.icon.set_target(icon, spring::MOVE);
         let mut old = std::mem::take(&mut d.tiles);
         if fresh && ends.is_some() {
             d.hiding = Hiding::coming();
         }
         for (i, b) in now.buttons.into_iter().enumerate() {
-            let x = (b.rect.left + b.rect.right) as f32 / 2.0 + d.shift as f32;
+            let x = own.as_ref().map_or((b.rect.left + b.rect.right) as f32 / 2.0 + d.shift as f32, |p| p.xs[i]);
             let mut tile = match old.iter().position(|t| t.button.id == b.id) {
                 Some(i) => old.swap_remove(i),
                 None => Tile { button: b.clone(), x: Spring::new(x), grow: Spring::new(0.0), wait: if fresh { 0.12 + i as f32 * 0.028 } else { 0.0 }, lift: Spring::new(0.0), mark: Spring::new(0.0), hop: None },
@@ -304,7 +351,7 @@ impl App {
             tile.hop = None;
             d.going.push(tile);
         }
-        let ends = ends.map(|(a, b)| (a + d.shift, b + d.shift));
+        let ends = own.map(|p| p.ends).or(ends.map(|(a, b)| ((a + d.shift) as f32 - MARGIN * s, (b + d.shift) as f32 + MARGIN * s)));
         let Some((left, right)) = ends else {
             // No dock: Windows' taskbar is back in its place.
             for part in [&d.sheet, &d.strip] {
@@ -312,14 +359,14 @@ impl App {
             }
             return;
         };
-        for (end, to) in d.ends.iter_mut().zip([left as f32 - MARGIN * s, right as f32 + MARGIN * s]) {
+        for (end, to) in d.ends.iter_mut().zip([left, right]) {
             if fresh {
                 *end = Spring::new(to);
             }
             end.set_target(to, spring::MOVE);
         }
         // Room for the dock as it is and as it will be, in steps so it's rarely made anew.
-        let (a, b) = (d.ends[0].value.min(left as f32), d.ends[1].value.max(right as f32));
+        let (a, b) = (d.ends[0].value.min(left), d.ends[1].value.max(right));
         let step = (64.0 * s) as i32;
         let x0 = ((a - ASIDE * s) as i32).div_euclid(step) * step;
         let x1 = ((b + ASIDE * s) as i32).div_euclid(step) * step + step;
@@ -350,6 +397,14 @@ impl App {
                 }
             }
             window::stay_on_top(self.hwnd);
+        }
+        // The notch stands on it, or did.
+        if self.end_middle() != was && !self.fullscreen {
+            if self.end_middle().is_some() != was.is_some() {
+                let _ = self.resize_surface();
+            }
+            self.position_window();
+            self.redraw();
         }
         self.start_animation();
     }
@@ -382,7 +437,7 @@ impl App {
             if t.wait > 0.0 { t.wait -= dt } else { t.grow.step(dt) }
             t.hop = t.hop.map(|h| h + dt).filter(|h| *h < HOPS_S);
         }
-        d.ends.iter_mut().chain(&mut d.pop.at).chain([&mut d.pop.on]).for_each(|s| s.step(dt));
+        d.ends.iter_mut().chain(&mut d.pop.at).chain([&mut d.pop.on, &mut d.icon]).for_each(|s| s.step(dt));
         if d.pop.on.is_settled() && d.pop.on.value <= 0.0 {
             d.pop.no_thumbs();
             d.pop.id.clear();
@@ -428,14 +483,19 @@ impl App {
         let mut spots = Vec::new();
         let pop = (d.pop.on.value / 100.0).clamp(0.0, 1.1);
         let mut thumbs = Vec::new();
-        // The taskbar may be low for icons that big.
         // Whole pixels at rest, small and swollen: that's when an icon is sharp.
-        let icon = (ICON * s).min(deep - 12.0 * s).round();
+        let icon = d.icon.value;
         let swollen = (icon * (1.0 + SWELL)).round();
         // Hidden, the whole of it is lower, out of the screen.
-        let off = (d.hiding.away() * (deep + 4.0 * s)).round();
+        let off = d.sunk(s);
         self.on_sheet(&d.sheet, |t, brush| {
             self.draw_island(t, brush, (x0, x1), deep, (true, true), Some(h));
+            if d.end > 0.0 {
+                let (x, half) = ((x1 - d.end).round(), 9.0 * s);
+                let mid = h - deep / 2.0 - if self.pill() { sheet::DOCK_FLOAT / 2.0 * s } else { 0.0 };
+                self.ink(0xFFFFFF, 0.14);
+                t.FillRectangle(&rect(x, mid - half, x + s.round().max(1.0), mid + half), brush);
+            }
             let face = |b: &Button, (cx, cy): (f32, f32), size: f32, alpha: f32| match b.id.as_str() {
                 START => self.draw_start_icon(t, brush, (cx, cy), size, alpha),
                 MORE => {
@@ -644,6 +704,10 @@ impl App {
         if d.hiding.hidden() {
             return; // on its way out
         }
+        if self.card_out && self.on_dock() {
+            return self.dock_hover(None); // names and pictures would come up over the card
+        }
+        let Some(d) = self.desk.as_mut().map(|d| &mut d.dock) else { return };
         // What popped up is over the icons, so it's asked first.
         let spot = d.spots.iter().rev().filter(|(_, s)| *s == Spot::Pop).chain(d.spots.iter()).filter(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
         let found: Vec<Spot> = spot.map(|s| s.1).collect();

@@ -55,6 +55,7 @@ impl App {
         let along = |now: f32, from: f32, to: f32| (now - from) / (to - from).max(1.0);
         let open = along(self.width.value, closed.0, full.0).min(along(self.height.value, closed.1, full.1));
         let flying = self.staged()
+            && !self.on_dock() // it stays in the dock under the card
             && !self.in_settings
             && self.hud.is_none()
             && self.hud_mix.value < 0.01

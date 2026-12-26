@@ -13,22 +13,29 @@ impl App {
         self.keep_size();
         self.by_hand = self.wave_rests() && self.fancy() && self.prefs.eq == 0;
         self.bring_art();
-        self.render_shadow();
         let rect_px = RECT { left: 0, top: 0, right: self.px_w, bottom: self.rows() };
         frame::bind(&self.target, self.mem_dc, &rect_px)?;
 
         let notch = self.notch_geometry()?;
         let t: ID2D1RenderTarget = self.target.clone().into();
         let brush: ID2D1Brush = self.brush.clone().into();
+        // Its end of the dock is drawn by the dock; here there's only what comes up out of that.
+        let on_dock = self.on_dock();
 
         t.BeginDraw();
         t.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
         let (along, depth, gap) = self.shape_now();
-        let mid = self.prefs.edge.along_depth(self.px_w as f32, self.px_h as f32).0 / 2.0;
-        self.draw_back(&t, &brush, &notch);
+        let mid = self.middle();
+        let shape = !on_dock || depth > 0.5;
+        if shape {
+            self.draw_back(&t, &brush, &notch);
+        }
         glass::take();
         let outline = shadow::Outline { cx: mid, w: along, h: depth, r: self.corner_radius(), shoulder: (self.shoulder() * self.dpi_scale).min(depth / 2.0), top: self.pill().then_some(0.0) };
-        glass::drawn(&t, glass::Cut { outline, up: None }, [self.width.value, self.height.value, self.dpi_scale, self.prefs.edge as u8 as f32, depth, gap, mid], false);
+        if shape {
+            t.SetTransform(&self.shape_at());
+            glass::drawn(&t, glass::Cut { outline, up: None, ends: on_dock }, [self.width.value, self.height.value, self.dpi_scale, self.prefs.edge as u8 as f32, depth, gap, mid], false);
+        }
         let behind = glass::take();
 
         // Content, clipped to the notch's own shape so it's revealed as the notch grows, and
@@ -37,7 +44,7 @@ impl App {
         let open = self.openness().clamp(0.0, 1.0);
         // The closed content fades out as the notch shrinks to the thin bar.
         let shown = self.off_bar();
-        let closed_alpha = (1.0 - open / 0.35).clamp(0.0, 1.0) * shown;
+        let closed_alpha = if on_dock && !self.raised() { 0.0 } else { (1.0 - open / 0.35).clamp(0.0, 1.0) * shown };
         let open_alpha = ((open - 0.55) / 0.45).clamp(0.0, 1.0);
         self.hits.clear();
         let drop = self.drop_mix.value.clamp(0.0, 1.0);
@@ -77,6 +84,13 @@ impl App {
             }
         }
 
+        if on_dock {
+            let hits = self.draw_end(&t, &brush);
+            if self.in_end() && self.pop_closed() && self.hud_mix.value > 0.6 {
+                self.hits = hits;
+            }
+        }
+
         if let Err(error) = t.EndDraw(None, None) {
             frame::unbind();
             // Rare, but if the drawing surface is lost, rebuild it and draw next frame.
@@ -94,6 +108,7 @@ impl App {
             self.put_bars();
         }
 
+        self.render_shadow(glass::grows(self.hwnd, &behind));
         // Hand the finished bitmap to Windows.
         let size = SIZE { cx: self.px_w, cy: self.px_h };
         glass::layer(self.hwnd, &behind, 1.0, glass::Layer { to: None, pixels: Some((self.mem_dc, size)), alpha: 255 }, (self.px_w, self.px_h))
@@ -103,12 +118,13 @@ impl App {
     unsafe fn draw_back(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, notch: &ID2D1PathGeometry) {
         let (canvas_w, canvas_h) = (self.px_w as f32, self.px_h as f32);
         let (along, depth, gap) = self.shape_now();
-        let mid = self.prefs.edge.along_depth(canvas_w, canvas_h).0 / 2.0;
-        if gap > 0.0 {
-            // Between a pill and the screen's edge: too faint to see, but the pointer finds it.
+        let mid = self.middle();
+        // Between a pill and the screen's edge, or the dock: too faint to see, but the pointer finds it.
+        let from = self.deck();
+        if gap > from {
             t.SetTransform(&self.prefs.edge.shape_transform(canvas_w, canvas_h));
             self.ink(0x000000, 1.0 / 255.0);
-            t.FillRectangle(&rect(mid - along / 2.0, 0.0, mid + along / 2.0, gap + depth / 2.0), brush);
+            t.FillRectangle(&rect(mid - along / 2.0, from, mid + along / 2.0, gap + depth / 2.0), brush);
         }
         t.SetTransform(&self.shape_at());
         self.fill_shape(t, brush, &notch.clone().into(), &rect(mid - along / 2.0, 0.0, mid + along / 2.0, depth));
@@ -193,11 +209,19 @@ impl App {
         t.SetTransform(&Matrix3x2::identity());
         t.PushAxisAlignedClip(&rect(part.left as f32, part.top as f32, part.right as f32, part.bottom as f32), D2D1_ANTIALIAS_MODE_ALIASED);
         t.Clear(Some(&D2D1_COLOR_F::default()));
-        self.draw_back(&t, &brush, &notch);
-        self.push_shape(&t, &notch);
+        let on_dock = self.on_dock(); // the shape there is the dock's
+        if on_dock {
+            self.ink(0x000000, 1.0 / 255.0);
+            t.FillRectangle(&rect(part.left as f32, part.top as f32, part.right as f32, part.bottom as f32), &brush);
+        } else {
+            self.draw_back(&t, &brush, &notch);
+            self.push_shape(&t, &notch);
+        }
         t.SetTransform(&self.view);
         self.draw_closed_wave(&t, &brush, 1.0);
-        t.PopLayer();
+        if !on_dock {
+            t.PopLayer();
+        }
         t.SetTransform(&Matrix3x2::identity());
         t.PopAxisAlignedClip();
         if let Err(error) = t.EndDraw(None, None) {
@@ -267,7 +291,7 @@ impl App {
         let depth = gap + depth + 2.0;
         match self.prefs.edge {
             Edge::Top => rect(w / 2.0 - half, 0.0, w / 2.0 + half, depth),
-            Edge::Bottom => rect(w / 2.0 - half, h - depth, w / 2.0 + half, h),
+            Edge::Bottom => rect(self.middle() - half, h - depth, self.middle() + half, h),
             Edge::Left => rect(0.0, h / 2.0 - half, depth, h / 2.0 + half),
             Edge::Right => rect(w - depth, h / 2.0 - half, w, h / 2.0 + half),
         }
@@ -297,7 +321,7 @@ impl App {
     pub(crate) unsafe fn notch_geometry(&self) -> Result<ID2D1PathGeometry> {
         let s = self.dpi_scale;
         let (w, h, _) = self.shape_now(); // along, depth
-        let cx = self.prefs.edge.along_depth(self.px_w as f32, self.px_h as f32).0 / 2.0;
+        let cx = self.middle();
         let (left, right) = (cx - w / 2.0, cx + w / 2.0);
 
         if self.pill() {

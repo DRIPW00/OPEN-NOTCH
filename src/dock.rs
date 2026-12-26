@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -96,14 +96,31 @@ static WIDE: AtomicBool = AtomicBool::new(false);
 pub(crate) unsafe fn widen(on: bool) {
     let was = WIDE.swap(on, Ordering::SeqCst);
     if on || was {
-        fit_windows(on);
+        fit_windows();
     }
+}
+
+/// Our dock is this tall, px, and not as the taskbar; 0: as that.
+static TALL: AtomicI32 = AtomicI32::new(0);
+/// Where we had windows end last, from the screen's top; 0: nowhere yet.
+static ENDS: AtomicI32 = AtomicI32::new(0);
+
+/// Keep maximised windows above a dock that isn't as tall as the taskbar.
+pub(crate) unsafe fn stand(tall: i32) {
+    if TALL.swap(tall, Ordering::SeqCst) != tall {
+        fit_windows();
+    }
+}
+
+/// Where windows should end, with the taskbar's top and the screen's bottom there.
+fn ends_at(taskbar: i32, screen: i32, wide: bool, tall: i32) -> i32 {
+    if wide { screen } else if tall > 0 { screen - tall } else { taskbar }
 }
 
 /// Set where maximised windows end, unless that's so already. Nobody is told: Explorer would put
 /// it back at once. It does so by itself now and then, so this is called again and again.
 /// (With the taskbar on auto-hide, which would do the same, Explorer doesn't list its apps.)
-unsafe fn fit_windows(wide: bool) {
+unsafe fn fit_windows() {
     let Some(bar) = taskbar() else { return };
     let screen = MonitorFromWindow(bar, MONITOR_DEFAULTTOPRIMARY);
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -111,15 +128,16 @@ unsafe fn fit_windows(wide: bool) {
     if !GetMonitorInfoW(screen, &mut info).as_bool() || GetWindowRect(bar, &mut r).is_err() || r.bottom < info.rcMonitor.bottom {
         return; // not at the bottom
     }
-    let (from, to) = (info.rcWork.bottom, if wide { info.rcMonitor.bottom } else { r.top });
+    let (from, to) = (info.rcWork.bottom, ends_at(r.top, info.rcMonitor.bottom, WIDE.load(Ordering::SeqCst), TALL.load(Ordering::SeqCst)));
     // Somewhere else: another program keeps room for itself there.
-    if from == to || from != r.top && from != info.rcMonitor.bottom {
+    if from == to || from != r.top && from != info.rcMonitor.bottom && from != ENDS.load(Ordering::SeqCst) {
         return;
     }
     let mut area = RECT { bottom: to, ..info.rcWork };
     if SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&mut area as *mut RECT).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_err() {
         return;
     }
+    ENDS.store(to, Ordering::SeqCst);
     // Those already maximised don't notice.
     for w in open_windows().iter().map(|w| HWND(w.hwnd as *mut _)).filter(|h| IsZoomed(*h).as_bool() && MonitorFromWindow(*h, MONITOR_DEFAULTTOPRIMARY) == screen) {
         let mut r = RECT::default();
@@ -361,8 +379,13 @@ pub(crate) fn guarding() -> bool {
             if let Some(bar) = taskbar().filter(|b| is_changed(*b)) {
                 give_back(bar);
             }
-            fit_windows(false);
-            if crate::settings::Prefs::load().their_hiding == Hides::Held {
+            let prefs = crate::settings::Prefs::load();
+            if prefs.dock_h > 0 {
+                let screen = GetSystemMetrics(SM_CYSCREEN);
+                ENDS.store(screen - (prefs.dock_h as f32 * windows::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0).round() as i32, Ordering::SeqCst);
+            }
+            fit_windows();
+            if prefs.their_hiding == Hides::Held {
                 set_hides(true);
             }
             crate::banner::restore_any();
@@ -518,8 +541,8 @@ unsafe fn run(said: Receiver<Say>, now: &Mutex<Taskbar>, pins: &Mutex<Pins>, tel
         if due.iter().all(|d| *d > t) && (resting || looked.elapsed() < IDLE) {
             if let Some(bar) = taskbar().filter(|b| b.0 as isize == HIDDEN.load(Ordering::SeqCst)) {
                 hide(bar);
-                if WIDE.load(Ordering::SeqCst) {
-                    fit_windows(true);
+                if WIDE.load(Ordering::SeqCst) || TALL.load(Ordering::SeqCst) > 0 {
+                    fit_windows();
                 }
             }
             continue;

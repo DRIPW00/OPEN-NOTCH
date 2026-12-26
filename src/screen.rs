@@ -233,7 +233,7 @@ impl App {
             self.claude_resize();
         }
         // In our own bar the notch has its own strip: maximised apps start below it.
-        let beside = cover == Cover::Maximized && self.in_bar() || self.over_full.is_some();
+        let beside = cover == Cover::Maximized && (self.in_bar() || self.on_dock()) || self.over_full.is_some();
         let covered = cover != Cover::None && !beside;
         self.refresh_bar();
         if covered != self.covered {

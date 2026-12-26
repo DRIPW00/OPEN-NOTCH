@@ -124,6 +124,7 @@ impl Drop for Desk {
             WINDOWS.with(|h| h.set([0; 4]));
             self.tray.aside(|| SHAppBarMessage(ABM_REMOVE, &mut strip(self.sheet.hwnd)));
             dock::widen(false);
+            dock::stand(0);
         }
     }
 }
@@ -504,6 +505,7 @@ impl App {
         }
         self.dock_changed(); // its Start button goes with Start
         self.position_window();
+        self.check_covered(); // on the dock the notch isn't a thin bar
         self.refresh_bar();
         self.redraw();
     }
@@ -958,6 +960,8 @@ impl App {
         let on_notch = self.pointer_over_notch();
         let menu = self.menu.as_ref().filter(|m| !m.closing()).map(|m| m.kind);
         let mut moves = false;
+        // The open card stands on it.
+        let notch = self.on_dock() && (self.hovered || self.card_out || self.raised());
         if self.prefs.bar_hides && self.prefs.has(Part::Bar) {
             let open = self.hovered;
             let Some(desk) = &mut self.desk else { return };
@@ -976,7 +980,7 @@ impl App {
             }
         }
         if let Some(desk) = &mut self.desk {
-            moves |= desk.dock.point(p, drags, menu == Some(Kind::App), delay, now, s);
+            moves |= desk.dock.point(p, drags, menu == Some(Kind::App) || notch, delay, now, s);
         }
         if moves {
             self.start_animation();

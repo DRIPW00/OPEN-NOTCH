@@ -67,6 +67,10 @@ pub struct Prefs {
     pub their_hiding: crate::dock::Hides,
     /// A Start button in the dock, left of the apps.
     pub dock_start: bool,
+    /// How tall the dock is, design px, and how long, % of the screen. 0: as the taskbar, and as its
+    /// apps need.
+    pub dock_h: u32,
+    pub dock_len: u32,
     /// The apps pinned in Start, by ID; until you change them, those on the taskbar.
     pub pins: Option<Vec<String>>,
     /// Apps you pinned to the dock, and took off it, by ID: beside those Windows' taskbar has.
@@ -285,7 +289,7 @@ impl Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, clear: CLEAR, off: Vec::new(), redesigned: false, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, glass: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
+        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, clear: CLEAR, off: Vec::new(), redesigned: false, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, dock_h: 0, dock_len: 0, pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, glass: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
     }
 }
 
@@ -491,6 +495,8 @@ impl Prefs {
                 "dock_hides" => prefs.dock_hides = v.trim() == "1",
                 "taskbar_hides" => prefs.their_hiding = match v.trim() { "on" => crate::dock::Hides::On, "held" => crate::dock::Hides::Held, _ => crate::dock::Hides::Off },
                 "dock_start" => prefs.dock_start = v.trim() == "1",
+                "dock_height" => prefs.dock_h = v.trim().parse().ok().filter(|h| crate::onepiece::HEIGHTS.contains(h)).unwrap_or(0),
+                "dock_length" => prefs.dock_len = v.trim().parse().ok().filter(|l| crate::onepiece::LENGTHS.contains(l)).unwrap_or(0),
                 "mac" => prefs.redesigned = v.trim() == "1",
                 "bar" => prefs.bar = BAR_ITEMS.iter().filter(|b| v.split(',').any(|k| k.trim() == b.1)).map(|b| b.0).collect(),
                 "pins" => prefs.pins = Some(ids(v)),
@@ -593,7 +599,8 @@ impl Prefs {
         let looks = format!("material={}\nshape={}\nclear={}\noff={off}\n", if self.material == 0 { "black" } else { "acrylic" }, if self.pill { "pill" } else { "notch" }, self.clear);
         let glass = if self.glass.is_empty() { String::new() } else { format!("glass={}\n", self.glass) };
         let theirs = match self.their_hiding { crate::dock::Hides::Off => "", crate::dock::Hides::On => "taskbar_hides=on\n", crate::dock::Hides::Held => "taskbar_hides=held\n" };
-        text + &looks + &glass + &pins + theirs + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides"), (self.dock_start, "dock_start"), (self.weather, "weather"), (self.rates, "rates"), (self.screen_time, "screen_time")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
+        let size = [("dock_height", self.dock_h), ("dock_length", self.dock_len)].iter().filter(|v| v.1 > 0).map(|v| format!("{}={}\n", v.0, v.1)).collect::<String>();
+        text + &looks + &glass + &pins + theirs + &size + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides"), (self.dock_start, "dock_start"), (self.weather, "weather"), (self.rates, "rates"), (self.screen_time, "screen_time")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
     }
 
     /// Resting the pointer on the notch opens it (Hover or Both).

@@ -61,6 +61,8 @@ pub(crate) struct Cut {
     pub(crate) outline: Outline,
     /// It stands on the bottom of a sheet this tall instead of hanging from the top.
     pub(crate) up: Option<f32>,
+    /// It ends where it hangs from: there's more of ours right above, with glass of its own.
+    pub(crate) ends: bool,
 }
 
 /// A shape drawn on one of our windows, for the pane behind it.
@@ -444,6 +446,7 @@ impl Shape {
     unsafe fn draw(&self, sink: &ID2D1GeometrySink) {
         let (o, m) = (&self.cut.outline, &self.at);
         let p = |x: f32, y: f32| {
+            let y = if self.cut.ends { y.max(0.0) } else { y };
             let y = self.cut.up.map_or(y, |h| h - y);
             Vector2 { X: x * m.M11 + y * m.M21 + m.M31, Y: x * m.M12 + y * m.M22 + m.M32 }
         };
@@ -519,7 +522,8 @@ fn outline(o: &Outline) -> Vec<[(f32, f32); 4]> {
 
 impl Cut {
     fn distance(&self, x: f32, y: f32) -> f32 {
-        self.outline.distance(x, self.up.map_or(y, |h| h - y))
+        let y = self.up.map_or(y, |h| h - y);
+        self.outline.distance(x, y).max(if self.ends { -y } else { f32::MIN })
     }
 
     /// The box it's in, on its own canvas.
@@ -627,15 +631,27 @@ fn area(shapes: &[Shape]) -> f32 {
     shapes.iter().map(|s| { let b = s.cut.bounds(); (b.right - b.left) * (b.bottom - b.top) }).sum()
 }
 
+/// `window` is to have these shapes, and larger than it has them: its pixels come a frame later.
+pub(crate) unsafe fn grows(window: HWND, shapes: &[Shape]) -> bool {
+    let was = PANES.with(|p| p.try_borrow().ok()?.all.get(&(window.0 as isize)).filter(|p| IsWindowVisible(p.hwnd).as_bool()).map(|p| area(&p.shapes)));
+    GROWING.with(|g| g.borrow().on) && was.is_some_and(|was| area(shapes) > was)
+}
+
+/// The shadow of one that `grows` waits as well: with it larger than the glass there'd be that line too.
+pub(crate) unsafe fn shadow(window: HWND, layer: Layer, later: bool) {
+    GROWING.with(|g| g.borrow_mut().all.retain(|a| a.0 != window));
+    if later {
+        GROWING.with(|g| g.borrow_mut().all.push((window, RECT::default(), layer)));
+    } else {
+        let _ = layer.put(window);
+    }
+}
+
 /// `window` gets this `layer`, with these shapes on it, as solid as `alpha`, and what's behind them.
 pub(crate) unsafe fn layer(window: HWND, shapes: &[Shape], alpha: f32, layer: Layer, size: (i32, i32)) -> Result<()> {
     let at = layer.to.map(|p| (p.x, p.y));
-    let was = PANES.with(|p| p.try_borrow().ok()?.all.get(&(window.0 as isize)).filter(|p| IsWindowVisible(p.hwnd).as_bool()).map(|p| area(&p.shapes)));
-    let grows = GROWING.with(|g| {
-        let mut g = g.borrow_mut();
-        g.all.retain(|a| a.0 != window);
-        g.on && was.is_some_and(|was| area(shapes) > was)
-    });
+    let grows = grows(window, shapes);
+    GROWING.with(|g| g.borrow_mut().all.retain(|a| a.0 != window));
     follow(window, shapes, alpha, at, size, |place| {
         if grows {
             GROWING.with(|g| g.borrow_mut().all.push((window, place, layer)));

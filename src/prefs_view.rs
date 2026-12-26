@@ -70,8 +70,16 @@ enum Spot {
     Tab(Tab),
     Close,
     Do(Action),
-    /// The slider: drag it.
-    Slide,
+    /// A slider: drag it.
+    Slide(Slide),
+}
+
+/// What a slider is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Slide {
+    Clear,
+    DockHeight,
+    DockLength,
 }
 
 /// A row's control.
@@ -84,8 +92,8 @@ enum Control {
     /// A box to type in, wide or narrow: what's in it, what it says while it's empty, and whose
     /// it is.
     Text(String, &'static str, Action),
-    /// A slider: how far it is, %.
-    Slider(u32),
+    /// A slider: what for, how far it is of how far it goes, and what that says.
+    Slider(Slide, u32, u32, String),
     /// A button; none while there's nothing to do.
     Button(Option<&'static str>, Action),
 }
@@ -115,7 +123,7 @@ pub(crate) struct PrefsView {
     /// A page being moved: its place in the order, and how far into its row the pointer is.
     moved: Option<(usize, f32)>,
     /// The slider being dragged: its ends, px.
-    slid: Option<(f32, f32)>,
+    slid: Option<(Slide, (f32, f32))>,
     /// How far down the rows are, design px; more of them than fit are scrolled.
     scroll: Spring,
     /// The hover delay as it's typed.
@@ -124,6 +132,15 @@ pub(crate) struct PrefsView {
 
 fn tabs(redesigned: bool) -> Vec<(Tab, &'static str, Icon)> {
     TABS.into_iter().filter(|t| redesigned || !matches!(t.0, Tab::Bar | Tab::Dock)).collect()
+}
+
+/// How far a slider goes. The dock's length has a place before its shortest: as long as its apps.
+fn most_of(what: Slide) -> u32 {
+    match what {
+        Slide::Clear => CLEAR_MAX,
+        Slide::DockHeight => onepiece::HEIGHTS.end() - onepiece::HEIGHTS.start(),
+        Slide::DockLength => onepiece::LENGTHS.end() - onepiece::LENGTHS.start() + 1,
+    }
 }
 
 /// What a click does: it has to end where it began.
@@ -144,9 +161,9 @@ fn most(rows: usize) -> f32 {
     (row_top(rows) - GAP + PAD - H).max(0.0)
 }
 
-/// Where a slider between `l` and `r` is with the pointer at `x`.
-fn slid_to(x: f32, (l, r): (f32, f32)) -> u32 {
-    ((x - l) / (r - l).max(1.0) * CLEAR_MAX as f32).round().clamp(0.0, CLEAR_MAX as f32) as u32
+/// Where a slider between `l` and `r` that goes to `most` is with the pointer at `x`.
+fn slid_to(x: f32, (l, r): (f32, f32), most: u32) -> u32 {
+    ((x - l) / (r - l).max(1.0) * most as f32).round().clamp(0.0, most as f32) as u32
 }
 
 /// The place in the order a page is over, `top` being its row's. Home is always first.
@@ -301,7 +318,7 @@ impl App {
                     let made_of = if p.material != 0 && behind::blind() { "This Windows can't show Acrylic, so it's black" } else { "What the notch, bar and dock are made of" };
                     rows.push(pills("Material", made_of, &glass::MATERIALS, p.material, Action::Material));
                     if p.material != 0 {
-                        rows.push(Row { name: "Transparency".into(), note: "How much shows through".into(), control: Control::Slider(p.clear) });
+                        rows.push(Row { name: "Transparency".into(), note: "How much shows through".into(), control: Control::Slider(Slide::Clear, p.clear, CLEAR_MAX, format!("{}%", p.clear)) });
                     }
                     rows.push(switch("Windows' transparency effects", "For all of Windows: its Start, taskbar and menus. Acrylic here works either way", quick::transparency(), Action::Transparency));
                     rows.push(pills("Shape", "Joined to the screen's edge, or floating", &settings::SHAPES, p.pill as usize, Action::Shape));
@@ -338,6 +355,15 @@ impl App {
                 ]);
                 if p.has(Part::Dock) && p.has(Part::Start) {
                     rows.insert(2, switch("Start button", "In the dock, left of the apps", p.dock_start, Action::DockStart));
+                }
+                if p.has(Part::Dock) {
+                    let h = if p.dock_h > 0 { p.dock_h } else { onepiece::USUAL as u32 };
+                    let says = |v: u32, unit: &str, none: &str| if v == 0 { none.to_string() } else { format!("{v}{unit}") };
+                    let size = |name: &str, note: &'static str, control| Row { name: name.into(), note: note.into(), control };
+                    rows.splice(1..1, [
+                        size("Height", "The icons grow with it", Control::Slider(Slide::DockHeight, h - onepiece::HEIGHTS.start(), most_of(Slide::DockHeight), says(p.dock_h, " px", "Usual"))),
+                        size("Length", "The apps share the room there is", Control::Slider(Slide::DockLength, if p.dock_len == 0 { 0 } else { p.dock_len - onepiece::LENGTHS.start() + 1 }, most_of(Slide::DockLength), says(p.dock_len, "%", "Auto"))),
+                    ]);
                 }
                 rows
             }
@@ -563,18 +589,18 @@ impl App {
                         }
                         spots.push((control, spot));
                     }
-                    Control::Slider(at) => {
+                    Control::Slider(what, at, most, says) => {
                         let (l, r) = (control.left + y(10.0), control.right - y(52.0));
-                        let (mid, on) = ((control.top + control.bottom) / 2.0, view.slid.is_some() || view.hover == Some(Spot::Slide));
-                        let x = l + (r - l) * *at as f32 / CLEAR_MAX as f32;
+                        let (mid, on) = ((control.top + control.bottom) / 2.0, view.slid.is_some_and(|s| s.0 == *what) || view.hover == Some(Spot::Slide(*what)));
+                        let x = l + (r - l) * *at as f32 / *most as f32;
                         self.ink(0xFFFFFF, 0.14 * a);
                         self.round_box(t, brush, rect(l, mid - y(2.5), r, mid + y(2.5)), 2.5);
                         self.ink(0xFFFFFF, 0.95 * a);
                         self.round_box(t, brush, rect(l, mid - y(2.5), x, mid + y(2.5)), 2.5);
                         let knob = y(if on { 8.5 } else { 7.5 });
                         t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: mid }, radiusX: knob, radiusY: knob }, brush);
-                        self.gfx.text(t, &format!("{at}%"), &fonts.time_right, rect(r + y(8.0), mid - y(10.0), control.right, mid + y(10.0)), brush);
-                        spots.push((rect(l - y(9.0), control.top, r + y(9.0), control.bottom), Spot::Slide));
+                        self.gfx.text(t, says, &fonts.time_right, rect(r + y(8.0), mid - y(10.0), control.right, mid + y(10.0)), brush);
+                        spots.push((rect(l - y(9.0), control.top, r + y(9.0), control.bottom), Spot::Slide(*what)));
                     }
                     Control::Button(None, _) => {}
                     Control::Button(Some(label), action) => {
@@ -664,8 +690,8 @@ impl App {
             }
             return;
         }
-        if let (Some(ends), Some((x, _))) = (view.slid, at) {
-            return self.set_clear(slid_to(x, ends));
+        if let (Some((what, ends)), Some((x, _))) = (view.slid, at) {
+            return self.slider_to(what, slid_to(x, ends, most_of(what)));
         }
         if let (Some((from, grab)), Some((_, py))) = (view.moved, at) {
             let count = self.prefs.order.len();
@@ -706,9 +732,9 @@ impl App {
                 view.moved = Some((i, y / s - MARGIN - page_top(i + 1)));
                 SetCapture(view.sheet.hwnd);
             }
-            Some(Spot::Slide) => {
+            Some(Spot::Slide(what)) => {
                 let of = 9.0 * s;
-                view.slid = view.spots.iter().find(|p| p.1 == Spot::Slide).map(|(r, _)| (r.left + of, r.right - of));
+                view.slid = view.spots.iter().find(|p| p.1 == Spot::Slide(what)).map(|(r, _)| (what, (r.left + of, r.right - of)));
                 SetCapture(view.sheet.hwnd);
                 self.prefs_move(Some((x, y)));
             }
@@ -760,6 +786,23 @@ impl App {
     }
 
     /// The transparency, as it's dragged: all that's glass is drawn in it at once.
+    /// A slider was dragged there.
+    unsafe fn slider_to(&mut self, what: Slide, to: u32) {
+        let usual = self.desk.as_ref().map_or(0, |_| onepiece::USUAL as u32);
+        let (h, len) = (self.prefs.dock_h, self.prefs.dock_len);
+        match what {
+            Slide::Clear => return self.set_clear(to),
+            // As tall as the taskbar is the usual, and stays so if that changes.
+            Slide::DockHeight => self.prefs.dock_h = Some(onepiece::HEIGHTS.start() + to).filter(|h| *h != usual).unwrap_or(0),
+            Slide::DockLength => self.prefs.dock_len = if to == 0 { 0 } else { onepiece::LENGTHS.start() + to - 1 },
+        }
+        if (h, len) != (self.prefs.dock_h, self.prefs.dock_len) {
+            self.dock_changed();
+            self.watch_windows(); // the strip is as tall as the dock
+            self.prefs_changed();
+        }
+    }
+
     unsafe fn set_clear(&mut self, to: u32) {
         if self.prefs.clear != to {
             self.prefs.clear = to;

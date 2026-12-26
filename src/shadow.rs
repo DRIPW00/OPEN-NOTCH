@@ -231,7 +231,7 @@ impl App {
 
     /// The soft shadow under the notch, drawn into the click-through shadow window. Only
     /// redrawn when the notch's size changes (not for every waveform frame).
-    pub(crate) unsafe fn render_shadow(&mut self) {
+    pub(crate) unsafe fn render_shadow(&mut self, later: bool) {
         if self.shadow_hwnd.is_invalid() {
             return;
         }
@@ -251,7 +251,7 @@ impl App {
         }
         self.shadow_key = key;
         if none {
-            self.show_shadow(SIZE { cx: 1, cy: 1 });
+            self.show_shadow(SIZE { cx: 1, cy: 1 }, false);
             self.shadow_bits = std::ptr::null_mut(); // too small to paint one on
             return;
         }
@@ -292,7 +292,9 @@ impl App {
         let rows = if fancy {
             pixels.fill(0);
             let (along, depth, gap) = self.shape_now();
-            let notch = Outline { w: along, h: gap + depth, r: notch.r, top: self.pill().then_some(gap), shoulder: (self.shoulder() * s).min(depth / 2.0), ..notch };
+            // On the dock it falls from the dock's upper edge on, not over the apps.
+            let gap = gap - self.deck();
+            let notch = Outline { cx: self.middle(), w: along, h: gap + depth, r: notch.r, top: self.pill().then_some(gap), shoulder: (self.shoulder() * s).min(depth / 2.0) };
             cast(pixels, width, &notch, None, &ShadowLook { from: look.from, ..soft(s, strength) }, false);
             height
         } else {
@@ -302,24 +304,23 @@ impl App {
             // Turn just the painted band (the rest of the canvas is clear).
             let window = std::slice::from_raw_parts_mut(self.shadow_bits, win_w * win_h);
             window.fill(0);
+            let up = self.deck() as usize;
             for (i, &p) in canvas[..rows * width].iter().enumerate() {
-                if p != 0 {
-                    let (x, y) = edge.pixel(i % width, i / width, win_w, win_h);
+                if p != 0 && i / width + up < height {
+                    let (x, y) = edge.pixel(i % width, i / width + up, win_w, win_h);
                     window[y * win_w + x] = p;
                 }
             }
         }
         self.shadow_canvas = canvas;
-        self.show_shadow(SIZE { cx: self.px_w, cy: self.px_h });
+        self.show_shadow(SIZE { cx: self.px_w, cy: self.px_h }, later);
     }
 
-    /// Its pixels on the screen, where the notch's window is.
-    unsafe fn show_shadow(&self, size: SIZE) {
+    /// Its pixels on the screen, where the notch's window is; or a frame `later`.
+    unsafe fn show_shadow(&self, size: SIZE, later: bool) {
         let mut r = RECT::default();
         let _ = GetWindowRect(self.hwnd, &mut r);
-        let (at, src) = (POINT { x: r.left, y: r.top }, POINT { x: 0, y: 0 });
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let _ = UpdateLayeredWindow(self.shadow_hwnd, None, Some(&at), Some(&size), Some(self.shadow_dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+        glass::shadow(self.shadow_hwnd, glass::Layer { to: Some(POINT { x: r.left, y: r.top }), pixels: Some((self.shadow_dc, size)), alpha: 255 }, later);
     }
 }
 

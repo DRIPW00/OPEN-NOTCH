@@ -498,10 +498,15 @@ impl App {
     pub(crate) fn pop_size(&self) -> (f32, f32) {
         if self.pop_small() {
             // As tall as the closed notch is anyway.
-            return if self.prefs.edge.sideways() { SIDE_SMALL } else { (self.pop.as_ref().map_or(SMALL_W.0, |p| p.small_w), CLOSED.1) };
+            return if self.prefs.edge.sideways() { SIDE_SMALL } else { (self.line_w(), CLOSED.1) };
         }
         let h = self.pop.as_ref().map_or(FACE, Pop::height);
         (if self.prefs.edge.sideways() { SIDE_WIDE } else { WIDE }, h + 2.0 * IN + self.pop_inset())
+    }
+
+    /// How wide it is as a line. On the dock it has the notch's end of it.
+    fn line_w(&self) -> f32 {
+        if self.on_dock() { self.end_w() } else { self.pop.as_ref().map_or(SMALL_W.0, |p| p.small_w) }
     }
 
     /// A pill in the top bar begins this much lower.
@@ -542,7 +547,7 @@ impl App {
             hits.clear();
         }
         if line > 0.01 {
-            let line_w = if self.prefs.edge.sideways() { SIDE_SMALL.0 } else { self.pop.as_ref().map_or(w, |p| p.small_w) };
+            let line_w = if self.prefs.edge.sideways() { SIDE_SMALL.0 } else { self.line_w() };
             let x = self.px_w as f32 / 2.0 - line_w / 2.0 * s;
             let tall = if self.prefs.edge.sideways() { SIDE_SMALL.1 } else { CLOSED.1 };
             self.draw_pop_line(t, brush, rect(x, 0.0, x + line_w * s, tall * s), alpha * line);

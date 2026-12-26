@@ -107,6 +107,7 @@ mod settings;
 mod settings_card;
 mod setup;
 mod shadow;
+mod onepiece;
 mod pages;
 mod peek;
 mod watchdog;
@@ -980,7 +981,10 @@ impl App {
         if self.desk.is_some() && self.prefs.has(Part::Bar) {
             work.top = info.rcMonitor.top; // in our own bar, not under it
         }
-        let (x, y) = self.prefs.edge.place(info.rcMonitor, work, self.px_w, self.px_h);
+        let (x, y) = match self.end_middle() {
+            Some((mid, bottom)) => (mid - self.px_w / 2, bottom - self.px_h),
+            None => self.prefs.edge.place(info.rcMonitor, work, self.px_w, self.px_h),
+        };
         let _ = SetWindowPos(
             self.hwnd,
             Some(window::overlay().unwrap_or(HWND_TOPMOST)),

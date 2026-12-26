@@ -12,7 +12,8 @@ impl App {
     pub(crate) fn canvas(&self) -> (i32, i32) {
         let more = if self.pill() { FLOAT } else { 0.0 };
         let (w, h) = if self.prefs.edge.sideways() { (CANVAS_H + more, CANVAS_W) } else { (CANVAS_W, CANVAS_H + more) };
-        ((w * self.dpi_scale).round() as i32, (h * self.dpi_scale).round() as i32)
+        let (along, up) = self.dock_room(true);
+        ((w * self.dpi_scale + along).round() as i32, (h * self.dpi_scale + up).round() as i32)
     }
 
     /// How large the window has to be for what's shown now, px: all of the canvas for the card,
@@ -24,6 +25,8 @@ impl App {
         }
         let (w, h) = self.closed_size();
         let (along, depth) = self.shape_size(w.max(self.width.value), h.max(self.height.value));
+        let (aside, up) = self.dock_room(false);
+        let (along, depth) = (along + aside, depth + up);
         let edge = self.prefs.edge;
         edge.along_depth_px(snug(edge.along_depth_px(whole), (along, depth), self.dpi_scale))
     }
@@ -41,6 +44,9 @@ impl App {
 
     /// The shape as it is this frame, px: along its edge, in from it, and how far it's away from it.
     pub(crate) fn shape_now(&self) -> (f32, f32, f32) {
+        if self.on_dock() {
+            return self.shape_on_dock();
+        }
         let (along, depth) = self.shape_size(self.width.value, self.height.value);
         if !self.pill() {
             return (along, depth, 0.0);
@@ -49,6 +55,11 @@ impl App {
         let inset = if self.in_bar() { INSET * s } else { 0.0 };
         let below = inset * (1.0 - ((depth / s - CLOSED.1) / 30.0).clamp(0.0, 1.0));
         (along, (depth - inset - below).max(1.0), self.float() * s + inset)
+    }
+
+    /// The shape's middle along the edge, px in the window.
+    pub(crate) fn middle(&self) -> f32 {
+        self.prefs.edge.along_depth(self.px_w as f32, self.px_h as f32).0 / 2.0 + if self.on_dock() { self.slide() } else { 0.0 }
     }
 
     /// From the shape's own canvas (hanging from the top) to the window.
@@ -105,6 +116,9 @@ impl App {
         // Room for the timer beside the clock or the song.
         let idle = self.hud.is_none() && h > BAR.1 && !self.prefs.edge.sideways() && !self.claude_shown();
         let w = if idle && self.fancy() && self.prefs.has(Part::Chip) { w + self.timer.chip_w() } else { w };
+        // On the dock its width stays, whatever is in it.
+        let w = if self.on_dock() && h <= HUD.1 { self.end_w() } else { w };
+        let h = if self.on_dock() && h <= HUD.1 { CLOSED.1 } else { h };
         // In the top bar everything closed is the bar's own height, so nothing hangs below it.
         (w, if self.in_bar() { h.min(desk::BAR_H) } else { h })
     }
@@ -305,6 +319,7 @@ impl App {
         let float = self.float() * s;
         match self.prefs.edge {
             Edge::Top => Matrix3x2::translation(dx, dy + float),
+            Edge::Bottom if self.on_dock() => Matrix3x2::translation(dx + self.slide(), dy - self.shape_on_dock().2),
             Edge::Bottom => Matrix3x2::translation(dx, dy - float),
             Edge::Left => Matrix3x2::translation(dx + float, dy),
             Edge::Right => Matrix3x2::translation(dx - float, dy),

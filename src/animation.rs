@@ -41,6 +41,10 @@ impl App {
         if !self.hovered && !self.dropping && !self.in_settings && self.quitting.is_none() && now != self.closed_size() {
             self.set_expanded(false);
         }
+        // Files on the shelf or a timer need more of the dock.
+        if self.desk.as_ref().is_some_and(|d| self.on_dock() && (d.dock.end - self.end_w() * self.dpi_scale).abs() > 0.5) {
+            self.dock_changed();
+        }
     }
 
     /// Out of the screen's edge, to its place (new look).
@@ -190,8 +194,10 @@ impl App {
         let dt = dt * settings::SPEEDS[self.prefs.speed].1; // Settings > Motion > Animation speed
 
         let fading = self.step_theme(dt) | glass::step(dt);
+        // Before the notch, whose end of it moves along.
+        let dock = self.step_dock(dt);
         // Other windows are often all that moves.
-        let draw = std::mem::take(&mut self.stale) || !self.still();
+        let draw = std::mem::take(&mut self.stale) || !self.still() || dock && self.on_dock();
         self.width.step(dt);
         self.height.step(dt);
         self.page_pos.step(dt);
@@ -208,7 +214,7 @@ impl App {
             let _ = self.render();
         }
         self.frames = self.frames.wrapping_add(1);
-        let bar_moving = self.step_bar(dt) | self.step_dock(dt) | self.step_peek(dt) | self.step_menu(dt) | self.step_start(dt) | self.step_prefs(dt) | self.step_grab(dt);
+        let bar_moving = self.step_bar(dt) | dock | self.step_peek(dt) | self.step_menu(dt) | self.step_start(dt) | self.step_prefs(dt) | self.step_grab(dt);
 
         self.card_out &= self.hovered || self.dropping || self.in_settings || !(self.width.is_settled() && self.height.is_settled());
         if !bar_moving && !fading && !self.stale && self.still() {
