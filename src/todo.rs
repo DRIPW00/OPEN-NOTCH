@@ -4,6 +4,7 @@
 use super::*;
 use banner::{Press, Toast, Tone};
 use field::{Field, Focus, Typed};
+use when::Again;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
 
 pub(crate) const TODO_TIMER: usize = 18;
@@ -29,6 +30,37 @@ pub(crate) struct Task {
     told: bool,
     /// It has popped up since OpenNotch started; not kept, so one you never answered comes again.
     shown: bool,
+    /// Done, it's there again for the next time.
+    again: Option<Again>,
+}
+
+impl Task {
+    /// Its next time after `now` and after the one it's at.
+    fn next(&self, now: i64) -> Option<i64> {
+        let after = when::local_of(self.due.unwrap_or(now).max(now), None);
+        self.again.map(|a| when::unix_of(a.next(after), None))
+    }
+
+    /// Done, or not after all; one that comes again goes on to its next time.
+    fn tick(&mut self) {
+        match self.next(when::unix_now()).filter(|_| !self.done) {
+            Some(next) => (self.due, self.told, self.shown) = (Some(next), false, false),
+            None => self.done = !self.done,
+        }
+    }
+
+    /// One you were reminded of but never did: once its next time has come it's about that.
+    fn roll(&mut self, now: i64) {
+        let (Some(again), Some(due)) = (self.again.filter(|_| self.told), self.due) else { return };
+        let after = |at: i64| when::unix_of(again.next(when::local_of(at, None)), None);
+        let mut last = due;
+        while (last + 1..=now).contains(&after(last)) {
+            last = after(last);
+        }
+        if last != due {
+            (self.due, self.told, self.shown) = (Some(last), false, false);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -48,10 +80,10 @@ impl Todo {
     }
 
     fn add(&mut self, typed: &str, now: i64) {
-        let (text, due) = when::read(typed, when::local_of(now, None));
+        let (text, due, again) = when::read_often(typed, when::local_of(now, None));
         if !text.is_empty() {
             let id = self.tasks.iter().map(|t| t.id).max().unwrap_or(0) % (OURS - 1) + 1;
-            self.tasks.push(Task { id, text, done: false, due: due.map(|at| when::unix_of(at, None)), told: false, shown: false });
+            self.tasks.push(Task { id, text, done: false, due: due.map(|at| when::unix_of(at, None)), told: false, shown: false, again });
         }
     }
 
@@ -75,12 +107,14 @@ impl Todo {
     /// Those to be reminded of now, and when the next one after that is.
     fn ring(&mut self, now: i64) -> (Vec<Task>, Option<i64>) {
         let mut due = Vec::new();
+        self.tasks.iter_mut().filter(|t| !t.done).for_each(|t| t.roll(now));
         let waits = |t: &Task| !t.done && !t.told && !t.shown;
         for t in self.tasks.iter_mut().filter(|t| waits(t) && t.due.is_some_and(|d| d <= now)) {
             t.shown = true;
             due.push(t.clone());
         }
-        (due, self.tasks.iter().filter(|t| waits(t)).filter_map(|t| t.due).min())
+        let at = |t: &Task| if waits(t) { t.due } else if t.told && !t.done { t.next(now) } else { None };
+        (due, self.tasks.iter().filter_map(at).min())
     }
 
     fn most(&self) -> usize {
@@ -88,16 +122,17 @@ impl Todo {
     }
 }
 
-/// One a line: done, reminded, when, and what.
+/// One a line: done, reminded (and how often it comes again), when, and what.
 fn text(tasks: &[Task]) -> String {
-    tasks.iter().map(|t| format!("{}\t{}\t{}\t{}\n", t.done as u8, t.told as u8, t.due.unwrap_or(0), t.text.replace(['\n', '\t'], " "))).collect()
+    tasks.iter().map(|t| format!("{}\t{}{}\t{}\t{}\n", t.done as u8, t.told as u8, t.again.map_or(String::new(), |a| format!(" {}", a.text())), t.due.unwrap_or(0), t.text.replace(['\n', '\t'], " "))).collect()
 }
 
 fn parse(text: &str) -> Vec<Task> {
     let one = |(i, line): (usize, &str)| {
         let mut parts = line.splitn(4, '\t');
-        let (done, told, due) = (parts.next()? == "1", parts.next()? == "1", parts.next()?.parse::<i64>().ok()?);
-        Some(Task { id: i as u32 + 1, text: parts.next()?.to_string(), done, due: Some(due).filter(|d| *d != 0), told, shown: false })
+        let (done, told, due) = (parts.next()? == "1", parts.next()?, parts.next()?.parse::<i64>().ok()?);
+        let (told, again) = told.split_once(' ').map_or((told, None), |(told, again)| (told, Again::parse(again)));
+        Some(Task { id: i as u32 + 1, text: parts.next()?.to_string(), done, due: Some(due).filter(|d| *d != 0), told: told == "1", shown: false, again })
     };
     text.lines().enumerate().filter_map(one).collect()
 }
@@ -141,7 +176,7 @@ impl App {
             Action::TaskBox => return self.focus_on(Focus::Task),
             Action::TaskTick(id) => {
                 if let Some(t) = self.task(*id) {
-                    t.done = !t.done;
+                    t.tick();
                 }
             }
             Action::TaskGone(id) => self.todo.tasks.retain(|t| t.id != *id),
@@ -206,7 +241,7 @@ impl App {
         if let Some(t) = self.task(id & !OURS) {
             match action {
                 Action::ToastButton(0) => (t.due, t.shown) = (Some(now + LATER), false),
-                Action::ToastButton(_) => t.done = true,
+                Action::ToastButton(_) => t.tick(),
                 _ => t.told = true,
             }
         }
@@ -260,8 +295,10 @@ impl App {
         round(&r, BOX_H / 2.0);
         set(0xFFFFFF, 0.6);
         self.gfx.icon(t, Icon::Plus, at(19.0), y(BOX_H / 2.0), 13.0 * s, brush);
-        let when = when::read(&self.todo.field.text, when::local_of(now, None)).1.map(|due| due_text(when::unix_of(due, None), now).0).filter(|_| !narrow);
-        let when_w = when.as_ref().map_or(0.0, |w| self.gfx.measure(w, &fonts.time) / s + 18.0);
+        let (_, due, again) = when::read_often(&self.todo.field.text, when::local_of(now, None));
+        let when = due.map(|due| due_text(when::unix_of(due, None), now).0).filter(|_| !narrow);
+        let sign = if again.is_some() { 15.0 } else { 0.0 }; // it comes again
+        let when_w = when.as_ref().map_or(0.0, |w| self.gfx.measure(w, &fonts.time) / s + 18.0 + sign);
         let words = rect(at(34.0), r.top, r.right - (12.0 + when_w) * s, r.bottom);
         self.draw_field(t, brush, words, &self.todo.field, if narrow { "Add a task" } else { "Add a task, like: call mum tomorrow 5pm" }, typing, alpha);
         if let Some(when) = &when {
@@ -269,7 +306,10 @@ impl App {
             set(COLOUR, 0.2);
             round(&chip, 11.0);
             set(COLOUR, 1.0);
-            self.gfx.text(t, when, &fonts.small_center, chip, brush);
+            self.gfx.text(t, when, &fonts.small_center, rect(chip.left + sign * s, chip.top, chip.right, chip.bottom), brush);
+            if again.is_some() {
+                self.gfx.icon(t, Icon::Repeat, chip.left + 14.0 * s, (chip.top + chip.bottom) / 2.0, 10.0 * s, brush);
+            }
         }
         hits.push((r, field));
         if clear_w > 0.0 {
@@ -311,7 +351,8 @@ impl App {
                 self.gfx.icon(t, Icon::Check, cx, cy, 10.0 * k * s, brush);
             }
             let due = one.due.filter(|_| !one.done).map(|d| due_text(d, now));
-            let due_w = due.as_ref().map_or(0.0, |d| if narrow { 10.0 } else { self.gfx.measure(&d.0, &fonts.time) / s + 10.0 });
+            let sign = if one.again.is_some() { 15.0 } else { 0.0 };
+            let due_w = due.as_ref().map_or(0.0, |d| sign + if narrow { 10.0 } else { self.gfx.measure(&d.0, &fonts.time) / s + 10.0 });
             let end = w_box - 30.0 - due_w;
             set(0xFFFFFF, 1.0 - 0.6 * k);
             self.gfx.rich(t, &one.text, &fonts.bubble_text, rect(at(36.0), y(top), at(end), y(top + h)), brush);
@@ -321,6 +362,9 @@ impl App {
             }
             if let Some((said, late)) = &due {
                 set(if *late { DAY_RED } else { 0x98989F }, 1.0);
+                if one.again.is_some() {
+                    self.gfx.icon(t, Icon::Repeat, at(end + 13.0), cy, 10.0 * s, brush);
+                }
                 if narrow {
                     t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(w_box - 32.0), Y: cy }, radiusX: 2.5 * s, radiusY: 2.5 * s }, brush);
                 } else {

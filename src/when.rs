@@ -136,10 +136,198 @@ fn slashed(word: &str, month_first: bool) -> Option<(Option<i32>, i32, i32)> {
     Some((year, m, d))
 }
 
-/// "every monday", "each day", "every 2 weeks". Reminders come once, so there's no time in these.
+/// "every monday", "each day", "every 2 weeks": no one time is meant.
 fn repeats(low: &[&str]) -> bool {
     let of = |w: &str| named(w, &DAYS).is_some() || w.starts_with(|c: char| c.is_ascii_digit()) || ["day", "morning", "afternoon", "evening", "night", "hour", "week", "weekday", "weekend", "month", "year", "other"].contains(&w);
     low.windows(2).any(|w| matches!(w[0], "every" | "each") && of(w[1]))
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Unit {
+    Hour,
+    Day,
+    Week,
+    /// Years are twelve of them.
+    Month,
+}
+
+/// How often something comes again, and since when (local).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Again {
+    n: u16,
+    unit: Unit,
+    /// Of a week: its days, the lowest bit Sunday. Of a month: which day, as far as it has that many.
+    days: u8,
+    from: i64,
+}
+
+impl Again {
+    /// The next time after `after`.
+    pub(crate) fn next(&self, after: i64) -> i64 {
+        let n = self.n.max(1) as i64;
+        let (day, time) = (self.from.div_euclid(DAY), self.from.rem_euclid(DAY));
+        if after < self.from {
+            return self.from;
+        }
+        match self.unit {
+            Unit::Hour | Unit::Day => {
+                let step = n * if self.unit == Unit::Hour { HOUR } else { DAY };
+                self.from + ((after - self.from) / step + 1) * step
+            }
+            Unit::Week => {
+                // Day 1 was a Monday.
+                let week = |d: i64| (d - 1).div_euclid(7);
+                let first = after.div_euclid(DAY);
+                let there = |d: &i64| self.days >> d.rem_euclid(7) & 1 == 1 && (week(*d) - week(day)) % n == 0 && d * DAY + time > after;
+                (first..first + 7 * n + 8).find(there).map_or(after + 7 * DAY, |d| d * DAY + time)
+            }
+            Unit::Month => {
+                let months = |at: i64| { let (y, m, _) = date(at); y as i64 * 12 + m as i64 - 1 };
+                let from = months(self.from);
+                let at = |k: i64| {
+                    let (y, m) = ((from + k * n).div_euclid(12) as i32, (from + k * n).rem_euclid(12) as i32 + 1);
+                    local(y, m, (self.days as i32).clamp(1, days_in(y, m)), time)
+                };
+                (((months(after) - from) / n).max(0)..).map(at).find(|at| *at > after).unwrap_or(after)
+            }
+        }
+    }
+
+    /// "2w 62 63910000000", as it's kept beside its task.
+    pub(crate) fn text(&self) -> String {
+        let unit = match self.unit { Unit::Hour => 'h', Unit::Day => 'd', Unit::Week => 'w', Unit::Month => 'm' };
+        format!("{}{unit} {} {}", self.n, self.days, self.from)
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Again> {
+        let mut parts = text.split_whitespace();
+        let often = parts.next()?;
+        let unit = match often.chars().last()? { 'h' => Unit::Hour, 'd' => Unit::Day, 'w' => Unit::Week, 'm' => Unit::Month, _ => return None };
+        let again = Again { n: often[..often.len() - 1].parse().ok()?, unit, days: parts.next()?.parse().ok()?, from: parts.next()?.parse().ok()? };
+        (again.n > 0 && (unit != Unit::Week || again.days & 0x7F != 0) && (0..=DAY * 4_000_000).contains(&again.from)).then_some(again)
+    }
+}
+
+/// "every monday and thursday", "each other day", "every 5th", "daily": which words that is, how often,
+/// and the time of day that's meant if none is said. Without `from` yet.
+fn often(low: &[&str]) -> Option<(std::ops::Range<usize>, Again, i64)> {
+    let rule = |n: usize, unit: Unit, days: u8| Again { n: n as u16, unit, days, from: 0 };
+    let day = |w: &str| named(w, &DAYS).or_else(|| named(w.strip_suffix('s')?, &DAYS).filter(|d| d.1)).map(|d| d.0);
+    // As many days as there are: "monday, wednesday and friday".
+    let days = |from: usize| {
+        let (mut mask, mut i, mut end) = (0u8, from, from);
+        while let Some(w) = low.get(i) {
+            match day(w) {
+                Some(d) => (mask, end) = (mask | 1 << d, i + 1),
+                None if i > from && ["and", "&", "or"].contains(w) => {}
+                None => break,
+            }
+            i += 1;
+        }
+        (mask != 0).then_some((mask, end))
+    };
+    for i in 0..low.len() {
+        let one = match low[i] {
+            "daily" => Some(rule(1, Unit::Day, 0)),
+            "weekly" => Some(rule(1, Unit::Week, 0)),
+            "monthly" => Some(rule(1, Unit::Month, 0)),
+            "yearly" | "annually" => Some(rule(12, Unit::Month, 0)),
+            _ => None,
+        };
+        if let Some(one) = one {
+            return Some((i..i + 1, one, MORNING));
+        }
+        // "gym on mondays"
+        if low[i] == "on" && low.get(i + 1).is_some_and(|w| w.ends_with("days") && day(w).is_some()) {
+            let (mask, end) = days(i + 1)?;
+            return Some((i..end, rule(1, Unit::Week, mask), MORNING));
+        }
+        if !["every", "each"].contains(&low[i]) {
+            continue;
+        }
+        let (mut at, mut n) = (i + 1, 1);
+        // "every 12 march": the date itself is read with the rest.
+        if low.get(at).zip(low.get(at + 1)).is_some_and(|(a, b)| month_day(a, b).is_some()) {
+            return Some((i..at, rule(12, Unit::Month, 0), MORNING));
+        }
+        if low.get(at) == Some(&"other") {
+            (at, n) = (at + 1, 2);
+        } else if let Some(number) = low.get(at).and_then(|w| w.parse::<usize>().ok()).filter(|n| (1..=99).contains(n)) {
+            (at, n) = (at + 1, number);
+        }
+        let Some(word) = low.get(at) else { continue };
+        let (made, end, time) = match *word {
+            "hour" | "hours" => (rule(n, Unit::Hour, 0), at + 1, MORNING),
+            "day" | "days" | "morning" => (rule(n, Unit::Day, 0), at + 1, MORNING),
+            "afternoon" => (rule(n, Unit::Day, 0), at + 1, 15 * HOUR),
+            "evening" | "night" => (rule(n, Unit::Day, 0), at + 1, EVENING),
+            "week" | "weeks" => match (low.get(at + 1) == Some(&"on")).then(|| days(at + 2)).flatten() {
+                Some((mask, end)) => (rule(n, Unit::Week, mask), end, MORNING),
+                None => (rule(n, Unit::Week, 0), at + 1, MORNING),
+            },
+            "weekday" | "weekdays" => (rule(n, Unit::Week, 0b011_1110), at + 1, MORNING),
+            "weekend" | "weekends" => (rule(n, Unit::Week, 0b100_0001), at + 1, MORNING),
+            "month" | "months" => (rule(n, Unit::Month, 0), at + 1, MORNING),
+            "year" | "years" => (rule(12 * n, Unit::Month, 0), at + 1, MORNING),
+            word => {
+                let nth = ["st", "nd", "rd", "th"].iter().find_map(|e| word.strip_suffix(e)).and_then(|d| d.parse::<u8>().ok()).filter(|d| (1..=31).contains(d));
+                if let Some((mask, end)) = days(at) {
+                    (rule(n, Unit::Week, mask), end, MORNING)
+                } else if let Some(nth) = nth {
+                    (rule(n, Unit::Month, nth), at + 1, MORNING)
+                } else {
+                    continue;
+                }
+            }
+        };
+        return Some((i..end, made, time));
+    }
+    None
+}
+
+/// What there is to do, when the first time, and how often, out of what was typed at `now` (local).
+pub(crate) fn read_often(text: &str, now: i64) -> (String, Option<i64>, Option<Again>) {
+    let (halves, month_first) = crate::sysinfo::writes();
+    read_often_as(text, now, halves, month_first)
+}
+
+fn read_often_as(text: &str, now: i64, halves: bool, month_first: bool) -> (String, Option<i64>, Option<Again>) {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let low: Vec<String> = words.iter().map(|w| w.trim_end_matches([',', ';', '!', '?']).to_lowercase()).collect();
+    let Some((range, mut again, usual)) = often(&low.iter().map(String::as_str).collect::<Vec<_>>()) else {
+        let (what, due) = read_as(text, now, halves, month_first);
+        return (what, due, None);
+    };
+    let rest = words.iter().enumerate().filter(|w| !range.contains(&w.0)).map(|w| *w.1).collect::<Vec<_>>().join(" ");
+    let (mut what, due) = read_as(&rest, now, halves, month_first);
+    let today = now.div_euclid(DAY);
+    // A day further off was said. If not, "at 9" is the likely one of the two, not the next.
+    let said = due.map(|d| d.div_euclid(DAY)).filter(|d| *d > today + 1);
+    let likely = || Some(read_as(&format!("{rest} tomorrow"), now, halves, month_first)).filter(|r| r.0 == what).and_then(|r| r.1);
+    let time = due.map(|due| if said.is_some() { due } else { likely().unwrap_or(due) }).map_or(usual, |at| at.rem_euclid(DAY));
+    for from in ["from", "starting", "beginning"] {
+        what = what.trim_end_matches(from).trim_end().to_string();
+    }
+    if what.is_empty() {
+        what = "Reminder".into();
+    }
+    let start = said.unwrap_or(today);
+    let soon = |days: &mut dyn Iterator<Item = i64>| days.map(|d| d * DAY + time).find(|at| *at > now).unwrap_or(now + DAY);
+    again.from = match again.unit {
+        Unit::Hour => due.unwrap_or(now + again.n as i64 * HOUR),
+        Unit::Day => soon(&mut (start..)),
+        Unit::Week if again.days == 0 => soon(&mut (start..)),
+        Unit::Week => soon(&mut (start..).filter(|d| again.days >> d.rem_euclid(7) & 1 == 1)),
+        Unit::Month if again.days == 0 => soon(&mut (start..)),
+        Unit::Month => Again { from: local(date(start * DAY).0, date(start * DAY).1, 1, time), ..again }.next(now.max(start * DAY)),
+    };
+    let day = again.from.div_euclid(DAY);
+    match again.unit {
+        Unit::Week if again.days == 0 => again.days = 1 << day.rem_euclid(7),
+        Unit::Month if again.days == 0 => again.days = date(again.from).2 as u8,
+        _ => {}
+    }
+    (what, Some(again.from), Some(again))
 }
 
 /// What there is to do, and when, out of what was typed at `now` (local).
