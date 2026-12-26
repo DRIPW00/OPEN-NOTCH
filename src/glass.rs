@@ -603,6 +603,7 @@ pub(crate) unsafe fn move_window(window: HWND, (x, y): (i32, i32)) {
 pub(crate) unsafe fn below(window: HWND) -> Option<HWND> {
     let pane = PANES.with(|p| p.try_borrow().ok()?.all.get(&(window.0 as isize)).map(|p| p.hwnd))?;
     keep_below(pane, window);
+    PANES.with(|p| p.try_borrow().ok()?.all.get(&(window.0 as isize)).map(|p| p.view.look(window)));
     Some(pane)
 }
 

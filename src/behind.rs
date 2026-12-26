@@ -293,6 +293,14 @@ impl View {
         stir();
     }
 
+    /// `window` has been moved up or down: what's behind it now is seen at once. `watch` would only
+    /// tell it later, and until then what was behind it before shows, which may be covered now.
+    pub(crate) unsafe fn look(&self, window: HWND) {
+        if let Some(calls) = calls() {
+            let _ = tell(&calls, self.layers.windows, &over(&stack(), self.pane, window), self.layers.of);
+        }
+    }
+
     unsafe fn aim(&self, place: RECT) -> Result<()> {
         self.layers.all.SetOffsetX2((self.layers.of.left - place.left) as f32)?;
         self.layers.all.SetOffsetY2((self.layers.of.top - place.top) as f32)
