@@ -80,7 +80,7 @@ pub(crate) struct DockView {
     /// Behind it, as long as the taskbar: it takes on a maximised window's colour.
     pub(crate) strip: Sheet,
     pub(crate) tone: Tone,
-    dock: Dock,
+    pub(crate) dock: Dock,
     /// Where the taskbar is.
     pub(crate) bar: RECT,
     /// How far our icons are from the taskbar's buttons, px.

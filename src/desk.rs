@@ -204,11 +204,30 @@ unsafe fn windows_slide() -> bool {
     info.iMinAnimate != 0
 }
 
-/// The colour most of these pixels have.
-fn main_colour(px: &[u32]) -> Option<u32> {
-    let mut all: Vec<u32> = px.iter().map(|p| p & 0xFF_FFFF).collect();
-    all.sort_unstable();
-    all.chunk_by(|a, b| a == b).max_by_key(|same| same.len()).map(|same| same[0])
+/// The colour there's most of among these pixels: much the same ones count as one, and it's the
+/// middle of those. `was`: the one before, which stays unless another has clearly more.
+fn main_colour(px: &[u32], was: Option<[f32; 3]>) -> Option<[f32; 3]> {
+    /// Cells this wide, of 256 a channel; a cell and those right beside it are one colour.
+    const CELL: i32 = 16;
+    const CLEARLY: f32 = 1.25;
+    let cell = |c: [i32; 3]| c.map(|v| v / CELL);
+    let mut cells: HashMap<[i32; 3], (u32, [u64; 3])> = HashMap::new();
+    for p in px {
+        let c = [16, 8, 0].map(|shift| (p >> shift & 0xFF) as i32);
+        let e = cells.entry(cell(c)).or_default();
+        e.0 += 1;
+        (0..3).for_each(|i| e.1[i] += c[i] as u64);
+    }
+    let around = |at: [i32; 3]| {
+        let near = cells.iter().filter(|(c, _)| (0..3).all(|i| (c[i] - at[i]).abs() <= 1));
+        near.fold((0u32, [0u64; 3]), |a, (_, b)| (a.0 + b.0, std::array::from_fn(|i| a.1[i] + b.1[i])))
+    };
+    // The same for the same pixels: a map has no order of its own.
+    let best = cells.keys().map(|c| (around(*c).0, cells[c].0, *c)).max()?;
+    let before = was.map(|w| cell(w.map(|v| (v * 255.0) as i32))).map(around).filter(|b| b.0 as f32 * CLEARLY >= best.0 as f32);
+    let (n, sum) = before.unwrap_or_else(|| around(best.2));
+    // Two looks have to agree (`follow_windows`), and a caret blinks.
+    Some(sum.map(|v| ((v as f32 / n.max(1) as f32 / 4.0).round() * 4.0 / 255.0).min(1.0)))
 }
 
 /// The maximised windows on that screen, the front-most first, whatever smaller ones are over them;
@@ -246,9 +265,10 @@ fn colour(c: u32) -> [f32; 3] {
     [16, 8, 0].map(|shift| ((c >> shift) & 0xFF) as f32 / 255.0)
 }
 
-/// The colours of `window` along line `y` of the screen, for the strip `bar` next to it: as they
-/// run along it, or the main one if they jump about. None: too much is over it to tell.
-unsafe fn colours_along(window: HWND, bar: RECT, y: i32) -> Option<Colours> {
+/// The colours of `window` along line `y` of the screen, for the strip `bar` next to it: shades of
+/// one as they run along it, or the main one if there are several. `was`: what the strip has now.
+/// None: too much is over it to tell.
+unsafe fn colours_along(window: HWND, bar: RECT, y: i32, was: &Colours) -> Option<Colours> {
     let w = bar.right - bar.left;
     let line = part_of_screen(bar.left, y, w, 1)?;
     let part = w as usize / STOPS;
@@ -264,7 +284,7 @@ unsafe fn colours_along(window: HWND, bar: RECT, y: i32) -> Option<Colours> {
     });
     sheet::smooth(&parts).or_else(|| {
         let seen: Vec<u32> = (0..STOPS).filter(|i| shown[*i]).flat_map(|i| line[i * part..(i + 1) * part].iter().copied()).collect();
-        (seen.len() * 4 > line.len()).then(|| main_colour(&seen)).flatten().map(|c| [colour(c); STOPS])
+        (seen.len() * 4 > line.len()).then(|| main_colour(&seen, Some(was[STOPS / 2]))).flatten().map(|c| [c; STOPS])
     })
 }
 
@@ -589,7 +609,7 @@ impl App {
             let _ = GetWindowRect(desk.sheet.hwnd, &mut bar);
             let (window, dock) = (HWND(below as *mut _), desk.dock.bar);
             // With too much over it to tell, what it was stays.
-            let sees = [colours_along(window, bar, bar.bottom + 2), colours_along(window, dock, dock.top - 3)];
+            let sees = [colours_along(window, bar, bar.bottom + 2, desk.tone.colours()), colours_along(window, dock, dock.top - 3, desk.dock.tone.colours())];
             if desk.looks == 0 {
                 // It has landed: as it was when last seen, until these looks say otherwise.
                 if let Some([top, bottom]) = desk.known.get(&below) {
@@ -682,6 +702,10 @@ impl App {
         }
         if other {
             desk.dock.front = desk.front.0;
+        }
+        // The dock's name for it is Windows' own; a program's file may say something else.
+        if let Some(name) = desk.dock.dock.name_of(desk.front.0) {
+            desk.front.1 = name;
         }
         let bell = items.contains(&BarItem::Bell) && self.prefs.has(Part::Bar);
         let shown = Shown { news: bell && self.notes.newest() > self.notes_seen, app: desk.front.1.clone(), lang: if items.contains(&BarItem::Lang) { language(front) } else { None }, clock, battery, items };
@@ -1054,7 +1078,10 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 return LRESULT(0);
             }
             dock_view::WM_DOCK => {
-                window::with_app(|app| app.dock_changed());
+                window::with_app(|app| {
+                    app.dock_changed();
+                    app.refresh_bar(); // it may know now what the app in front is called
+                });
                 return LRESULT(0);
             }
             // Another bar or the taskbar moved: claim our strip again.

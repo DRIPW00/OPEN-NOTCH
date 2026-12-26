@@ -6,6 +6,8 @@
 //! between. It's kept clear, and what's on it can't be read, so the notch goes by what it was told: a
 //! change of the volume comes some 12 ms before the pop-up. One that nothing was told about (airplane
 //! mode, say) is shown after all, a moment later.
+//!
+//! Windows 11 before 22H2 still has Windows 10's window for it, which is told by what's in it.
 
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -26,6 +28,14 @@ const JUDGE_MS: u32 = 100;
 const TOLD: Duration = Duration::from_secs(1);
 
 const CLASS: PCWSTR = w!("XamlExplorerHostIslandWindow");
+const OLD_CLASS: PCWSTR = w!("NativeHWNDHost");
+/// The first Windows with the new one.
+const NEW_SINCE: u32 = 22_621;
+
+/// The class it has on this Windows.
+fn class_of(build: u32) -> PCWSTR {
+    if (1..NEW_SINCE).contains(&build) { OLD_CLASS } else { CLASS }
+}
 
 /// The one we've made clear, for giving it back if we crash.
 static HIDDEN: AtomicIsize = AtomicIsize::new(0);
@@ -42,18 +52,19 @@ unsafe fn thread_name(thread: u32) -> String {
 
 /// Is it that window? Alt+Tab's and the snap layouts' are of the same class; only its thread tells.
 unsafe fn is_it(hwnd: HWND, shell: u32) -> bool {
-    let (mut pid, mut class) = (0, [0u16; 40]);
+    let (mut pid, mut class, want) = (0, [0u16; 40], class_of(sysinfo::windows_build().0));
     let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
-    if class[..n] != *CLASS.as_wide() {
+    if class[..n] != *want.as_wide() {
         return false;
     }
     let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    thread != 0 && pid == shell && thread_name(thread).starts_with("HardwareConfirmator")
+    let its_own = || if want == OLD_CLASS { FindWindowExW(Some(hwnd), None, w!("DirectUIHWND"), PCWSTR::null()).is_ok_and(|h| !h.is_invalid()) } else { thread_name(thread).starts_with("HardwareConfirmator") };
+    thread != 0 && pid == shell && its_own()
 }
 
 unsafe fn find(shell: u32) -> Option<HWND> {
     let mut after = None;
-    while let Some(hwnd) = FindWindowExW(None, after, CLASS, PCWSTR::null()).ok().filter(|h| !h.is_invalid()) {
+    while let Some(hwnd) = FindWindowExW(None, after, class_of(sysinfo::windows_build().0), PCWSTR::null()).ok().filter(|h| !h.is_invalid()) {
         if is_it(hwnd, shell) {
             return Some(hwnd);
         }

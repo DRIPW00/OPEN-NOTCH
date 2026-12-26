@@ -16,6 +16,12 @@
 - If a new version can't start after an update, the one before comes back and says so in Settings > About. Until now OpenNotch was just gone.
 - If setup can't install, the OpenNotch that was running runs again.
 - Setup no longer leaves an old copy of itself (3 MB) behind.
+- The top bar called some apps by their maker's own name for them ("WhatsApp.Root"). It uses the name Windows shows.
+- **The colour beside a maximised window** is one colour now if the window's edge has several: the one there's most of. Shades of one colour still run along it.
+- Windows' volume pop-up beside the notch's slider on Windows 11 before 22H2.
+- A double click on a tray icon reaches apps that only Windows knows how to click, and that open by double click only.
+- The Music page said "Chrome 2" without a "Chrome" beside it if the first one couldn't be read.
+- A cover that can't be read isn't tried again and again.
 - **Some apps had no icon in the dock, and a left click on them opened Windows' right-click menu** (Riot Client, for one). OpenNotch asks Windows itself now which app a window belongs to, where it went by names before, so any app on the taskbar has its icon and can be clicked. A left click never opens a menu any more.
 
 ## R2.0

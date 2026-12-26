@@ -348,8 +348,9 @@ impl Tone {
 }
 
 /// The colours of a window's edge, from the middle one of each part of it; `None`: something is
-/// over that part. `None` for all of it unless they run smoothly into each other: over an edge
-/// with separate things along it, such as a sidebar, a plain strip looks better than a smear.
+/// over that part. `None` for all of it unless they run smoothly into each other and are shades of
+/// one colour: over an edge with separate things along it, such as a sidebar, or with several colours, a
+/// plain strip looks better than a smear.
 pub(crate) fn smooth(parts: &[Option<[f32; 3]>; STOPS]) -> Option<Colours> {
     /// The most a colour may change from one part to the next.
     const STEP: f32 = 0.1;
@@ -367,6 +368,9 @@ pub(crate) fn smooth(parts: &[Option<[f32; 3]>; STOPS]) -> Option<Colours> {
     if calm.windows(2).any(|w| (0..3).any(|c| (w[1].1[c] - w[0].1[c]).abs() > STEP * (w[1].0 - w[0].0) as f32)) {
         return None;
     }
+    if !one_colour(&calm.iter().map(|c| c.1).collect::<Vec<_>>()) {
+        return None;
+    }
     // Hidden parts: between the ones beside them.
     Some(std::array::from_fn(|i| {
         let after = calm.iter().position(|k| k.0 >= i).unwrap_or(calm.len() - 1);
@@ -377,6 +381,18 @@ pub(crate) fn smooth(parts: &[Option<[f32; 3]>; STOPS]) -> Option<Colours> {
         let k = (i - a.0) as f32 / (b.0 - a.0) as f32;
         std::array::from_fn(|c| a.1[c] + (b.1[c] - a.1[c]) * k)
     }))
+}
+
+/// Are they shades of one? It may get lighter and darker, but not turn into another.
+fn one_colour(all: &[[f32; 3]]) -> bool {
+    const LIGHT: f32 = 0.4;
+    const TINT: f32 = 0.12;
+    let most = |of: &dyn Fn(&[f32; 3]) -> f32| {
+        let (lo, hi) = all.iter().map(of).fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        hi - lo
+    };
+    let grey = |c: &[f32; 3]| (c[0] + c[1] + c[2]) / 3.0;
+    most(&grey) <= LIGHT && (0..3).all(|i| most(&|c| c[i] - grey(c)) <= TINT)
 }
 
 pub(crate) fn median(mut v: Vec<f32>) -> f32 {

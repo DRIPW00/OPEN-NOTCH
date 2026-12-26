@@ -425,7 +425,7 @@ impl TrayHost {
     /// clicked. True if that loses the keyboard to Windows' tray.
     pub(crate) unsafe fn click(&self, icon: &TrayIcon, right: bool, double: bool, menu: HWND, notch: HWND) -> bool {
         if icon.recorded || icon.callback == 0 {
-            missing::click(icon, right, menu, notch);
+            missing::click(icon, if right { missing::Click::Right } else if double { missing::Click::Double } else { missing::Click::Left }, menu, notch);
             return true;
         }
         let mut pid = 0;

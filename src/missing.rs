@@ -13,6 +13,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::helper::Helper;
@@ -210,6 +211,14 @@ const GOES: Duration = Duration::from_secs(2);
 static CLICKS: AtomicU32 = AtomicU32::new(0);
 static ONE: Mutex<()> = Mutex::new(());
 
+/// What the icon gets.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Click {
+    Left,
+    Right,
+    Double,
+}
+
 pub(crate) fn busy() -> bool {
     CLICKS.load(SeqCst) > 0
 }
@@ -217,7 +226,8 @@ pub(crate) fn busy() -> bool {
 /// Click an icon we only know from the records, in Windows' own tray: its "hidden icons" box is
 /// opened for it, out of sight, as only Windows knows how that app wants to be told. `menu` is
 /// ours, which the click was in; `notch` hears when it's over.
-pub(crate) fn click(icon: &TrayIcon, right: bool, menu: HWND, notch: HWND) {
+pub(crate) fn click(icon: &TrayIcon, how: Click, menu: HWND, notch: HWND) {
+    let right = how == Click::Right;
     let (tip, app, menu, notch) = (icon.tip.clone(), icon.window().0 as isize, menu.0 as isize, notch.0 as isize);
     CLICKS.fetch_add(1, SeqCst);
     let mut at = POINT::default();
@@ -234,7 +244,7 @@ pub(crate) fn click(icon: &TrayIcon, right: bool, menu: HWND, notch: HWND) {
         let mut pid = 0;
         GetWindowThreadProcessId(HWND(app as *mut _), Some(&mut pid));
         let before = shown_by(pid);
-        let clicked = click_in_windows(&tip, right, pid, at).is_ok();
+        let clicked = click_in_windows(&tip, how, pid, at).is_ok();
         let since = Instant::now();
         // Nothing opened: the keyboard isn't left with something that can't be seen.
         while CLICKS.load(SeqCst) == 1 && theirs(GetForegroundWindow()) {
@@ -328,8 +338,9 @@ fn way(icon: RECT, the_box: RECT, at: POINT) -> Option<(i32, i32)> {
 
 /// Many apps open their menu where Windows says their icon is, which would be at the bottom of the
 /// screen: have the box, out of sight, lie so that it's under the pointer.
-unsafe fn bring(icon: &IUIAutomationElement, at: POINT) {
-    let Some(b) = the_box().filter(|b| IsWindowVisible(*b).as_bool()) else { return };
+/// False if it's not in the box.
+unsafe fn bring(icon: &IUIAutomationElement, at: POINT) -> bool {
+    let Some(b) = the_box().filter(|b| IsWindowVisible(*b).as_bool()) else { return false };
     let place = || icon.CurrentBoundingRectangle().unwrap_or_default();
     let since = Instant::now();
     let until = |done: &dyn Fn(RECT) -> bool| {
@@ -341,13 +352,14 @@ unsafe fn bring(icon: &IUIAutomationElement, at: POINT) {
     until(&|p| p != RECT::default());
     let mut r = RECT::default();
     let _ = GetWindowRect(b, &mut r);
-    let Some((x, y)) = way(place(), r, at) else { return };
+    let Some((x, y)) = way(place(), r, at) else { return false };
     let _ = SetWindowPos(b, None, r.left + x, r.top + y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     // It still slides up, but not sideways.
     until(&|p| (p.left + p.right) / 2 == at.x);
+    true
 }
 
-unsafe fn click_in_windows(tip: &str, right: bool, app: u32, at: POINT) -> windows::core::Result<()> {
+unsafe fn click_in_windows(tip: &str, how: Click, app: u32, at: POINT) -> windows::core::Result<()> {
     let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
     let bar = uia.ElementFromHandle(crate::dock::taskbar().ok_or(E_FAIL)?)?;
     let same = |a: &str| a.split_whitespace().eq(tip.split_whitespace());
@@ -388,12 +400,35 @@ unsafe fn click_in_windows(tip: &str, right: bool, app: u32, at: POINT) -> windo
     }
     let icon = icon.ok_or(E_FAIL)?;
     let _ = AllowSetForegroundWindow(app);
-    if right {
-        bring(&icon, at);
-        icon.cast::<IUIAutomationElement3>()?.ShowContextMenu()
-    } else {
-        icon.GetCurrentPattern(UIA_InvokePatternId)?.cast::<IUIAutomationInvokePattern>()?.Invoke()
+    match how {
+        Click::Right => {
+            bring(&icon, at);
+            icon.cast::<IUIAutomationElement3>()?.ShowContextMenu()
+        }
+        Click::Double if bring(&icon, at) && press_twice(at) => Ok(()),
+        _ => icon.GetCurrentPattern(UIA_InvokePatternId)?.cast::<IUIAutomationInvokePattern>()?.Invoke(),
     }
+}
+
+/// Windows tells an app of a double click only if it's a real one: UI Automation knows no such thing.
+/// The icon lies under the pointer now, so it's made there, over everything of ours. The box can't be
+/// clicked while it's quite clear, so it's nearly that. False if the pointer has moved on.
+unsafe fn press_twice(at: POINT) -> bool {
+    let (Some(b), mut now) = (the_box(), POINT::default()) else { return false };
+    let _ = SetLayeredWindowAttributes(b, COLORREF(0), 1, LWA_ALPHA);
+    let _ = SetWindowPos(b, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    std::thread::sleep(Duration::from_millis(40));
+    let there = GetCursorPos(&mut now).is_ok() && (now.x - at.x).abs() <= 8 && (now.y - at.y).abs() <= 8 && GetAncestor(WindowFromPoint(now), GA_ROOT) == b;
+    if there {
+        for down in [true, false, true, false] {
+            let mouse = MOUSEINPUT { dwFlags: if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP }, ..Default::default() };
+            SendInput(&[INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: mouse } }], std::mem::size_of::<INPUT>() as i32);
+            std::thread::sleep(Duration::from_millis(35));
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let _ = SetLayeredWindowAttributes(b, COLORREF(0), 0, LWA_ALPHA);
+    there
 }
 
 #[cfg(test)]

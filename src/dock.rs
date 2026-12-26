@@ -285,6 +285,11 @@ impl Dock {
         let _ = self.say.send(Say::Look);
     }
 
+    /// What Windows calls the app this window is from, once the dock has it.
+    pub(crate) fn name_of(&self, window: isize) -> Option<String> {
+        self.now.lock().ok()?.buttons.iter().find(|b| b.windows.iter().any(|w| w.0 == window)).map(|b| b.name.clone()).filter(|n| !n.is_empty())
+    }
+
     /// Windows' menu closed, and the taskbar shows the app's previews as if you were on it.
     pub(crate) fn tidy(&self) {
         let _ = self.say.send(Say::Tidy);

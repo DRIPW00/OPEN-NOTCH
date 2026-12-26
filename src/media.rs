@@ -277,6 +277,8 @@ struct Reader {
     subscribed: Vec<Subscribed>,
     wic: Option<IWICImagingFactory>,
     art_cache: HashMap<u64, Cached>,
+    /// Pictures that couldn't be read (by `art_key`), and how often that was tried.
+    art_bad: HashMap<u64, u8>,
     /// The last published snapshot had no sessions (so an empty one changes nothing).
     published_empty: bool,
 }
@@ -309,6 +311,7 @@ impl Reader {
             subscribed: Vec::new(),
             wic,
             art_cache: HashMap::new(),
+            art_bad: HashMap::new(),
             published_empty: false,
         })
     }
@@ -319,7 +322,10 @@ impl Reader {
             Msg::Changed => {}
             // Apple Music sends a song's title first and its cover a moment later, in a second
             // signal; reusing the cached art would keep a missing or stale cover all song long.
-            Msg::PropsChanged(app) => self.art_cache.retain(|_, c| c.app != app),
+            Msg::PropsChanged(app) => {
+                self.art_cache.retain(|_, c| c.app != app);
+                self.art_bad.clear();
+            }
             Msg::Command(cmd) => self.run(cmd),
         }
         true
@@ -384,18 +390,24 @@ impl Reader {
         self.resubscribe(&sessions);
 
         let mut seen: HashMap<String, u32> = HashMap::new();
+        let mut named: HashMap<String, u32> = HashMap::new();
         let mut out = Vec::new();
         for session in &sessions {
             // Two sessions from one app get distinct ids: "#n" is the session's position among
             // all of that app's sessions (skipped ones included), as run() looks it up.
             let app = session.SourceAppUserModelId().map(|id| id.to_string()).unwrap_or_default();
-            let n = seen.entry(app).or_insert(0);
+            let n = seen.entry(app.clone()).or_insert(0);
             let index = *n;
             *n += 1;
             if let Some(mut info) = self.read_session(session) {
                 if index > 0 {
                     info.id = format!("{}#{}", info.id, index);
-                    info.app_name = format!("{} {}", info.app_name, index + 1); // "Chrome 2"
+                }
+                // By what's shown: no "Chrome 2" without a "Chrome".
+                let nth = named.entry(app).or_insert(0);
+                *nth += 1;
+                if *nth > 1 {
+                    info.app_name = format!("{} {nth}", info.app_name);
                 }
                 out.push(info);
             }
@@ -504,7 +516,7 @@ impl Reader {
         let now_size = thumb.as_ref().map(|(_, n)| *n);
         let art = match cached {
             Some((art, size)) if !cover_swapped(size, now_size) => Some(art),
-            cached => match thumb.and_then(|(stream, size)| Some((Arc::new(self.decode_art(&stream, art_key(key, size))?), size))) {
+            cached => match thumb.and_then(|(stream, size)| Some((self.new_art(&stream, art_key(key, size))?, size))) {
                 Some((art, size)) => {
                     self.art_cache.insert(key, Cached { art: art.clone(), size, app: id.clone() });
                     Some(art)
@@ -536,6 +548,19 @@ impl Reader {
             held: false,
             art,
         })
+    }
+
+    /// A picture that can't be read is left alone after a few times; the first may be too early.
+    unsafe fn new_art(&mut self, stream: &windows::Storage::Streams::IRandomAccessStreamWithContentType, key: u64) -> Option<Arc<Art>> {
+        const TRIES: u8 = 3;
+        if self.art_bad.get(&key).is_some_and(|n| *n >= TRIES) {
+            return None;
+        }
+        let art = self.decode_art(stream, key).map(Arc::new);
+        if art.is_none() {
+            *self.art_bad.entry(key).or_default() += 1;
+        }
+        art
     }
 
     unsafe fn decode_art(

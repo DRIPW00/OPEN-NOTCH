@@ -168,7 +168,12 @@ unsafe fn app_name(pid: u32, path: Option<&str>) -> String {
     if stem.eq_ignore_ascii_case("svchost") || stem.eq_ignore_ascii_case("audiodg") {
         return "Windows".into();
     }
-    file_description(path).filter(|d| !d.trim().is_empty()).unwrap_or(stem)
+    file_description(path).filter(|d| !d.trim().is_empty()).map(|d| plain(&d).to_string()).unwrap_or(stem)
+}
+
+/// Some programs are described by what they're called in their maker's project: "WhatsApp.Root".
+fn plain(description: &str) -> &str {
+    [".Root", ".App", ".Desktop", ".exe"].iter().find_map(|end| description.strip_suffix(end)).filter(|d| !d.is_empty()).unwrap_or(description)
 }
 
 pub(crate) unsafe fn process_path(pid: u32) -> Option<String> {
