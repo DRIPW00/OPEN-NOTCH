@@ -34,7 +34,7 @@ impl App {
         let outline = shadow::Outline { cx: mid, w: along, h: depth, r: self.corner_radius(), shoulder: (self.shoulder() * self.dpi_scale).min(depth / 2.0), top: self.pill().then_some(0.0) };
         if shape {
             t.SetTransform(&self.shape_at());
-            glass::drawn(&t, glass::Cut { outline, up: None, ends: on_dock }, [self.width.value, self.height.value, self.dpi_scale, self.prefs.edge as u8 as f32, depth, gap, mid], false);
+            glass::drawn(&t, glass::Cut { outline, up: None, ends: self.prefs.edge == Edge::Bottom }, [self.width.value, self.height.value, self.dpi_scale, self.prefs.edge as u8 as f32, depth, gap, mid], false);
         }
         let behind = glass::take();
 

@@ -61,7 +61,7 @@ pub(crate) struct Cut {
     pub(crate) outline: Outline,
     /// It stands on the bottom of a sheet this tall instead of hanging from the top.
     pub(crate) up: Option<f32>,
-    /// It ends where it hangs from: there's more of ours right above, with glass of its own.
+    /// It ends where it hangs from: what's beyond is the dock, with glass of its own, or the taskbar.
     pub(crate) ends: bool,
 }
 

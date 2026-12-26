@@ -988,7 +988,8 @@ impl App {
             ..Default::default()
         };
         let _ = GetMonitorInfoW(monitor, &mut info);
-        let mut work = info.rcWork;
+        // Over a film nothing's left of the taskbar and our bar: it comes out of the screen's own edge.
+        let mut work = if self.covered_whole() { info.rcMonitor } else { info.rcWork };
         if self.desk.is_some() && self.prefs.has(Part::Bar) {
             work.top = info.rcMonitor.top; // in our own bar, not under it
         }

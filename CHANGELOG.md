@@ -19,6 +19,7 @@
 ### Fixed
 - **Dropdowns, notifications and Settings flickered with Acrylic.** For a moment as they opened, a window that was covered, or nothing at all, showed through them. What's behind is now only looked at again when it has changed, and the new picture is there before the old one goes.
 - **The notch on a side edge flickered as you went from tab to tab**, Home most of all: for a moment a page was drawn in another layout, or faded out.
+- On the bottom edge the notch stood above where the taskbar would be when it came out over a full-screen video. It comes out of the screen's edge now, on the sides too.
 - **Settings showed the wrong window behind it** (WhatsApp, say) as it opened from behind other maximised windows.
 - **No dock with Windows' "Automatically hide the taskbar" on.** The dock takes its place now and hides itself instead; Windows' own setting is put back when the dock or OpenNotch goes.
 - An old setup file called it "Update" when it would have brought an older version back. It says "Go back to" then.
