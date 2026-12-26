@@ -458,7 +458,7 @@ unsafe fn run(said: Receiver<Say>, ours: &Mutex<Vec<Toast>>, tell: HWND) -> Resu
                                 match records(Some(id)).and_then(|mut r| r.pop()) {
                                     Some(r) => r.press(button, &typed),
                                     // The app took it back meanwhile: it can still be opened.
-                                    None if button.is_none() && !app.is_empty() => open_app(&app),
+                                    None if button.is_none() && !app.is_empty() => open_app(&app, ""),
                                     None => {}
                                 }
                             }
@@ -627,7 +627,16 @@ impl Reader {
             if one.title.is_empty() && one.text.is_empty() {
                 continue; // it's still being put together
             }
-            let record = records.iter().find(|r| !taken.contains(&r.id) && same(&r.said, &one));
+            // The newest first; the same words are nearer than some of them, and the same app than another.
+            let mut nearest: Option<(&Record, (bool, bool))> = None;
+            for r in records.iter().filter(|r| !taken.contains(&r.id)) {
+                let Some(whole) = same(&r.said, &one.title, &one.text) else { continue };
+                let near = (!one.app.is_empty() && self.app(&r.app_id).0 == one.app, whole);
+                if nearest.is_none_or(|n| near > n.1) {
+                    nearest = Some((r, near));
+                }
+            }
+            let record = nearest.map(|n| n.0);
             // Clicked, it's gone from the records before it has faded from the window.
             let before = self.up.iter().find(|(_, was)| (&was.app, &was.title, &was.text) == (&one.app, &one.title, &one.text)).map(|u| u.0.clone());
             let toast = match (record, before) {
@@ -725,18 +734,22 @@ impl Record {
             None => (&self.said.launch, self.said.how),
         };
         let typed = self.said.reply.as_ref().filter(|_| !typed.is_empty()).map(|r| (r.0.as_str(), typed));
-        if activate(&self.app_id, args, how, typed).is_err() {
-            open_app(&self.app_id); // at least the app
+        if activate(&self.app_id, args, how, typed, &self.said.title).is_err() {
+            open_app(&self.app_id, &self.said.title); // at least the app
         }
     }
 }
 
-/// Is that record of what's on the window?
-fn same(said: &Said, seen: &Seen) -> bool {
-    let bare = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-    let (a, b) = (bare(&said.title), bare(&seen.title));
+fn bare(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Is that record of what's on the window? Then: is all of it the same, or only what there was room for?
+fn same(said: &Said, title: &str, text: &str) -> Option<bool> {
+    let (a, b) = (bare(&said.title), bare(title));
+    let (all, part) = (bare(&said.text), bare(text));
     // Without a title Windows shows the first line of text in its place, or none.
-    (a == b || a.is_empty() || b.is_empty()) && (a == b || bare(&said.text).contains(&bare(&seen.text)))
+    ((a == b || a.is_empty() || b.is_empty()) && (a == b || all.contains(&part))).then_some(a == b && all == part)
 }
 
 fn one_line(text: &str) -> String {
@@ -745,9 +758,16 @@ fn one_line(text: &str) -> String {
 
 // ---- Telling the app
 
+/// Of an app's windows, the one that has it in its title who the notification is from; else the front one.
+fn its_window<'a>(open: &'a [crate::dock::Open], id: &str, from: &str) -> Option<&'a crate::dock::Open> {
+    let mine = || open.iter().filter(|w| w.app.eq_ignore_ascii_case(id));
+    let from = bare(from).to_lowercase();
+    mine().find(|w| from.chars().count() > 2 && bare(&w.title).to_lowercase().contains(&from)).or_else(|| mine().next())
+}
+
 /// An app that can't be told what was clicked: its window comes to the front, or it starts.
-unsafe fn open_app(id: &str) {
-    match crate::dock::open_windows().into_iter().find(|w| w.app.eq_ignore_ascii_case(id)) {
+unsafe fn open_app(id: &str, from: &str) {
+    match its_window(&crate::dock::open_windows(), id, from) {
         Some(w) => crate::dock_view::switch_to(HWND(w.hwnd as *mut _)),
         None => crate::apps::start(id),
     }
@@ -761,7 +781,7 @@ fn in_manifest(text: &str, app: &str) -> Option<GUID> {
 }
 
 /// What a click on a notification means to its app: Windows would start or call it like this.
-unsafe fn activate(app: &str, args: &str, how: How, typed: Option<(&str, &str)>) -> Result<()> {
+unsafe fn activate(app: &str, args: &str, how: How, typed: Option<(&str, &str)>, from: &str) -> Result<()> {
     match how {
         How::Windows => return Ok(()),
         How::Link => {
@@ -792,7 +812,7 @@ unsafe fn activate(app: &str, args: &str, how: How, typed: Option<(&str, &str)>)
         let _ = CoAllowSetForegroundWindow(&starter, None);
         return starter.ActivateApplication(&id, &HSTRING::from(args), AO_NONE).map(|_| ());
     }
-    open_app(app);
+    open_app(app, from);
     Ok(())
 }
 
