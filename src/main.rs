@@ -50,6 +50,7 @@ mod dock;
 mod dock_view;
 mod downloads;
 mod finder;
+mod forecast;
 mod games;
 mod gfx;
 mod glass;
@@ -434,6 +435,8 @@ struct App {
     first: bool,
     /// Home's calendar: the month shown, counted from this one (None: closed).
     cal: Option<i32>,
+    /// ...and the next hours and days of its weather (forecast.rs).
+    sky_open: bool,
     /// Clipboard history (clip.rs), newest first; first row shown; the top row was just copied.
     clips: Vec<clip::Clip>,
     clip_scroll: usize,
@@ -749,6 +752,7 @@ impl App {
             fact: 0,
             first: false,
             cal: None,
+            sky_open: false,
             clips: Vec::new(),
             clip_scroll: 0,
             clip_done: false,

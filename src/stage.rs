@@ -202,12 +202,15 @@ impl App {
         let week = |v: f32| y(v + if tall { NEW_HOME_H + head::GAP } else { 0.0 });
         let toggle = Action::CalToggle;
         let hot = self.hot(&toggle);
+        let shown = if tall && self.sky_shows() { 0 } else { 7 };
         let panel = rect(at(week_x), week(0.0), at(week_x + week_w), week(NEW_HOME_H));
         self.stagger(t, 2);
         let open = if self.cal.is_some() { 1.0 } else { 0.0 };
-        tile(&panel, 0.06 + 0.05 * hot + 0.03 * open);
-        hits.push((panel, toggle));
-        for c in 0..7 {
+        if shown > 0 {
+            tile(&panel, 0.06 + 0.05 * hot + 0.03 * open);
+            hits.push((panel, toggle));
+        }
+        for c in 0..shown {
             let (_, _, day) = calendar::shift_day(now.wYear as i32, now.wMonth as i32, now.wDay as i32, c - today_col);
             let x = week_x + side + (c as f32 + 0.5) * col;
             let is_today = c == today_col;
@@ -253,7 +256,9 @@ impl App {
             self.gfx.text(t, &home::battery_status(b), &fonts.small_center, words(1.0), brush);
         }
         let row = self.home_row();
-        if row > 0.0 {
+        if self.sky_shows() {
+            hits.extend(self.draw_forecast(t, brush, self.home_top() + head::GAP, ox, w_box, alpha));
+        } else if row > 0.0 {
             hits.extend(self.draw_home_row(t, brush, ox, w_box, alpha));
         }
         hits.extend(self.draw_calendar(t, brush, self.home_top() + row + 10.0, ox, w_box, alpha));
@@ -262,12 +267,16 @@ impl App {
 
     /// How tall Home's first row is; in the tall card the week is a row of its own.
     pub(crate) fn home_top(&self) -> f32 {
-        if self.tall() { 2.0 * NEW_HOME_H + head::GAP } else { NEW_HOME_H }
+        if self.tall() && !self.sky_shows() { 2.0 * NEW_HOME_H + head::GAP } else { NEW_HOME_H }
     }
 
     /// Home's second row: the weather, if it's on, and the next thing to do. Its height, with the
-    /// space over it; 0 without either. In the tall card they're under each other.
+    /// space over it; 0 without either. In the tall card they're under each other. All of the weather
+    /// takes their place, and the week's in the tall card.
     pub(crate) fn home_row(&self) -> f32 {
+        if self.sky_shows() {
+            return self.sky_h();
+        }
         let task = self.todo.next().is_some() && !self.prefs.hidden.contains(&Page::Todo);
         let n = (self.prefs.weather && self.prefs.city.is_some()) as usize + task as usize;
         (if self.tall() { n } else { n.min(1) }) as f32 * (head::GAP + ROW_H)
@@ -303,8 +312,16 @@ impl App {
         };
         if let Some(city) = city {
             self.stagger(t, 3);
-            let r = tile(0.0, 0.06);
+            let more = Action::Forecast;
+            let opens = self.has_forecast();
+            let hot = if opens { self.hot(&more) } else { 0.0 };
+            let r = tile(0.0, 0.06 + 0.05 * hot);
             let mid = (r.top + r.bottom) / 2.0;
+            if opens {
+                set(0x98989F, 1.0);
+                self.gfx.icon(t, Icon::ChevronDown, r.right - 18.0 * s, mid, 11.0 * s, brush);
+                hits.push((r, more));
+            }
             match self.online.as_ref().map(|o| o.sky()).unwrap_or_default() {
                 online::Sky::Here(w) => {
                     let (icon, colour) = w.icon();
@@ -315,7 +332,7 @@ impl App {
                     self.gfx.text(t, &now, &fonts.lyric, rect(r.left + 48.0 * s, mid - 16.0 * s, r.right, mid + 16.0 * s), brush);
                     let from = 48.0 + self.gfx.measure(&now, &fonts.lyric) / s + 12.0;
                     let rain = w.rain.filter(|r| *r >= 10).map(|r| format!("  ·  Rain {r}%")).unwrap_or_default();
-                    words(&r, from, 12.0, &format!("{} in {}", w.words(), city.name), &format!("{} to {}{rain}", online::degrees(w.low), online::degrees(w.high)), 0x98989F);
+                    words(&r, from, 30.0, &format!("{} in {}", w.words(), city.name), &format!("{} to {}{rain}", online::degrees(w.low), online::degrees(w.high)), 0x98989F);
                 }
                 sky => {
                     set(0xFFFFFF, 0.5);

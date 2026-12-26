@@ -201,7 +201,7 @@ pub enum Part {
     Colours, Shadow, Wave, Dots, Chip, ClaudeBar, Calendar, Facts,
     Mixer, Mic, Awake, Dark, Lock, ScreenOff, Shot, Desktop, GrabText, GrabColour, Mirror, Layouts,
     Bar, Dock, Start, Previews, Strips,
-    Drives,
+    Forecast, Drives,
     Updates,
 }
 
@@ -210,7 +210,7 @@ pub enum Part {
 pub enum Place { PopUps, Looks, Closed, Home, Controls, Desk, Extras, About }
 
 /// (part, name in the file, where it is, label, note), as listed in Settings.
-pub const PARTS: [(Part, &str, Place, &str, &str); 35] = [
+pub const PARTS: [(Part, &str, Place, &str, &str); 36] = [
     (Part::Notes, "notes", Place::PopUps, "Notifications", "In the notch instead of Windows' own pop-ups"),
     (Part::Song, "song", Place::PopUps, "New song", "Its cover, title and artist as it starts; not in the top bar"),
     (Part::Brightness, "brightness", Place::PopUps, "Brightness", "The notch's slider as you change it"),
@@ -244,6 +244,7 @@ pub const PARTS: [(Part, &str, Place, &str, &str); 35] = [
     (Part::Start, "start", Place::Desk, "Start and search", "Without it the Windows key opens Windows' own"),
     (Part::Previews, "previews", Place::Desk, "Live pictures", "Of an app's windows, when you point at it in the dock"),
     (Part::Strips, "strips", Place::Desk, "Window colours", "The bar and the dock take those of a maximised window"),
+    (Part::Forecast, "forecast", Place::Extras, "Forecast", "A click on Home's weather shows the next hours and days"),
     (Part::Drives, "drives", Place::Extras, "All drives", "Your other drives and partitions on the System page, if you have any"),
     (Part::Updates, "updates", Place::About, "Look for updates", "Asks GitHub each time OpenNotch starts. Nothing is installed by itself"),
 ];

@@ -280,8 +280,15 @@ impl App {
                 self.prefs.save();
                 return self.redraw();
             }
+            Action::Forecast => {
+                self.sky_open = !self.sky_shows();
+                (self.cal, self.cal_day) = (None, None);
+                self.fx_enter(false);
+                return self.set_expanded(true);
+            }
             Action::CalToggle => {
                 self.cal = if self.cal.is_some() { None } else { Some(0) };
+                self.sky_open = false;
                 self.fx_enter(false);
                 return self.set_expanded(true);
             }
@@ -717,7 +724,7 @@ impl App {
         self.hovered = false;
         self.picker = None;
         self.net_list = None;
-        (self.cal, self.cal_day) = (None, None);
+        (self.cal, self.cal_day, self.sky_open) = (None, None, false);
         self.mixer = false;
         (self.mirror, self.layouts_open) = (None, false);
         self.clip_done = false;

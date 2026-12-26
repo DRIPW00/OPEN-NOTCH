@@ -199,7 +199,7 @@ impl App {
         let count = pages.len();
         let mut hits = Vec::new();
 
-        self.note_list((self.layouts_open, self.usage.open, self.picker, self.net_list, self.mixer, self.cal.is_some(), self.lyrics_tall));
+        self.note_list((self.layouts_open, self.usage.open, self.picker, self.net_list, self.mixer, self.cal.is_some(), self.sky_open, self.lyrics_tall));
         if self.in_settings {
             hits.extend(self.draw_settings(t, brush, alpha));
         }
@@ -875,7 +875,7 @@ impl App {
         }
         self.picker = None;
         self.net_list = None;
-        (self.cal, self.cal_day) = (None, None);
+        (self.cal, self.cal_day, self.sky_open) = (None, None, false);
         self.mixer = false;
         (self.mirror, self.layouts_open) = (None, false);
         self.clip_done = false;

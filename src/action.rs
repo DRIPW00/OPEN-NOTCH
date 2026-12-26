@@ -84,6 +84,8 @@ pub(crate) enum Action {
     Update,
     /// Home: open or close the month calendar; step its month.
     CalToggle,
+    /// Home: the next hours and days of the weather, or not any more.
+    Forecast,
     CalMonth(i32),
     /// Back to this month; pick a day (year, month, day).
     CalToday,
@@ -187,6 +189,7 @@ impl Action {
     pub(crate) fn part(&self) -> Option<Part> {
         Some(match self {
             Action::CalToggle => Part::Calendar,
+            Action::Forecast => Part::Forecast,
             Action::Fact => Part::Facts,
             Action::Mixer => Part::Mixer,
             Action::MicMute => Part::Mic,

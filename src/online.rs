@@ -37,7 +37,25 @@ impl Place {
     }
 }
 
+/// One of the next hours. `at` is Unix time, as in `Day`.
 #[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Hour {
+    pub(crate) at: i64,
+    pub(crate) now: f32,
+    pub(crate) code: u8,
+    pub(crate) day: bool,
+}
+
+/// One of the days, `at` its midnight there.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Day {
+    pub(crate) at: i64,
+    pub(crate) code: u8,
+    pub(crate) low: f32,
+    pub(crate) high: f32,
+}
+
+#[derive(Clone, PartialEq, Debug)]
 pub(crate) struct Weather {
     /// Degrees Celsius: now, and today's highest and lowest.
     pub(crate) now: f32,
@@ -47,6 +65,10 @@ pub(crate) struct Weather {
     pub(crate) rain: Option<u8>,
     code: u8,
     day: bool,
+    /// What's to come, from this hour and today on; and how far the time there is from Unix time.
+    pub(crate) hours: Vec<Hour>,
+    pub(crate) days: Vec<Day>,
+    pub(crate) offset: i64,
     since: Instant,
 }
 
@@ -95,11 +117,31 @@ fn number(json: &str, key: &str) -> Option<f64> {
     from[..from.find([',', ']', '}']).unwrap_or(from.len())].trim().parse().ok()
 }
 
+/// The list after `"key":`; what isn't a number in it is None.
+fn numbers(json: &str, key: &str) -> Vec<Option<f64>> {
+    let list = json.split_once(&format!("\"{key}\":[")).and_then(|p| p.1.split_once(']')).map_or("", |p| p.0);
+    list.split(',').map(|n| n.trim().parse().ok()).collect()
+}
+
+/// The lists under these names, put together one by one; one with something missing is left out.
+fn together<const N: usize>(json: &str, keys: [&str; N]) -> Vec<[f64; N]> {
+    let all = keys.map(|k| numbers(json, k));
+    let one = |i: usize| {
+        let row: Vec<f64> = all.iter().filter_map(|l| l.get(i).copied().flatten()).collect();
+        row.try_into().ok()
+    };
+    (0..all[0].len()).filter_map(one).collect()
+}
+
 fn read_weather(json: &str) -> Option<Weather> {
     // The units come before, under the same names.
     let now = json.split_once("\"current\":")?.1;
     let day = json.split_once("\"daily\":")?.1;
+    let hour = json.split_once("\"hourly\":").map_or("", |p| p.1);
     Some(Weather {
+        hours: together(hour, ["time", "temperature_2m", "weather_code", "is_day"]).into_iter().map(|[at, now, code, day]| Hour { at: at as i64, now: now as f32, code: code as u8, day: day != 0.0 }).collect(),
+        days: together(day, ["time", "weather_code", "temperature_2m_min", "temperature_2m_max"]).into_iter().map(|[at, code, low, high]| Day { at: at as i64, code: code as u8, low: low as f32, high: high as f32 }).collect(),
+        offset: number(json, "utc_offset_seconds").unwrap_or(0.0) as i64,
         now: number(now, "temperature_2m")? as f32,
         code: number(now, "weather_code")? as u8,
         day: number(now, "is_day") != Some(0.0),
@@ -163,13 +205,13 @@ impl Online {
                     Err(RecvTimeoutError::Timeout) => {}
                 }
                 let Some(at) = place.as_ref().map(|p| p.at) else { continue };
-                let path = format!("/v1/forecast?latitude={:.2}&longitude={:.2}&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=1", at.0, at.1);
+                let path = format!("/v1/forecast?latitude={:.2}&longitude={:.2}&current=temperature_2m,weather_code,is_day&hourly=temperature_2m,weather_code,is_day&forecast_hours=12&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&timeformat=unixtime&forecast_days=10", at.0, at.1);
                 let answer = claude::https_wait("GET", "api.open-meteo.com", &path, "", "");
                 let wait = answer.as_ref().and_then(|a| a.2).map_or(Duration::ZERO, |s| Duration::from_secs(s.min(86_400) as u64));
                 match answer.filter(|a| a.0 == 200).and_then(|a| read_weather(&a.1)) {
                     Some(weather) => {
                         (failed, next) = (0, Instant::now() + EVERY.max(wait));
-                        set(&|s| s.sky = Sky::Here(weather));
+                        set(&|s| s.sky = Sky::Here(weather.clone()));
                     }
                     None => {
                         next = Instant::now() + Duration::from_secs(AGAIN[failed.min(AGAIN.len() - 1)]).max(wait);
@@ -232,15 +274,20 @@ impl Weather {
     }
 
     pub(crate) fn icon(&self) -> (Icon, u32) {
-        match self.code {
-            0 | 1 if self.day => (Icon::Sun, BRIGHT_YELLOW),
-            0 | 1 => (Icon::Moon, 0xD0D0FF),
-            45 | 48 => (Icon::Fog, 0xC7C7CC),
-            51..=67 | 80..=82 => (Icon::Rain, 0x64D2FF),
-            71..=77 | 85 | 86 => (Icon::Snow, 0xE5F2FF),
-            95..=99 => (Icon::Storm, BRIGHT_YELLOW),
-            _ => (Icon::Cloud, 0xD1D1D6),
-        }
+        picture(self.code, self.day)
+    }
+}
+
+/// The icon for a weather code, by day or by night, and its colour.
+pub(crate) fn picture(code: u8, day: bool) -> (Icon, u32) {
+    match code {
+        0 | 1 if day => (Icon::Sun, BRIGHT_YELLOW),
+        0 | 1 => (Icon::Moon, 0xD0D0FF),
+        45 | 48 => (Icon::Fog, 0xC7C7CC),
+        51..=67 | 80..=82 => (Icon::Rain, 0x64D2FF),
+        71..=77 | 85 | 86 => (Icon::Snow, 0xE5F2FF),
+        95..=99 => (Icon::Storm, BRIGHT_YELLOW),
+        _ => (Icon::Cloud, 0xD1D1D6),
     }
 }
 
@@ -354,4 +401,4 @@ impl App {
 
 #[cfg(test)]
 #[path = "tests/online.rs"]
-mod tests;
+pub(crate) mod tests;

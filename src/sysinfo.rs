@@ -188,6 +188,11 @@ fn date_text(year: i32, month: i32, day: i32, format: PCWSTR) -> String {
     text(&buffer, n)
 }
 
+/// "Thu"
+pub fn weekday_short(t: &SYSTEMTIME) -> String {
+    date_text(t.wYear as i32, t.wMonth as i32, t.wDay as i32, w!("ddd"))
+}
+
 /// "December"
 pub fn month_name(year: i32, month: i32) -> String {
     date_text(year, month, 1, w!("MMMM"))
