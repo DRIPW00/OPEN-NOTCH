@@ -609,7 +609,7 @@ impl App {
         self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
         self.gfx.text(t, "Drop to keep on the shelf", &self.gfx.fonts.ring_value, rect(zone.left, mid - 6.0 * s, zone.right, mid + 12.0 * s), brush);
         self.brush.SetColor(&rgb(0x98989F, 1.0));
-        self.gfx.text(t, "Drag it back out whenever you need it", &self.gfx.fonts.small_center, rect(zone.left, mid + 12.0 * s, zone.right, mid + 28.0 * s), brush);
+        self.gfx.text(t, if self.tall() { "Drag it back out any time" } else { "Drag it back out whenever you need it" }, &self.gfx.fonts.small_center, rect(zone.left, mid + 12.0 * s, zone.right, mid + 28.0 * s), brush);
     }
 
     /// Shelf page (design S1): "SHELF · N FILES" + Clear all, then a row of file tiles and

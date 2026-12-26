@@ -44,7 +44,8 @@ impl App {
         let title_w = self.gfx.measure(&title_text, &fonts.bubble_title);
         let names_w = self.gfx.measure(&names, &fonts.bubble_text);
         let (pad_x, height, arrow) = (11.0 * s, 28.0 * s, 6.0 * s);
-        let max_w = self.px_w as f32 - 16.0 * s;
+        let tall = self.tall();
+        let max_w = if tall { (self.card_w() - head::HEAD - 16.0) * s } else { self.px_w as f32 - 16.0 * s };
         let width = (pad_x * 2.0 + title_w + names_w + 1.0).min(max_w);
 
         // Below the card (above it at the bottom edge, where the card opens upward), centred
@@ -54,15 +55,24 @@ impl App {
         let top = if up { -(8.0 * s + arrow + height) } else { self.layout.1 * s + 8.0 * s + arrow };
         let dx = self.view.M31; // where the content sits across the window (side edges)
         let left = (anchor_x - width / 2.0).clamp(8.0 * s - dx, self.px_w as f32 - 8.0 * s - width - dx);
-        let body = D2D1_ROUNDED_RECT { rect: rect(left, top, left + width, top + height), radiusX: 9.0 * s, radiusY: 9.0 * s };
         // The arrow's tip (at the card) and its base (on the bubble).
         let (tip, base) = if up { (top + height + arrow, top + height - 0.5) } else { (top - arrow, top + 0.5) };
+        let point = |x: f32, y: f32| Vector2 { X: x, Y: y };
+        let mut corners = [point(anchor_x - arrow, base), point(anchor_x, tip), point(anchor_x + arrow, base)];
+        let (mut left, mut top, mut from) = (left, top, point(0.0, if up { 10.0 } else { -10.0 } * s));
+        if tall {
+            // The signs are in the column there: beside theirs, over the page.
+            let (tip, way) = if self.prefs.edge == Edge::Left { (anchor.right, 1.0) } else { (anchor.left, -1.0) };
+            let (mid, base) = ((anchor.top + anchor.bottom) / 2.0, tip + (arrow + 0.5) * way);
+            (left, top, from) = (if way > 0.0 { tip + arrow } else { tip - arrow - width }, mid - height / 2.0, point(-10.0 * s * way, 0.0));
+            corners = [point(base, mid - arrow), point(tip, mid), point(base, mid + arrow)];
+        }
+        let body = D2D1_ROUNDED_RECT { rect: rect(left, top, left + width, top + height), radiusX: 9.0 * s, radiusY: 9.0 * s };
 
         // Pop: grow from 85% and slide out from under the notch, fading in.
         let k = 0.85 + 0.15 * pop;
-        let (ax, ay) = (anchor_x, tip);
-        let dy = (1.0 - pop) * if up { 10.0 } else { -10.0 } * s;
-        t.SetTransform(&(Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: ax - k * ax, M32: ay - k * ay + dy } * self.view));
+        let (at, off) = (corners[1], 1.0 - pop);
+        t.SetTransform(&(Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: at.X - k * at.X + off * from.X, M32: at.Y - k * at.Y + off * from.Y } * self.view));
         let alpha = pop.clamp(0.0, 1.0) * fade;
         self.brush.SetOpacity(alpha);
         self.brush.SetColor(&rgb(0x1C1C1E, 1.0));
@@ -70,9 +80,8 @@ impl App {
         // Little arrow pointing at the indicator.
         if let Ok(geometry) = self.factory.CreatePathGeometry() {
             if let Ok(sink) = geometry.Open() {
-                sink.BeginFigure(Vector2 { X: anchor_x - arrow, Y: base }, D2D1_FIGURE_BEGIN_FILLED);
-                sink.AddLine(Vector2 { X: anchor_x, Y: tip });
-                sink.AddLine(Vector2 { X: anchor_x + arrow, Y: base });
+                sink.BeginFigure(corners[0], D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&corners[1..]);
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 if sink.Close().is_ok() {
                     t.FillGeometry(&geometry, brush, None);
@@ -731,7 +740,7 @@ impl App {
         let note = &self.note;
         self.brush.SetOpacity(alpha);
         self.brush.SetColor(&rgb(note.colour, 1.0));
-        if self.prefs.edge.sideways() {
+        if self.prefs.edge.sideways() && !self.fancy() {
             self.gfx.icon(t, note.icon, cx, h / 2.0 - 12.0 * s, 16.0 * s, brush);
             self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
             self.centred_text(&note.short, &self.gfx.fonts.ring_value, cx - w / 2.0, cx + w / 2.0, h / 2.0 + 2.0 * s, h / 2.0 + 20.0 * s, t, brush);

@@ -14,6 +14,8 @@ pub(crate) const COLOUR: u32 = 0x31D158;
 const LATER: i64 = 600;
 const BOX_H: f32 = 38.0;
 const ROW_H: f32 = 36.0;
+/// In the tall card the time is under the task.
+const TALL_ROW_H: f32 = 46.0;
 /// Rows seen at once; the wheel shows more.
 const ROWS: usize = 5;
 /// Our numbers for pop-ups: Windows' don't get there.
@@ -252,9 +254,13 @@ impl App {
         }
     }
 
+    fn task_h(&self) -> f32 {
+        if self.tall() { TALL_ROW_H } else { ROW_H }
+    }
+
     /// How tall the page is.
     pub(crate) fn todo_h(&self) -> f32 {
-        BOX_H + head::GAP + self.todo.tasks.len().clamp(1, ROWS) as f32 * ROW_H - 4.0 + if self.todo.tasks.len() > ROWS { 14.0 } else { 0.0 }
+        BOX_H + head::GAP + self.todo.tasks.len().clamp(1, ROWS) as f32 * self.task_h() - 4.0 + if self.todo.tasks.len() > ROWS { 14.0 } else { 0.0 }
     }
 
     /// The wheel over the list scrolls it; at its ends it changes page as usual.
@@ -282,7 +288,7 @@ impl App {
             self.brush.SetOpacity(a * alpha);
         };
         let round = |r: &D2D_RECT_F, by: f32| t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: *r, radiusX: by * s, radiusY: by * s }, brush);
-        let narrow = w_box < 300.0;
+        let (narrow, row_h) = (self.tall(), self.task_h());
         let now = when::unix_now();
 
         // The box, and when what's typed would be.
@@ -326,13 +332,13 @@ impl App {
         if self.todo.tasks.is_empty() {
             self.stagger(t, 1);
             set(0x98989F, 1.0);
-            self.gfx.text(t, "Nothing to do. Enjoy it.", &fonts.small_center, rect(at(0.0), y(from), at(w_box), y(from + ROW_H - 4.0)), brush);
+            self.gfx.text(t, "Nothing to do. Enjoy it.", &fonts.small_center, rect(at(0.0), y(from), at(w_box), y(from + row_h - 4.0)), brush);
             return hits;
         }
         for (row, i) in self.todo.order().into_iter().skip(self.todo.scroll).take(ROWS).enumerate() {
             let one = &self.todo.tasks[i];
             self.stagger(t, 1 + row);
-            let (top, h) = (from + row as f32 * ROW_H, ROW_H - 4.0);
+            let (top, h) = (from + row as f32 * row_h, row_h - 4.0);
             let r = rect(at(0.0), y(top), at(w_box), y(top + h));
             let (tick, gone) = (Action::TaskTick(one.id), Action::TaskGone(one.id));
             let hot = self.hot(&tick).max(self.hot(&gone));
@@ -352,21 +358,24 @@ impl App {
             }
             let due = one.due.filter(|_| !one.done).map(|d| due_text(d, now));
             let sign = if one.again.is_some() { 15.0 } else { 0.0 };
-            let due_w = due.as_ref().map_or(0.0, |d| sign + if narrow { 10.0 } else { self.gfx.measure(&d.0, &fonts.time) / s + 10.0 });
+            let due_w = due.as_ref().filter(|_| !narrow).map_or(0.0, |d| sign + self.gfx.measure(&d.0, &fonts.time) / s + 10.0);
+            // One line, or the upper of two.
+            let mid = top + h / 2.0 - if narrow && due.is_some() { 8.0 } else { 0.0 };
             let end = w_box - 30.0 - due_w;
             set(0xFFFFFF, 1.0 - 0.6 * k);
-            self.gfx.rich(t, &one.text, &fonts.bubble_text, rect(at(36.0), y(top), at(end), y(top + h)), brush);
+            self.gfx.rich(t, &one.text, &fonts.bubble_text, rect(at(36.0), y(mid - 12.0), at(end), y(mid + 12.0)), brush);
             if k > 0.01 {
                 let wide = (self.gfx.measure(&one.text, &fonts.bubble_text)).min(at(end) - at(36.0));
                 t.FillRectangle(&rect(at(36.0), cy, at(36.0) + wide * k, cy + s), brush);
             }
             if let Some((said, late)) = &due {
                 set(if *late { DAY_RED } else { 0x98989F }, 1.0);
+                let (x, under) = if narrow { (41.0, y(mid + 16.0)) } else { (end + 13.0, cy) };
                 if one.again.is_some() {
-                    self.gfx.icon(t, Icon::Repeat, at(end + 13.0), cy, 10.0 * s, brush);
+                    self.gfx.icon(t, Icon::Repeat, at(x), under, 10.0 * s, brush);
                 }
                 if narrow {
-                    t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: at(w_box - 32.0), Y: cy }, radiusX: 2.5 * s, radiusY: 2.5 * s }, brush);
+                    self.gfx.text(t, said, &fonts.time, rect(at(36.0 + sign), under - 8.0 * s, at(end), under + 8.0 * s), brush);
                 } else {
                     self.gfx.text(t, said, &fonts.time_right, rect(at(end), y(top), at(w_box - 30.0), y(top + h)), brush);
                 }
@@ -384,7 +393,7 @@ impl App {
         if self.todo.tasks.len() > ROWS {
             set(0x98989F, 1.0);
             let said = if more > 0 { format!("{more} more") } else { "That's all of them".into() };
-            self.gfx.text(t, &said, &fonts.small_center, rect(at(0.0), y(from + ROWS as f32 * ROW_H - 4.0), at(w_box), y(from + ROWS as f32 * ROW_H + 12.0)), brush);
+            self.gfx.text(t, &said, &fonts.small_center, rect(at(0.0), y(from + ROWS as f32 * row_h - 4.0), at(w_box), y(from + ROWS as f32 * row_h + 12.0)), brush);
         }
         hits
     }
@@ -392,4 +401,4 @@ impl App {
 
 #[cfg(test)]
 #[path = "tests/todo.rs"]
-mod tests;
+pub(crate) mod tests;

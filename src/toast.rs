@@ -21,7 +21,7 @@ const KEEP: [Duration; 2] = [Duration::from_millis(4000), Duration::from_millis(
 const KEPT_MOST: u32 = 15;
 /// A small one is as wide as what it says, within these; on a left or right edge, so large.
 const SMALL_W: (f32, f32) = (CLOSED.0, 380.0);
-const SIDE_SMALL: (f32, f32) = (220.0, 48.0);
+pub(crate) const SIDE_SMALL: (f32, f32) = (220.0, 48.0);
 /// The row for it on the open card.
 const ROW_H: f32 = 36.0;
 /// Its icon, and where its words begin.

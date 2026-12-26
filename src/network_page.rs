@@ -174,10 +174,11 @@ impl App {
                 if side {
                     // Narrow side card: the name gets the row's width, the status a line under it.
                     let name_bottom = if status.is_empty() { row_y + 34.0 } else { row_y + 20.0 };
+                    let end = at(w_box - if self.tall() { 20.0 } else { 12.0 });
                     set(0xFFFFFF, 1.0);
-                    self.gfx.text(t, &device.name, &self.gfx.fonts.bubble_text, rect(at(42.0), y(row_y), at(w_box - 12.0), y(name_bottom)), brush);
+                    self.gfx.text(t, &device.name, &self.gfx.fonts.bubble_text, rect(at(42.0), y(row_y), end, y(name_bottom)), brush);
                     set(colour, 1.0);
-                    self.gfx.text(t, status, &self.gfx.fonts.time, rect(at(42.0), y(row_y + 18.0), at(w_box - 12.0), y(row_y + 33.0)), brush);
+                    self.gfx.text(t, status, &self.gfx.fonts.time, rect(at(42.0), y(row_y + 18.0), end, y(row_y + 33.0)), brush);
                 } else {
                     let status_w = if self.bt_state.error(device).is_some() { 230.0 } else { 120.0 };
                     self.gfx.text(t, &device.name, &self.gfx.fonts.bubble_text, rect(at(42.0), y(row_y), at(w_box - status_w), y(row_y + 34.0)), brush);

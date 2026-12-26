@@ -373,7 +373,8 @@ impl App {
         if self.fullscreen {
             return; // the notch is hidden
         }
-        self.note = Note { icon, colour, text, short: short.to_string() };
+        let wide = (self.gfx.measure(&text, &self.gfx.fonts.pill) / self.dpi_scale + 62.0).clamp(140.0, 340.0).ceil();
+        self.note = Note { icon, colour, text, short: short.to_string(), wide };
         if self.hovered {
             // The open card has no room for it: show it when the notch closes.
             self.note_held = Some(Instant::now());

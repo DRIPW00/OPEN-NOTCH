@@ -14,9 +14,19 @@
 ### Changed
 - A click on a tab further off goes straight there; the pages between no longer flash by (new look).
 - On the bottom edge a page stays above the tabs while the card opens, where it ran over them for a moment.
+- **Screen time makes sense again.**
+  - A day goes from 4 in the morning to 4, so an evening that ends after midnight belongs to that evening, and a night you stay up through isn't cut in two. It started at nothing at midnight.
+  - Reading or thinking counts: each move of the mouse or key counts for five minutes. Pauses of more than two were left out altogether.
+  - The time OpenNotch wasn't running while the PC was on is shown as "Not counted", where the day just looked shorter.
+  - Time with the screen off doesn't count.
+- **The card opens and closes smoothly on the dock.** It comes up from behind the dock's edge and goes back there in one move, where it used to shrink into the closed notch. When a song comes or goes just then, the colours change once the card is still: both at once made it stutter, on every edge.
+- On the left and right edges the To-do page shows when a task is due, below its name, and a message such as "Headphones connected" slides out as a line that can be read.
 - **Setup installs the newest version**, also from an old setup file: it asks GitHub as it opens. Without internet it installs its own, and says so.
 
 ### Fixed
+- **A click on a notification could open another one of the same app** when two with similar words were there. The words are compared as a whole now, and for apps that can only be opened, the window that's about that person comes to the front.
+- **Text that was cut off or ran into something on the left and right edges** (new look): long app names in screen time, names of layouts and Bluetooth devices, copied texts and the box to drop files in. What the camera and microphone signs say opens beside them, where it pointed at the pin.
+- An app's window without a title is under its icon in the dock now, by the app's name: a click brings it to the front, and it's in screen time and layouts. A click started the app a second time.
 - **Dropdowns, notifications and Settings flickered with Acrylic.** For a moment as they opened, a window that was covered, or nothing at all, showed through them. What's behind is now only looked at again when it has changed, and the new picture is there before the old one goes.
 - **The notch on a side edge flickered as you went from tab to tab**, Home most of all: for a moment a page was drawn in another layout, or faded out.
 - On the bottom edge the notch stood above where the taskbar would be when it came out over a full-screen video. It comes out of the screen's edge now, on the sides too.

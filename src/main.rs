@@ -355,6 +355,8 @@ struct Note {
     colour: u32,
     text: String,
     short: String,
+    /// Its width on a side edge in the new look, where it slides out as a line.
+    wide: f32,
 }
 
 struct App {
@@ -824,7 +826,7 @@ impl App {
             clip_paste: false,
             card_out: false,
             hud_kind: Hud::Volume,
-            note: Note { icon: Icon::Check, colour: 0xFFFFFF, text: String::new(), short: String::new() },
+            note: Note { icon: Icon::Check, colour: 0xFFFFFF, text: String::new(), short: String::new(), wide: 0.0 },
             note_held: None,
             hud_mix: Spring::new(0.0),
             music_mix: Spring::new(0.0),

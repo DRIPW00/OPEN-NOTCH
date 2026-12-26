@@ -204,12 +204,14 @@ pub(crate) struct Theme {
     from: Shades,
     to: Shades,
     way: Spring,
+    /// The card is on the move: the colours change once it's there.
+    waits: bool,
 }
 
 impl Theme {
     pub(crate) fn new() -> Theme {
         NOW.set(NONE);
-        Theme { of: None, from: NONE, to: NONE, way: Spring::new(100.0) }
+        Theme { of: None, from: NONE, to: NONE, way: Spring::new(100.0), waits: false }
     }
 
     /// True if there's somewhere to go.
@@ -258,9 +260,19 @@ impl App {
         // The accent alone drifts too, and the bar and the dock have it as well.
         let (to, now) = (self.accent(), self.accent_now());
         let drifts = [now.r, now.g, now.b].iter().zip(to).any(|(a, b)| (a - b).abs() > 0.002);
-        if !self.theme.step(dt) && !drifts {
+        // Each step takes two or three frames' time, and a song may come or go just as the card closes:
+        // one after the other, or the card stutters.
+        let moving = self.fancy() && self.card_out && !(self.width.is_settled() && self.height.is_settled());
+        if moving && (drifts || !self.theme.way.is_settled()) {
+            self.theme.waits = true;
+        }
+        if moving {
+            return self.theme.waits;
+        }
+        if !self.theme.step(dt) && !drifts && !std::mem::take(&mut self.theme.waits) {
             return false;
         }
+        self.theme.waits = false;
         self.stale = true;
         if !self.fullscreen {
             self.redraw_desk();

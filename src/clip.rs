@@ -533,7 +533,9 @@ impl App {
                 self.gfx.icon(t, icon, at(16.0), y(mid), y(13.0), brush);
             }
             set(0xFFFFFF, 1.0);
-            let line = rect(at(words), y(top), at(w_box - if new { 58.0 } else { 32.0 }), y(top + ROW_H - 4.0));
+            // The tall card has the buttons' room only while they're there.
+            let room = if !new { 32.0 } else if self.tall() && hot <= 0.01 && !pinned { 12.0 } else { 58.0 };
+            let line = rect(at(words), y(top), at(w_box - room), y(top + ROW_H - 4.0));
             if new { self.gfx.rich(t, &clip.line(), &fonts.bubble_text, line, brush) } else { self.gfx.text(t, &clip.line(), &fonts.bubble_text, line, brush) }
             // Remove and pin, while the row is hovered. Listed first, so they win over the row.
             let place = |x: f32, half: f32| rect(at(x - half), y(top), at((x + half + 2.0).min(w_box)), y(top + ROW_H - 4.0));

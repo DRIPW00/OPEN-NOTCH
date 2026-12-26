@@ -23,6 +23,10 @@ impl App {
         };
         let (cw, ch) = if self.fancy() && (expanded || self.dropping) { if self.prefs.edge.sideways() { (look::POUR_SIDE, look::POUR_SIDE) } else { (look::POUR_W, look::POUR_H) } } else if self.fancy() && !self.prefs.edge.sideways() { (spring::MOVE, config) } else { (config, config) };
         self.card_out |= expanded || self.dropping;
+        if self.on_dock() && self.height.value <= 0.0 && h > 0.0 {
+            // From behind the dock's edge, as wide as it will be.
+            (self.width, self.height) = (Spring::new(w), Spring::new(0.0));
+        }
         self.width.set_target(w, cw);
         self.height.set_target(h, ch);
         let room = self.room();
@@ -54,6 +58,10 @@ impl App {
         }
         let side = self.prefs.edge.sideways();
         let (w, h) = self.closed_size();
+        if self.on_dock() {
+            self.height = Spring::new(h); // it's in the dock, and comes with it
+            return;
+        }
         (self.width, self.height) = if side { (Spring::new(0.0), Spring::new(h * 0.4)) } else { (Spring::new(w * 0.4), Spring::new(0.0)) };
         self.width.set_target(w, spring::APPEAR);
         self.height.set_target(h, spring::APPEAR);
@@ -72,8 +80,10 @@ impl App {
         self.quitting = Some(Instant::now());
         let side = self.prefs.edge.sideways();
         let (w, h) = self.closed_size();
-        self.width.set_target(if side { 0.0 } else { w * 0.4 }, spring::VANISH);
-        self.height.set_target(if side { h * 0.4 } else { 0.0 }, spring::VANISH);
+        if !self.on_dock() {
+            self.width.set_target(if side { 0.0 } else { w * 0.4 }, spring::VANISH);
+            self.height.set_target(if side { h * 0.4 } else { 0.0 }, spring::VANISH);
+        }
         if let Some(desk) = &mut self.desk {
             desk.hiding.slide(false);
             desk.dock.hiding.slide(false);

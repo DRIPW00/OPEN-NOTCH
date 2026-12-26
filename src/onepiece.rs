@@ -1,6 +1,8 @@
 //! The bottom edge with our dock: dock and notch are one piece there (user, 26 Dec 2026). The dock
 //! draws the whole shape. Its right end is the notch's, whose window lies over it and draws only what's
-//! in it; what's taller than that, the open card or a pop-up, grows up out of the dock's upper edge.
+//! in it; what's taller than that, the open card or a pop-up, comes up from behind the dock's upper edge
+//! and goes back there. It never turns into the closed notch, which stays in the dock all the while: so its
+//! width doesn't move, and its sides keep off the dock's round corner (user, 27 Dec 2026).
 //! How large the dock is and where its apps stand is here too (Settings > Dock and Start).
 
 use super::*;
@@ -9,8 +11,12 @@ use std::ops::RangeInclusive;
 
 /// The card's right side is this far in from the dock's end, so its curve still lands on the dock.
 const INSET: f32 = 30.0;
-/// What rises is all out once it's this much taller than the closed notch.
-const RISES: f32 = 60.0;
+/// It's this much narrower as it appears, and as wide as it gets once it's so tall.
+const SPREADS: f32 = 24.0;
+const SPREAD_BY: f32 = 90.0;
+/// Closed it's this far below the dock's edge, so it's still moving as it goes behind that: coming to rest
+/// there, the last of it would be seen melting away.
+pub(crate) const BEHIND: f32 = -14.0;
 /// The card is wider than the dock's end and keeps to its right: so much more window on both sides.
 const ASIDE: f32 = 190.0;
 /// The same for a pop-up.
@@ -75,11 +81,10 @@ pub(crate) fn plan(apps: usize, room: &Room) -> Plan {
     Plan { icon, xs: (0..apps).map(|i| (first + step * i as f32).round()).collect(), ends: (left, (left + inner + rest).round()) }
 }
 
-/// How far the shape has come up out of the dock for a content box this tall, design px, and how
-/// much of the way that is.
-fn risen(h: f32) -> (f32, f32) {
-    let k = ((h - CLOSED.1) / RISES).clamp(0.0, 1.0);
-    ((h - CLOSED.1 * (1.0 - k)).max(0.0) * (h > CLOSED.1) as u8 as f32, k)
+/// How much narrower the shape is when so much of it is out, design px.
+fn narrower(h: f32) -> f32 {
+    let k = (h / SPREAD_BY).clamp(0.0, 1.0);
+    SPREADS * (1.0 - k * k * (3.0 - 2.0 * k))
 }
 
 impl App {
@@ -121,7 +126,7 @@ impl App {
 
     /// Something is up over the dock that isn't the card: a new song, a large notification.
     pub(crate) fn raised(&self) -> bool {
-        !self.card_out && (self.height.value > CLOSED.1 + 2.0 || self.closed_size().1 > CLOSED.1 + 2.0)
+        !self.card_out && (self.height.value > 0.0 || self.closed_size().1 > 0.0)
     }
 
     /// All there is to see of the notch is its end of the dock.
@@ -131,10 +136,9 @@ impl App {
 
     /// The shape over the dock: along, up, and how far that begins from the screen's edge.
     pub(crate) fn shape_on_dock(&self) -> (f32, f32, f32) {
-        let s = self.dpi_scale;
-        let (up, k) = risen(self.height.value);
-        let float = if self.pill() { sizes::FLOAT * k * s } else { 0.0 };
-        (self.width.value.max(1.0) * s, up * s, self.deck() + float)
+        let (s, up) = (self.dpi_scale, self.height.value.max(0.0));
+        let float = if self.pill() { sizes::FLOAT * (up / SPREAD_BY).min(1.0) * s } else { 0.0 };
+        ((self.width.value - narrower(up)).max(1.0) * s, up * s, self.deck() + float)
     }
 
     /// The middle of the notch's window on the screen, px: that of its end of the dock.
@@ -143,13 +147,11 @@ impl App {
         Some(((d.ends[1].target - d.end / 2.0).round() as i32, d.bar.bottom))
     }
 
-    /// How far the shape's middle is from the window's, px. Its right side goes in a little as it
-    /// comes up, and the rest grows to the left, over the apps.
+    /// How far the shape's middle is from the window's, px: its right side keeps its place.
     pub(crate) fn slide(&self) -> f32 {
         let (Some((mid, _)), Some(desk)) = (self.end_middle(), &self.desk) else { return 0.0 };
         let s = self.dpi_scale;
-        let right = desk.dock.ends[1].value - INSET * s * risen(self.height.value).1;
-        let off = right - self.width.value.max(1.0) * s / 2.0 - mid as f32;
+        let off = desk.dock.ends[1].value - (INSET + self.width.value / 2.0) * s - mid as f32;
         if self.width.is_settled() && self.height.is_settled() && desk.dock.ends[1].is_settled() { off.round() } else { off }
     }
 
@@ -202,7 +204,7 @@ impl App {
             return true;
         }
         let (_, _, gap) = self.shape_on_dock();
-        let (up, wide) = (risen(self.height.value.max(self.height.target)).0 * s, self.width.value.max(self.width.target) * s);
+        let (up, wide) = (self.height.value.max(self.height.target) * s, self.width.value.max(self.width.target) * s);
         up > 0.0 && (x - self.px_w as f32 / 2.0 - self.slide()).abs() <= wide / 2.0 && (h - gap - up..=h - self.deck()).contains(&y)
     }
 }

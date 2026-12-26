@@ -114,15 +114,18 @@ impl App {
     /// the thin bar runs along the edge; the new-song pop-up slides out sideways as is.
     pub(crate) fn closed_size(&self) -> (f32, f32) {
         let (w, h) = self.closed_box();
-        if self.hud == Some(Hud::Toast) {
-            return self.pop_size();
+        let toast = self.hud == Some(Hud::Toast);
+        let (w, h) = if toast { self.pop_size() } else { (w, h) };
+        // On the dock that's in its end, and nothing rises out of it.
+        if self.on_dock() && h <= HUD.1 {
+            return (self.width.target, onepiece::BEHIND);
+        }
+        if toast {
+            return (w, h);
         }
         // Room for the timer beside the clock or the song.
         let idle = self.hud.is_none() && h > BAR.1 && !self.prefs.edge.sideways() && !self.claude_shown();
         let w = if idle && self.fancy() && self.prefs.has(Part::Chip) { w + self.timer.chip_w() } else { w };
-        // On the dock its width stays, whatever is in it.
-        let w = if self.on_dock() && h <= HUD.1 { self.end_w() } else { w };
-        let h = if self.on_dock() && h <= HUD.1 { CLOSED.1 } else { h };
         // In the top bar everything closed is the bar's own height, so nothing hangs below it.
         (w, if self.in_bar() { h.min(desk::BAR_H) } else { h })
     }
@@ -157,6 +160,8 @@ impl App {
         let side = self.prefs.edge.sideways();
         if self.hud == Some(Hud::Track) {
             if side { SIDE_TRACK_HUD } else { TRACK_HUD }
+        } else if self.hud == Some(Hud::Note) && self.tall() {
+            (self.note.wide, toast::SIDE_SMALL.1)
         } else if self.hud.is_some() {
             if side { SIDE_CLOSED } else { HUD }
         } else if self.covered && !self.prefs.always_show && !self.music_holds() && !self.claude_shown() {
@@ -345,6 +350,9 @@ impl App {
     /// 0 on the thin bar, 1 once the notch is its closed size: the closed content and the
     /// shadow fade in between.
     pub(crate) fn off_bar(&self) -> f32 {
+        if self.on_dock() {
+            return 1.0;
+        }
         let (_, depth) = self.prefs.edge.along_depth(self.width.value, self.height.value);
         let closed = if self.prefs.edge.sideways() { SIDE_CLOSED.0 } else { CLOSED.1 };
         ((depth - BAR.1) / (closed - BAR.1)).clamp(0.0, 1.0)
