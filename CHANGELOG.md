@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Some apps had no icon in the dock, and a left click on them opened Windows' right-click menu** (Riot Client, for one). OpenNotch asks Windows itself now which app a window belongs to, where it went by names before, so any app on the taskbar has its icon and can be clicked. A left click never opens a menu any more.
+
 ## R2.0
 
 ### New

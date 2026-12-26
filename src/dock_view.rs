@@ -764,11 +764,8 @@ impl App {
                         let window = HWND(*w as *mut _);
                         // The one you're in goes away; a dialog of its counts as itself.
                         if front == *w && !IsIconic(window).as_bool() {
-                            // An app running as administrator doesn't let us; Windows' menu can.
-                            if PostMessageW(Some(window), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0)).is_err() {
-                                d.menu = (true, false);
-                                d.dock.menu(&b.id);
-                            }
+                            // An app running as administrator doesn't let us, and stays.
+                            let _ = PostMessageW(Some(window), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
                         } else {
                             switch_to(window);
                         }
@@ -779,10 +776,13 @@ impl App {
                         d.pop.on.set_target(0.0, spring::VANISH);
                         return self.dock_start(&app);
                     }
-                    _ => {
+                    // The apps that don't fit; Windows shows those.
+                    _ if b.id == MORE => {
                         d.menu = (true, false);
                         d.dock.menu(&b.id);
                     }
+                    // Nothing's known of it yet: it's looked for again, below. A left click never opens a menu.
+                    _ => {}
                 }
                 d.pop.on.set_target(0.0, spring::VANISH);
                 d.look();

@@ -70,6 +70,16 @@ unsafe trait IPinnedList3: IUnknown {
     fn app_id_of(&self, item: *const ITEMIDLIST, id: *mut PWSTR) -> HRESULT;
 }
 
+/// What Windows' taskbar itself asks which button a window goes under. Not documented either.
+const APP_RESOLVER: GUID = GUID::from_u128(0x660B90C8_73A9_4B58_8CAE_355B7F55341B);
+
+#[windows_core::interface("DE25675A-72DE-44B4-9373-05170450C140")]
+unsafe trait IApplicationResolver: IUnknown {
+    fn id_for_shortcut(&self, item: *mut c_void, id: *mut PWSTR) -> HRESULT;
+    fn id_for_shortcut_object(&self, link: *mut c_void, item: *mut c_void, id: *mut PWSTR) -> HRESULT;
+    fn id_for_window(&self, window: HWND, id: *mut PWSTR, no_pins: *mut BOOL, its_own: *mut BOOL, embedded: *mut BOOL) -> HRESULT;
+}
+
 /// The taskbar we've hidden (0: none), for putting it back if we crash.
 static HIDDEN: AtomicIsize = AtomicIsize::new(0);
 /// Ours is in its place (Settings > Dock and Start); without it Windows' own can be seen.
@@ -514,6 +524,8 @@ struct Finder {
     /// What to fetch with them, in one go.
     want: IUIAutomationCacheRequest,
     pics: Pics,
+    /// None: this Windows hasn't got it. Then it goes by programs and names.
+    resolver: Option<IApplicationResolver>,
     /// For one look at a time.
     helper: Helper,
     facts: HashMap<String, Known>,
@@ -530,18 +542,33 @@ impl Finder {
         for p in [UIA_ClassNamePropertyId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_NamePropertyId, UIA_HelpTextPropertyId] {
             want.AddProperty(p)?;
         }
-        Ok(Finder { all: uia.CreateTrueCondition()?, uia, want, pics: Pics::new()?, helper, facts: HashMap::new(), pinned: None })
+        Ok(Finder { all: uia.CreateTrueCondition()?, uia, want, pics: Pics::new()?, resolver: CoCreateInstance(&APP_RESOLVER, None, CLSCTX_INPROC_SERVER).ok(), helper, facts: HashMap::new(), pinned: None })
     }
 
-    /// What's true of an app; its picture may come later.
-    unsafe fn known(&mut self, id: &str, open: &[Open]) -> Facts {
+    /// The open windows, and whose button each is under.
+    unsafe fn windows(&self) -> Vec<Open> {
+        let mut open = open_windows();
+        if let Some(resolver) = &self.resolver {
+            for w in &mut open {
+                let (mut id, mut no) = (PWSTR::null(), [BOOL(0); 3]);
+                let [a, b, c] = &mut no;
+                if resolver.id_for_window(HWND(w.hwnd as *mut _), &mut id, a, b, c).is_ok() {
+                    w.button = take_string(id).unwrap_or_default();
+                }
+            }
+        }
+        open
+    }
+
+    /// What's true of an app; its picture may come later. `said`: by its button, `buttons`: as in `windows_of`.
+    unsafe fn known(&mut self, id: &str, said: &str, open: &[Open], buttons: &[String]) -> Facts {
         let now = Instant::now();
         let wait = match self.facts.get(id) {
             Some(k) if k.facts.pic.is_some() && !k.facts.starts.is_empty() || now < k.again => return k.facts.clone(),
             Some(k) => k.wait * 2,
             None => RETRY,
         };
-        let facts = self.facts(id, open);
+        let facts = self.facts(id, said, open, buttons);
         self.facts.insert(id.to_string(), Known { facts: facts.clone(), again: now + wait, wait });
         facts
     }
@@ -572,34 +599,30 @@ impl Finder {
         let mut rect = RECT::default();
         let _ = GetWindowRect(bar, &mut rect);
         let mut buttons = self.buttons(bar).ok()?;
-        let open = open_windows();
+        let open = self.windows();
+        let ids: Vec<String> = buttons.iter().map(|b| b.id.clone()).collect();
         let theirs = self.windows_pins();
         for b in &mut buttons {
             if b.id == MORE {
                 continue;
             }
-            let facts = self.known(&b.id, &open);
+            let facts = self.known(&b.id, &b.name, &open, &ids);
             let said = std::mem::take(&mut b.name);
             (b.name, b.running) = read_name(&said, facts.name.as_deref());
             (b.pic, b.starts, b.target) = (facts.pic, facts.starts, facts.target.clone());
             if b.running > 0 {
-                let target = facts.target.as_deref();
-                b.windows = open.iter().filter(|w| belongs(&b.id, &b.name, target, w)).map(|w| (w.hwnd, w.title.clone())).collect();
-                if b.windows.is_empty() {
-                    // A name of its own for its shortcut only: the program's file has to do.
-                    b.windows = open.iter().filter(|w| alike(&b.name, w)).map(|w| (w.hwnd, w.title.clone())).collect();
-                }
+                b.windows = windows_of(&b.id, &b.name, facts.target.as_deref(), &open, &ids).into_iter().map(|w| (w.hwnd, w.title.clone())).collect();
                 b.windows.sort_by_key(|w| w.0); // not changing places as you switch
             }
             b.pinned = b.running == 0 || has(&theirs, &b.id);
         }
         let mut mine = Vec::new();
         for id in &pins.more {
-            let f = self.known(id, &open);
+            let f = self.known(id, "", &open, &[]);
             if !f.starts.is_empty() {
                 let name = f.name.unwrap_or_default();
                 // Its windows too: it may run while its button is among those that don't fit.
-                let mut windows: Vec<_> = open.iter().filter(|w| belongs(id, &name, f.target.as_deref(), w)).map(|w| (w.hwnd, w.title.clone())).collect();
+                let mut windows: Vec<_> = windows_of(id, &name, f.target.as_deref(), &open, &[]).into_iter().map(|w| (w.hwnd, w.title.clone())).collect();
                 windows.sort_by_key(|w| w.0);
                 mine.push(Button { id: id.clone(), running: windows.len() as _, windows, name, pic: f.pic, starts: f.starts, target: f.target, pinned: true, ..Default::default() });
             }
@@ -637,17 +660,23 @@ impl Finder {
     }
 
     /// An app's name, program and picture, from Windows' list of apps, else from its file, else
-    /// from its window.
-    unsafe fn facts(&mut self, id: &str, open: &[Open]) -> Facts {
+    /// from its window and the program that's from: not all are on that list.
+    unsafe fn facts(&mut self, id: &str, said: &str, open: &[Open], buttons: &[String]) -> Facts {
         let mut facts = self.helper.app(id);
+        let name = facts.name.clone().unwrap_or_else(|| read_name(said, None).0);
+        let Some(w) = windows_of(id, &name, facts.target.as_deref(), open, buttons).into_iter().next() else { return facts };
+        if facts.starts.is_empty() && !self.helper.silent() {
+            (facts.starts, facts.target) = (w.path.clone(), Some(w.path.clone()).filter(|p| !p.is_empty()));
+        }
         if facts.pic.is_none() {
-            let window = open.iter().find(|w| belongs(id, "", facts.target.as_deref(), w)).map(|w| HWND(w.hwnd as *mut _));
-            facts.pic = window.and_then(|h| {
+            let h = HWND(w.hwnd as *mut _);
+            facts.pic = {
                 let mut icon = 0usize;
                 SendMessageTimeoutW(h, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 100, Some(&mut icon));
                 let icon = if icon != 0 { icon } else { GetClassLongPtrW(h, GCLP_HICON) };
                 (icon != 0).then(|| self.pics.icon(HICON(icon as *mut _))).flatten().map(Arc::new)
-            });
+            };
+            facts.pic = facts.pic.or_else(|| self.helper.picture(&w.path));
         }
         facts
     }
@@ -705,6 +734,25 @@ pub(crate) struct Open {
     /// The app it says it belongs to, or its package's.
     pub(crate) app: String,
     pub(crate) path: String,
+    /// The ID of its button on Windows' taskbar. Only the dock asks for it (`Finder::windows`).
+    pub(crate) button: String,
+}
+
+/// An app's windows: those Windows has under its button. Only if there are none, those that look
+/// like its own and aren't under another of the `buttons` (none: a pin of yours, which has no name
+/// to go by that's surely the program's).
+fn windows_of<'a>(id: &str, name: &str, target: Option<&str>, open: &'a [Open], buttons: &[String]) -> Vec<&'a Open> {
+    let which = |is: &dyn Fn(&Open) -> bool| open.iter().filter(|w| is(w)).collect::<Vec<_>>();
+    let free = |w: &Open| !buttons.iter().any(|b| w.button.eq_ignore_ascii_case(b));
+    let mut found = which(&|w| w.button.eq_ignore_ascii_case(id));
+    if found.is_empty() {
+        found = which(&|w| free(w) && belongs(id, name, target, w));
+    }
+    if found.is_empty() && !buttons.is_empty() {
+        // A name of its own for its shortcut only: the program's file has to do.
+        found = which(&|w| free(w) && alike(name, w));
+    }
+    found
 }
 
 /// Is it one of this app's? `target`: the program behind the app's shortcut.
@@ -725,11 +773,11 @@ fn belongs(id: &str, name: &str, target: Option<&str>, w: &Open) -> bool {
     folder.matches('\\').count() > 2 && path.starts_with(folder) && alike(name, w)
 }
 
-/// The program's file is called like the app: "opera.exe" and "Opera GX Browser".
+/// The program's file is called like the app: "opera.exe" and "Opera GX Browser". Spaces don't count.
 fn alike(name: &str, w: &Open) -> bool {
-    let stem = w.path.rsplit('\\').next().unwrap_or("").to_lowercase();
+    let squeeze = |s: &str| s.to_lowercase().split_whitespace().collect::<String>();
+    let (stem, squeezed) = (squeeze(w.path.rsplit('\\').next().unwrap_or("")), squeeze(name));
     let stem = stem.trim_end_matches(".exe");
-    let squeezed: String = name.to_lowercase().split_whitespace().collect();
     w.app.is_empty() && stem.len() > 2 && (squeezed.contains(stem) || !squeezed.is_empty() && stem.contains(&squeezed))
 }
 
@@ -766,7 +814,7 @@ pub(crate) unsafe fn who(h: HWND) -> Option<Open> {
     let mut title = [0u16; 200];
     let n = GetWindowTextW(h, &mut title).max(0) as usize;
     let path = crate::privacy::process_path(pid)?;
-    Some(Open { hwnd: h.0 as isize, title: String::from_utf16_lossy(&title[..n]), app: app_of(h, pid), path })
+    Some(Open { hwnd: h.0 as isize, title: String::from_utf16_lossy(&title[..n]), app: app_of(h, pid), path, ..Default::default() })
 }
 
 /// The windows Alt+Tab would show, in front first, and their titles.
@@ -805,7 +853,7 @@ pub(crate) unsafe fn open_windows() -> Vec<Open> {
     listed().into_iter().map(|(h, title)| {
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
-        Open { hwnd: h.0 as isize, title, app: app_of(h, pid), path: crate::privacy::process_path(pid).unwrap_or_default() }
+        Open { hwnd: h.0 as isize, title, app: app_of(h, pid), path: crate::privacy::process_path(pid).unwrap_or_default(), ..Default::default() }
     }).collect()
 }
 
