@@ -397,7 +397,7 @@ impl App {
         if let Some(mark) = &mut tiles.mark {
             mark.on.set_target(0.0, spring::VANISH);
         }
-        self.start_animation();
+        self.keep_going();
         let Some(tiles) = &mut self.tiles else { return };
         let mut now = RECT::default();
         // Back where it was: Esc was pressed.
@@ -501,7 +501,10 @@ impl App {
         if to.is_some() || tiles.mark.is_some() {
             self.show_mark(hwnd, to, r);
         }
-        self.start_animation();
+        // Nothing moves until it's near an edge; and the notch itself doesn't.
+        if self.tiles.as_ref().is_some_and(|t| t.bar.is_some() || t.mark.is_some()) {
+            self.keep_going();
+        }
     }
 
     unsafe fn open_tiles(&mut self, screen: RECT, low: i32) {

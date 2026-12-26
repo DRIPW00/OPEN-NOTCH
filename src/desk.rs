@@ -94,6 +94,8 @@ pub(crate) struct Desk {
     /// Until when the edges are watched, what the last look saw there, and how many there were.
     watch: Instant,
     saw: [Option<Colours>; 2],
+    /// ...and what its two edges looked like.
+    edges: [Seen; 2],
     looks: u8,
     /// The maximised windows there were, and the colours of those seen before (top, bottom):
     /// theirs show at once when they come back.
@@ -266,10 +268,13 @@ fn colour(c: u32) -> [f32; 3] {
     [16, 8, 0].map(|shift| ((c >> shift) & 0xFF) as f32 / 255.0)
 }
 
-/// The colours of `window` along line `y` of the screen, for the strip `bar` next to it: shades of
-/// one as they run along it, or the main one if there are several. `was`: what the strip has now.
-/// None: too much is over it to tell.
-unsafe fn colours_along(window: HWND, bar: RECT, y: i32, was: &Colours) -> Option<Colours> {
+/// The middle colour of each part of a window's edge, as far as it could be seen, and what came of it.
+type Seen = ([Option<[f32; 3]>; STOPS], Colours);
+const UNSEEN: Seen = ([None; STOPS], [[0.0; 3]; STOPS]);
+
+/// The colours of `window` along line `y` of the screen, for the strip `bar` next to it. `was`: what the
+/// strip has now; `seen`: the last look at this window's edge.
+unsafe fn colours_along(window: HWND, bar: RECT, y: i32, was: &Colours, seen: &mut Seen) -> Option<Colours> {
     let w = bar.right - bar.left;
     let line = part_of_screen(bar.left, y, w, 1)?;
     let part = w as usize / STOPS;
@@ -279,14 +284,32 @@ unsafe fn colours_along(window: HWND, bar: RECT, y: i32, was: &Colours) -> Optio
         let x = bar.left + (i * part) as i32;
         clear(x + 1) && clear(x + part as i32 / 2) && clear(x + part as i32 - 2)
     });
-    let parts = std::array::from_fn(|i| {
+    chosen(&line, &shown, was, seen)
+}
+
+/// Shades of one colour as they run along the edge, or the main one if there are several. None: too much
+/// is over it to tell.
+fn chosen(line: &[u32], shown: &[bool; STOPS], was: &Colours, seen: &mut Seen) -> Option<Colours> {
+    let part = line.len() / STOPS;
+    let parts: [Option<[f32; 3]>; STOPS] = std::array::from_fn(|i| {
         let px = &line[i * part..(i + 1) * part];
         shown[i].then(|| std::array::from_fn(|c| sheet::median(px.iter().map(|p| colour(*p)[c]).collect())))
     });
-    sheet::smooth(&parts).or_else(|| {
-        let seen: Vec<u32> = (0..STOPS).filter(|i| shown[*i]).flat_map(|i| line[i * part..(i + 1) * part].iter().copied()).collect();
-        (seen.len() * 4 > line.len()).then(|| main_colour(&seen, Some(was[STOPS / 2]))).flatten().map(|c| [c; STOPS])
-    })
+    // What can be seen of it is as it was: that something covers the rest is no reason for another colour.
+    let same = |a: &[f32; 3], b: &[f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.02);
+    let as_it_was = parts.iter().zip(&seen.0).all(|(now, was)| now.as_ref().is_none_or(|now| was.as_ref().is_some_and(|was| same(now, was))));
+    if as_it_was && shown.contains(&true) {
+        return Some(seen.1);
+    }
+    let found = sheet::smooth(&parts).or_else(|| {
+        let clear: Vec<u32> = (0..STOPS).filter(|i| shown[*i]).flat_map(|i| line[i * part..(i + 1) * part].iter().copied()).collect();
+        (clear.len() * 4 > line.len()).then(|| main_colour(&clear, Some(was[STOPS / 2]))).flatten().map(|c| [c; STOPS])
+    });
+    if let Some(found) = found {
+        seen.0.iter_mut().zip(parts).for_each(|(k, now)| *k = now.or(*k));
+        seen.1 = found;
+    }
+    found
 }
 
 /// A part of what's on the screen.
@@ -370,6 +393,7 @@ impl App {
             taken: false,
             watch: Instant::now(),
             saw: [None; 2],
+            edges: [UNSEEN; 2],
             looks: 0,
             there: Vec::new(),
             known: HashMap::new(),
@@ -594,6 +618,7 @@ impl App {
         if below != desk.below {
             let was_there = desk.there.contains(&below);
             (desk.below, desk.taken, desk.saw, desk.looks) = (below, false, [None; 2], 0);
+            desk.edges = [UNSEEN; 2];
             desk.ready = now + arrival(was_there, windows_slide());
             if below == 0 {
                 fill(None, None);
@@ -612,7 +637,8 @@ impl App {
             let _ = GetWindowRect(desk.sheet.hwnd, &mut bar);
             let (window, dock) = (HWND(below as *mut _), desk.dock.bar);
             // With too much over it to tell, what it was stays.
-            let sees = [colours_along(window, bar, bar.bottom + 2, desk.tone.colours()), colours_along(window, dock, dock.top - 3, desk.dock.tone.colours())];
+            let [above, under] = &mut desk.edges;
+            let sees = [colours_along(window, bar, bar.bottom + 2, desk.tone.colours(), above), colours_along(window, dock, dock.top - 3, desk.dock.tone.colours(), under)];
             if desk.looks == 0 {
                 // It has landed: as it was when last seen, until these looks say otherwise.
                 if let Some([top, bottom]) = desk.known.get(&below) {

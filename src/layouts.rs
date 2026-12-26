@@ -292,4 +292,4 @@ impl App {
 
 #[cfg(test)]
 #[path = "tests/layouts.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -324,4 +324,4 @@ fn undo(exe: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 #[path = "tests/update.rs"]
-mod tests;
+pub(crate) mod tests;
