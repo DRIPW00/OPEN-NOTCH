@@ -88,9 +88,10 @@ impl App {
         self.fancy() && self.prefs.edge == Edge::Bottom && self.prefs.has(Part::Dock) && self.desk.is_some()
     }
 
-    /// ...and they are: there is a dock.
+    /// ...and they are: there is a dock. Over a full-screen film the notch comes out alone, unless the
+    /// dock is called there as well (`show_over`).
     pub(crate) fn on_dock(&self) -> bool {
-        self.joins() && self.desk.as_ref().is_some_and(|d| d.dock.there())
+        self.joins() && (!self.covered_whole() || self.over_full.is_some()) && self.desk.as_ref().is_some_and(|d| d.dock.there())
     }
 
     /// The notch's part of the dock, design px. It's as wide with a song as without: the apps beside

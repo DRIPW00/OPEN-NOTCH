@@ -406,6 +406,14 @@ impl App {
         (fx.base, fx.down) = (base, down);
     }
 
+    /// What follows on this page goes `by` px further down than it's laid out.
+    pub(crate) unsafe fn lower(&self, t: &ID2D1RenderTarget, by: f32) {
+        let mut fx = self.fx.borrow_mut();
+        fx.base = Matrix3x2::translation(0.0, by) * fx.base;
+        fx.down += by;
+        t.SetTransform(&fx.base);
+    }
+
     /// Draw what follows as item `i` of the page's entrance: it rises into place a moment
     /// after item i - 1. (Hit boxes stay at their final places.) Returns how far in it is.
     pub(crate) unsafe fn stagger(&self, t: &ID2D1RenderTarget, i: usize) -> f32 {

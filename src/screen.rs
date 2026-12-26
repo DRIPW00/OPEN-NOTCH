@@ -113,11 +113,17 @@ impl App {
     /// Start opens over a full-screen app: the notch, the bar and the dock come with it, as
     /// Windows' taskbar does. Over a game Start comes alone.
     pub(crate) unsafe fn show_over(&mut self) {
+        self.over_full = Some(true); // before the notch is placed: on the dock it's elsewhere
+        let was = self.peeking;
         self.peek(true);
         if !self.peeking {
+            self.over_full = None;
             return;
         }
-        self.over_full = Some(true);
+        if was {
+            let _ = self.resize_surface();
+            self.position_window();
+        }
         // The whole notch, not its thin line.
         self.covered = false;
         self.set_bar_mode(false);

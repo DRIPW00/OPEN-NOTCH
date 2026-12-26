@@ -301,13 +301,14 @@ impl App {
     pub(crate) fn corner_radius(&self) -> f32 {
         let s = self.dpi_scale;
         let (w, h, _) = self.shape_now(); // along, depth
-        let most = if self.staged() { head::ROUND } else { MAX_CORNER };
+        let most = if self.fancy() { head::ROUND } else { MAX_CORNER };
         if self.pill() {
             return (most * s).min(h / 2.0).min(w / 2.0);
         }
         let shoulder = (self.shoulder() * s).min(h / 2.0);
         // Rounder the further it's out: in the new look by its size alone, whatever is in it.
-        let t = if self.staged() { (h / s - CLOSED.1) / (most * 2.0 - CLOSED.1) } else { self.openness() }.clamp(0.0, 1.0);
+        let closed = if self.tall() { SIDE_CLOSED.0 } else { CLOSED.1 };
+        let t = if self.fancy() { (h / s - closed) / (most * 2.0 - closed) } else { self.openness() }.clamp(0.0, 1.0);
         ((MIN_CORNER + (most - MIN_CORNER) * t) * s).min((h - shoulder).max(0.0)).min(w / 2.0)
     }
 

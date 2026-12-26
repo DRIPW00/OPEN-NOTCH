@@ -960,8 +960,8 @@ impl App {
         let on_notch = self.pointer_over_notch();
         let menu = self.menu.as_ref().filter(|m| !m.closing()).map(|m| m.kind);
         let mut moves = false;
-        // The open card stands on it.
-        let notch = self.on_dock() && (self.hovered || self.card_out || self.raised());
+        // The open card stands on it, and the volume is shown in it.
+        let notch = self.on_dock() && (self.hovered || self.card_out || self.hud.is_some() || self.raised());
         if self.prefs.bar_hides && self.prefs.has(Part::Bar) {
             let open = self.hovered;
             let Some(desk) = &mut self.desk else { return };

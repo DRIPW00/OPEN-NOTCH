@@ -5,6 +5,7 @@
 ### New
 - **OpenNotch tells you when there's a new version**: a dot on the gear, and a line in Settings > About. It looks each time it starts, and never installs anything by itself. Settings > About > Look for updates switches it off.
 - **Dock and notch in one piece** (new look, with the notch on the bottom edge and the dock on). The notch is the dock's right end: your apps on the left, the clock or the song on the right, one shape in the middle of the screen. The open card, a new song and a notification you point at come up out of that end, and the apps stay where they are. A dock that hides takes the notch with it.
+- **A new layout for the left and right edges** (new look). The tabs are a column beside the screen's edge that stays where it is, and every page is as wide as the next, with everything on it upright: a large cover on Music, the clock over the week on Home, all of Controls' buttons, your drives and screen time on System. The closed notch shows the time under the cover, where the song's title ran down sideways.
 - **Your own dock size** (Settings > Dock and Start): Height and Length. The icons share the room there is, so they get larger in a taller dock and smaller when there are many. Maximised windows end where the dock begins.
 
 ### Changed
@@ -12,6 +13,7 @@
 
 ### Fixed
 - **Dropdowns, notifications and Settings flickered with Acrylic.** For a moment as they opened, a window that was covered, or nothing at all, showed through them. What's behind is now only looked at again when it has changed, and the new picture is there before the old one goes.
+- **The notch on a side edge flickered as you went from tab to tab**, Home most of all: for a moment a page was drawn in another layout, or faded out.
 - **Settings showed the wrong window behind it** (WhatsApp, say) as it opened from behind other maximised windows.
 - **No dock with Windows' "Automatically hide the taskbar" on.** The dock takes its place now and hides itself instead; Windows' own setting is put back when the dock or OpenNotch goes.
 - An old setup file called it "Update" when it would have brought an older version back. It says "Go back to" then.

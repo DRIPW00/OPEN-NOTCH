@@ -7,7 +7,6 @@ use look::kept;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
 
 pub(crate) const TIMER_TIMER: usize = 16;
-pub(crate) const SIDE_TIMER_H: f32 = 268.0;
 /// The closed notch is this much wider while it runs.
 const CHIP_W: f32 = 56.0;
 /// ...and with hours on it, this much more.
@@ -399,7 +398,7 @@ impl App {
             button(0, rect(at(x), y(top), at(x + w), y(top + h)), "+1 min", Action::TimerMore);
             button(1, rect(at(x + w + gap), y(top), at(x + 2.0 * w + gap), y(top + h)), "Stop", Action::TimerStop);
         } else {
-            let (cols, w, h, gap) = if side { (3, 56.0, 34.0, 8.0) } else { (6, 38.0, 38.0, 6.0) };
+            let (cols, w, h, gap) = if side { (3, (w_box - 16.0) / 3.0, 34.0, 8.0) } else { (6, 38.0, 38.0, 6.0) };
             let from = if side { (0.0, 158.0) } else { (w_box - 6.0 * w - 5.0 * gap, 35.0) };
             for (i, minutes) in CHOICES.into_iter().enumerate() {
                 let (x, top) = (from.0 + (i % cols) as f32 * (w + gap), from.1 + (i / cols) as f32 * (h + gap));

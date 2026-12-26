@@ -29,7 +29,7 @@ impl App {
 
         // ---- Tiles: side by side, or stacked on the narrow side card.
         let side = self.prefs.edge.sideways();
-        let (gap, round, listed) = if self.staged() { (head::GAP, head::TILE, head::TILE) } else { (12.0, 18.0, 14.0) };
+        let (gap, round, listed) = if self.fancy() { (head::GAP, head::TILE, head::TILE) } else { (12.0, 18.0, 14.0) };
         let tile_w = if side { w_box } else { (w_box - gap) / 2.0 };
         let wifi_on = self.radio_state.wifi.unwrap_or(self.wifi_state.available);
         let bt_on = self.radio_state.bluetooth.unwrap_or(self.bt_state.available);
@@ -71,7 +71,7 @@ impl App {
             let text_right = x + tile_w - if switchable { 60.0 } else { 30.0 };
             self.gfx.text(t, title, &self.gfx.fonts.pill, rect(at(x + 56.0), y(mid - 18.0), at(text_right), y(mid)), brush);
             set(0x98989F, 1.0);
-            let sub_right = if side { x + tile_w - 12.0 } else { text_right }; // runs under the switch
+            let sub_right = if side && !self.fancy() { x + tile_w - 12.0 } else { text_right }; // runs under the switch
             self.gfx.text(t, &sub, &self.gfx.fonts.bubble_text, rect(at(x + 56.0), y(mid), at(sub_right), y(mid + 17.0)), brush);
             // On/off switch at the tile's right (its own click target, checked first).
             if switchable {

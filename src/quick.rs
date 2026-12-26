@@ -8,8 +8,6 @@ use windows::Win32::System::Registry::*;
 
 /// The row's height on the card, and the app list's rows.
 pub(crate) const QUICK_H: f32 = 42.0;
-/// With their numbers in them, each row of sliders takes this much less.
-pub(crate) const SLIDER_LESS: f32 = 18.0;
 const APP_ROW: f32 = 34.0;
 pub(crate) const MAX_APPS: usize = 5;
 const THEME: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
@@ -83,9 +81,9 @@ impl App {
         QUICK_H * self.quick_rows() as f32 - 12.0 + list
     }
 
-    /// All but one row give way to an open list, and on the narrow side card.
+    /// All but one row give way to an open list.
     fn quick_rows(&self) -> usize {
-        if self.app_rows().is_some() || self.layouts_open || self.prefs.edge.sideways() { 1 } else { self.quick_items().len().div_ceil(4) }
+        if self.app_rows().is_some() || self.layouts_open { 1 } else { self.quick_items().len().div_ceil(4) }
     }
 
     pub(crate) fn switch_mic(&mut self) {

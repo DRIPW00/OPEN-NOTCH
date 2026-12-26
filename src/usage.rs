@@ -416,14 +416,15 @@ impl App {
         let mid = TILE_H / 2.0;
         set(COLOUR, 1.0);
         self.gfx.icon(t, Icon::Clock, at(26.0), y(mid), 18.0 * s, brush);
+        let end = w_box - if on { 122.0 } else { 94.0 };
         let words = |one: &str, two: &str| {
             set(0xFFFFFF, 1.0);
-            self.gfx.text(t, one, &fonts.pill, rect(at(48.0), y(mid - 18.0), at(w_box - 130.0), y(mid)), brush);
+            self.gfx.text(t, one, &fonts.pill, rect(at(48.0), y(mid - 18.0), at(end), y(mid)), brush);
             set(0x98989F, 1.0);
-            self.gfx.text(t, two, &fonts.time, rect(at(48.0), y(mid), at(w_box - 130.0), y(mid + 16.0)), brush);
+            self.gfx.text(t, two, &fonts.time, rect(at(48.0), y(mid), at(end), y(mid + 16.0)), brush);
         };
         if !on {
-            words("Screen time", "See how long your apps are open. It stays on this PC.");
+            words("Screen time", if self.tall() { "Stays on this PC" } else { "See how long your apps are open. It stays on this PC." });
             let r = rect(at(w_box - 88.0), y(mid - 14.0), at(w_box - 12.0), y(mid + 14.0));
             set(0xFFFFFF, 0.14 + 0.1 * self.hot(&action));
             round(r, 14.0);
@@ -433,7 +434,8 @@ impl App {
             return hits;
         }
         let day = today();
-        words(&format!("{} today", long(self.usage.total(day))), "Screen time");
+        let spent = long(self.usage.total(day));
+        if self.tall() { words(&spent, "Today") } else { words(&format!("{spent} today"), "Screen time") }
         // The last seven days, today's lit.
         let week: Vec<f32> = (0..7).map(|i| self.usage.total(day - 6 + i)).collect();
         let most = week.iter().copied().fold(3600.0, f32::max);

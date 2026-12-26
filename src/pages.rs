@@ -33,7 +33,7 @@ impl App {
 
         // ---- Sliders: side by side, or stacked on the narrow side card.
         let side = self.prefs.edge.sideways();
-        let gap = if self.staged() { head::GAP } else { 16.0 };
+        let gap = if self.fancy() { head::GAP } else { 16.0 };
         let pill_w = if side { w_box } else { (w_box - gap) / 2.0 };
         let (top, bottom) = (14.0, 58.0);
         self.stagger(t, 0);
@@ -47,7 +47,7 @@ impl App {
         set(0x98989F, if new { 0.0 } else { 1.0 });
         self.gfx.text(t, &vol_text, &self.gfx.fonts.time, rect(at(8.0), y(61.0), at(pill_w), y(76.0)), brush);
 
-        let less = if self.staged() { 28.0 - head::GAP } else if new { quick::SLIDER_LESS } else { 0.0 };
+        let less = if new { 28.0 - head::GAP } else { 0.0 };
         let (bx, bdy) = if side { (0.0, 72.0 - less) } else { (pill_w + gap, 0.0) }; // second slider
         let bri = rect(at(bx), y(top + bdy), at(w_box), y(bottom + bdy));
         let bri_text = rect(at(bx + 8.0), y(61.0 + bdy), at(w_box), y(76.0 + bdy));
@@ -206,7 +206,7 @@ impl App {
         let count = if self.in_settings { 0 } else { count };
         // Pages slide sideways, or up and down along a side edge.
         let extent = if self.side_strip() {
-            pages.iter().map(|p| self.strip_h(*p)).fold(self.layout.1, f32::max) * s
+            pages.iter().map(|p| strip::strip_height(*p)).fold(self.layout.1, f32::max) * s
         } else if side {
             self.layout.1 * s
         } else {
@@ -237,8 +237,8 @@ impl App {
             let page_hits = if self.side_strip() {
                 self.draw_strip_page(*page, t, brush, alpha)
             } else { match page {
-                Page::Home if self.staged() => self.draw_home_new(t, brush, alpha),
-                Page::Music if self.staged() => self.draw_music_new(t, brush, alpha),
+                Page::Home if self.fancy() => self.draw_home_new(t, brush, alpha),
+                Page::Music if self.fancy() => self.draw_music_new(t, brush, alpha),
                 Page::Home => self.draw_idle_open(t, brush, alpha),
                 Page::Music => self.draw_music(t, brush, alpha),
                 Page::Shelf => self.draw_shelf(t, brush, alpha),
@@ -264,7 +264,7 @@ impl App {
         self.set_leaving(false);
         t.SetTransform(&self.view);
         self.set_base(self.view, 0.0);
-        if self.staged() && !self.in_settings {
+        if self.fancy() && !self.in_settings {
             self.draw_head(t, brush, alpha, &pages, &mut hits);
             hits.extend(self.draw_pop_open(t, brush, alpha));
             if alpha > 0.9 && self.hovered {
@@ -308,9 +308,6 @@ impl App {
             let hot = self.hot(&gear);
             self.brush.SetColor(&rgb(look::mix(0x636366, 0xFFFFFF, hot), 1.0));
             self.brush.SetOpacity(alpha * home_near);
-            if self.fancy() {
-                t.SetTransform(&(Matrix3x2::rotation_around(90.0 * hot, Vector2 { X: gx, Y: gy }) * self.view));
-            }
             self.gfx.icon(t, Icon::Gear, gx, gy, 13.0 * s, brush);
             t.SetTransform(&self.view);
             if self.update_waits() {
@@ -726,8 +723,8 @@ impl App {
             ("GPU", GPU_PURPLE, sys.gpu, if sys.gpu_name.is_empty() { "Graphics".to_string() } else { sys.gpu_name.clone() }),
             (&ssd, SSD_CYAN, ssd_used, if sys.disk_total > 0 { format!("{:.0} GB free", gb(sys.disk_free)) } else { String::new() }),
         ];
-        // Four across, or one per row down the narrow side card: ring, then name and detail.
-        if self.prefs.edge.sideways() {
+        // Four across, or two in the tall card; one per row down Classic's: ring, then name and detail.
+        if self.prefs.edge.sideways() && !self.fancy() {
             let (r, width) = (20.0, 4.5);
             for (i, (label, colour, value, detail)) in columns.iter().enumerate() {
                 let mid = 42.0 + i as f32 * 56.0;
@@ -755,11 +752,12 @@ impl App {
             return Vec::new();
         }
         let tiles = self.fancy();
-        let (col_w, gap) = if tiles { ((w_box - 3.0 * head::GAP) / 4.0, head::GAP) } else { (w_box / 4.0, 0.0) };
+        let across = if self.tall() { 2 } else { 4 };
+        let (col_w, gap) = if tiles { ((w_box - (across - 1) as f32 * head::GAP) / across as f32, head::GAP) } else { (w_box / 4.0, 0.0) };
         let (r, width) = (25.0, 5.0);
         for (i, (label, colour, value, detail)) in columns.iter().enumerate() {
-            let x = (col_w + gap) * i as f32 + col_w / 2.0;
-            let y = |v: f32| v * s;
+            let x = (col_w + gap) * (i % across) as f32 + col_w / 2.0;
+            let y = |v: f32| (v + (i / across) as f32 * (108.0 + head::GAP)) * s;
             self.stagger(t, i);
             let value = &value.map(|v| self.fx_fill(look::fx_id(("sys", i)), v));
             let all = rect(at(x - col_w / 2.0), y(8.0), at(x + col_w / 2.0), y(116.0));
@@ -767,7 +765,7 @@ impl App {
             if tiles {
                 self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
                 self.brush.SetOpacity((0.06 + 0.05 * hot) * alpha);
-                t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: all, radiusX: y(head::TILE), radiusY: y(head::TILE) }, brush);
+                t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: all, radiusX: head::TILE * s, radiusY: head::TILE * s }, brush);
             }
             let (r, width) = (r + 3.0 * hot, width + 2.0 * hot);
             self.brush.SetOpacity(alpha);
@@ -788,8 +786,9 @@ impl App {
         if !tiles {
             return Vec::new();
         }
-        self.draw_drives(t, brush, 116.0 + head::GAP, alpha);
-        self.draw_usage(t, brush, 116.0 + head::GAP + self.drives_h(), alpha)
+        let below = (108.0 + head::GAP) * (4 / across) as f32 + 8.0;
+        self.draw_drives(t, brush, below, alpha);
+        self.draw_usage(t, brush, below + self.drives_h(), alpha)
     }
 
     /// The drives beside the one Windows is on, as many as there's room for. Classic has only that one.
@@ -835,15 +834,16 @@ impl App {
             set(SSD_CYAN, 1.0);
             self.gfx.text(t, &format!("{}:", d.letter), &fonts.pill, rect(at(17.0), y(row), at(46.0), y(row + DRIVE_H)), brush);
             set(0xFFFFFF, 1.0);
-            self.gfx.text(t, &d.name, &fonts.bubble_text, rect(at(48.0), y(row), at(200.0), y(row + DRIVE_H)), brush);
-            let (x0, x1) = (210.0, w_box - 104.0);
+            // The bar's between the two, or in the tall card under them.
+            let (name_end, x0, x1, bar, thick) = if self.tall() { (w_box - 92.0, 48.0, w_box - 14.0, row + DRIVE_H - 3.0, 1.5) } else { (200.0, 210.0, w_box - 104.0, mid, 3.0) };
+            self.gfx.text(t, &d.name, &fonts.bubble_text, rect(at(48.0), y(row), at(name_end), y(row + DRIVE_H)), brush);
             set(0xFFFFFF, 0.1);
-            round(rect(at(x0), y(mid - 3.0), at(x1), y(mid + 3.0)), 3.0);
+            round(rect(at(x0), y(bar - thick), at(x1), y(bar + thick)), thick);
             let used = self.fx_val(look::fx_id(("drive", d.letter)), d.used(), 0.0).clamp(0.02, 1.0);
             set(SSD_CYAN, 1.0);
-            round(rect(at(x0), y(mid - 3.0), at(x0 + (x1 - x0) * used), y(mid + 3.0)), 3.0);
+            round(rect(at(x0), y(bar - thick), at(x0 + (x1 - x0) * used), y(bar + thick)), thick);
             set(0x98989F, 1.0);
-            self.gfx.text(t, &format!("{} free", stats::room(d.free)), &fonts.time_right, rect(at(x1), y(row), at(w_box - 14.0), y(row + DRIVE_H)), brush);
+            self.gfx.text(t, &format!("{} free", stats::room(d.free)), &fonts.time_right, rect(at(w_box - 104.0), y(row), at(w_box - 14.0), y(row + DRIVE_H)), brush);
         }
     }
 

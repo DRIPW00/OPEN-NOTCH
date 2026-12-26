@@ -71,6 +71,8 @@ impl App {
     pub(crate) fn card_w(&self) -> f32 {
         if self.side_strip() {
             strip::STRIP_W
+        } else if self.tall() {
+            self.tall_w()
         } else if self.prefs.edge.sideways() {
             self.side_card_w()
         } else if self.staged() {
@@ -90,6 +92,8 @@ impl App {
     pub(crate) fn w_box(&self) -> f32 {
         if self.side_strip() {
             strip::STRIP_W - 16.0
+        } else if self.tall() {
+            head::TALL_W
         } else if self.prefs.edge.sideways() {
             self.side_card_w() - 2.0 * SIDE_PAD
         } else {
@@ -173,22 +177,22 @@ impl App {
             return (self.card_w(), self.settings_height());
         }
         if self.side_strip() {
-            return (strip::STRIP_W, self.strip_h(self.page_kind()));
+            return (strip::STRIP_W, strip::strip_height(self.page_kind()));
+        }
+        if self.tall() {
+            return (self.tall_w(), self.tall_h(self.page_kind()));
         }
         if self.prefs.edge.sideways() {
             let h = match self.page_kind() {
                 Page::Home => SIDE_HOME_H + self.cal_h(),
                 Page::Music => SIDE_MUSIC_H + self.lyrics_h(),
                 Page::Shelf => SIDE_SHELF_H,
-                Page::Controls => SIDE_CONTROLS_H - if self.fancy() { 2.0 * quick::SLIDER_LESS } else { 0.0 } + self.quick_h() + self.device_list_height().map_or(0.0, |h| h + 8.0),
+                Page::Controls => SIDE_CONTROLS_H + self.device_list_height().map_or(0.0, |h| h + 8.0),
                 Page::Network => SIDE_NET_H + self.net_list_height().map_or(0.0, |h| h + 8.0),
                 Page::System => SIDE_SYSTEM_H,
-                Page::Claude if self.ai_together() => self.ai_h() + head::PAD + 32.0,
                 Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity => CLAUDE_H,
                 Page::Clipboard => self.clip_page_h(),
-                Page::Timer => timer::SIDE_TIMER_H,
-                Page::Todo => self.todo_h() + head::PAD + 32.0,
-                Page::Notes => self.notes_h() + head::PAD + 32.0,
+                Page::Timer | Page::Todo | Page::Notes => SIDE_HOME_H, // the new look's only
             };
             return (self.side_card_w(), h);
         }
@@ -306,6 +310,8 @@ impl App {
             // The pill grows out from the side and along it: open once both are (nearly)
             // there. An axis that hardly changes counts as there already.
             let open = self.open_size();
+            // By what every page has, or going to a taller one would fade it all for a moment.
+            let open = if self.tall() { (open.0, self.column_h()) } else { open };
             let progress = |now: f32, from: f32, to: f32| if (to - from).abs() < 12.0 { 1.0 } else { (now - from) / (to - from) };
             return progress(self.width.value, closed.0, open.0).min(progress(self.height.value, closed.1, open.1));
         }
@@ -321,8 +327,8 @@ impl App {
             Edge::Top => Matrix3x2::translation(dx, dy + float),
             Edge::Bottom if self.on_dock() => Matrix3x2::translation(dx + self.slide(), dy - self.shape_on_dock().2),
             Edge::Bottom => Matrix3x2::translation(dx, dy - float),
-            Edge::Left => Matrix3x2::translation(dx + float, dy),
-            Edge::Right => Matrix3x2::translation(dx - float, dy),
+            Edge::Left => Matrix3x2::translation(dx + float + (self.aside() * s).round(), dy),
+            Edge::Right => Matrix3x2::translation(dx - float + (self.aside() * s).round(), dy),
         }
     }
 

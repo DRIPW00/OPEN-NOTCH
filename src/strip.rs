@@ -1,6 +1,7 @@
-//! The open notch on a left or right edge: a strip down the edge, one column of round items
+//! Classic's open notch on a left or right edge: a strip down the edge, one column of round items
 //! (rings with an icon or label inside, the value under it). Settings and the device / Wi-Fi
-//! lists need room, so for those the strip widens into the tall side card (pages.rs).
+//! lists need room, so for those the strip widens into the tall side card (pages.rs). The new look
+//! has a card of its own there (head.rs).
 
 use super::*;
 use crate::pages::ring_offset;
@@ -14,10 +15,6 @@ const STRIP_BOTTOM: f32 = 44.0;
 const RING_R: f32 = 24.0;
 const RING_W: f32 = 5.0;
 const BUTTON_R: f32 = 19.0;
-/// One of the other drives on System: its letter and what's free, and how full it is below.
-const DRIVE_H: f32 = 30.0;
-/// Extra height on Controls for the new look's quick toggles.
-pub(crate) const QUICK_ROWS: f32 = 54.0;
 /// Entrance (look.rs): things this far apart down the strip come in one after the other.
 const ITEM_PX: f32 = 58.0;
 
@@ -34,15 +31,6 @@ pub(crate) fn strip_height(page: Page) -> f32 {
 }
 
 impl App {
-    /// A page's column on the strip in the current look.
-    pub(crate) fn strip_h(&self, page: Page) -> f32 {
-        strip_height(page) + match page {
-            Page::Controls if self.fancy() => QUICK_ROWS,
-            Page::System if !self.drives().is_empty() => self.drives().len() as f32 * DRIVE_H + 6.0,
-            _ => 0.0,
-        }
-    }
-
     /// Curve where the notch meets its edge: bigger on a side edge, so the strip flows out of it.
     pub(crate) fn shoulder(&self) -> f32 {
         if self.pill() { 0.0 } else if self.prefs.edge.sideways() { SIDE_SHOULDER } else { SHOULDER }
@@ -51,6 +39,7 @@ impl App {
     /// Is the open notch the strip right now (a side edge, nothing that needs room)?
     pub(crate) fn side_strip(&self) -> bool {
         self.prefs.edge.sideways()
+            && !self.fancy() // the new look has one layout for all of them (head.rs)
             && !self.in_settings
             && match self.page_kind() {
                 Page::Home => self.cal.is_none(), // the month needs the wider side card
@@ -326,22 +315,6 @@ impl App {
         self.brush.SetOpacity(alpha);
         self.brush.SetColor(&rgb(0x98989F, 1.0));
         self.strip_text(t, brush, &input, &self.gfx.fonts.caption, 516.0, 529.0);
-        if self.fancy() {
-            // The quick toggles, two by two (the app list opens in the side card).
-            for (i, (action, icon, _, on)) in self.quick_items().into_iter().take(4).enumerate() {
-                self.stagger(t, 9 + i / 2);
-                let (x, y) = (cx + if i % 2 == 0 { -17.0 } else { 17.0 } * s, (551.0 + (i / 2) as f32 * 31.0) * s);
-                let r = 13.5 * s * self.give(&action);
-                let lit = self.fx_lit(look::kept(("strip-quick", i)), on);
-                self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
-                self.brush.SetOpacity(alpha * (0.1 + 0.08 * self.hot(&action) + 0.8 * lit));
-                t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: r, radiusY: r }, brush);
-                self.brush.SetOpacity(alpha);
-                self.brush.SetColor(&rgb(look::on_white(lit), 1.0));
-                self.gfx.icon(t, icon, x, y, 13.0 * s, brush);
-                hits.push((rect(x - 15.0 * s, y - 15.0 * s, x + 15.0 * s, y + 15.0 * s), action));
-            }
-        }
         hits
     }
 
@@ -477,22 +450,6 @@ impl App {
             self.strip_ring(t, brush, cy, value, colour, Err(label), &under, alpha);
             self.brush.SetColor(&rgb(0x98989F, 1.0));
             self.strip_text(t, brush, &detail, &self.gfx.fonts.caption, cy + RING_R + 25.0, cy + RING_R + 38.0);
-        }
-        let (s, cx, half) = (self.dpi_scale, self.px_w as f32 / 2.0, STRIP_W / 2.0 - 12.0);
-        for (i, d) in self.drives().iter().enumerate() {
-            let top = 352.0 + RING_R + 48.0 + i as f32 * DRIVE_H;
-            self.stagger(t, 7 + i);
-            let line = rect(cx - half * s, top * s, cx + half * s, (top + 14.0) * s);
-            let bar = |to: f32| t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - half * s, (top + 17.0) * s, cx + (to * 2.0 - 1.0) * half * s, (top + 21.0) * s), radiusX: 2.0 * s, radiusY: 2.0 * s }, brush);
-            self.brush.SetOpacity(alpha);
-            self.brush.SetColor(&rgb(SSD_CYAN, 1.0));
-            self.gfx.text(t, &format!("{}:", d.letter), &self.gfx.fonts.time, line, brush);
-            self.brush.SetColor(&rgb(0x98989F, 1.0));
-            self.gfx.text(t, &stats::room(d.free), &self.gfx.fonts.time_right, line, brush);
-            self.brush.SetColor(&rgb(0x2C2C2E, 1.0));
-            bar(1.0);
-            self.brush.SetColor(&rgb(SSD_CYAN, 1.0));
-            bar(self.fx_val(look::fx_id(("drive", d.letter)), d.used(), 0.0).clamp(0.04, 1.0));
         }
         Vec::new()
     }

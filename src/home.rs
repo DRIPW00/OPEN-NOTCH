@@ -169,8 +169,8 @@ impl App {
         self.draw_privacy_dots_centred(t, brush, cx, ring_cy - 24.0 * s, alpha);
     }
 
-    /// Closed on a left/right edge while music plays: album art on top, the song's title
-    /// running down the pill, camera/mic dots, the waveform at the bottom.
+    /// Closed on a left/right edge while music plays: album art on top, the time, camera/mic dots,
+    /// the waveform at the bottom. Classic has the song's title there, running down the pill.
     pub(crate) unsafe fn draw_now_playing_closed_side(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
         let Some(session) = self.current() else { return };
         let s = self.dpi_scale;
@@ -183,7 +183,14 @@ impl App {
         // waveform when no camera/mic dots need the room).
         let dots = !self.privacy_colours().is_empty();
         let (top, bottom) = ((top + size + 6.0) * s, h - if dots { 50.0 } else { 36.0 } * s);
-        if bottom - top > 20.0 * s {
+        if self.fancy() {
+            let (mid, half) = ((top + bottom) / 2.0, 22.0 * s);
+            let (hours, minutes) = self.clock.short.split_once(':').unwrap_or((self.clock.short.as_str(), ""));
+            self.brush.SetOpacity(alpha * ((bottom - top) / (50.0 * s)).clamp(0.0, 1.0));
+            self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+            self.gfx.text(t, hours, &self.gfx.fonts.ring_big, rect(cx - half, mid - 23.0 * s, cx + half, mid + s), brush);
+            self.gfx.text(t, minutes, &self.gfx.fonts.ring_big, rect(cx - half, mid - s, cx + half, mid + 23.0 * s), brush);
+        } else if bottom - top > 20.0 * s {
             let mid = (top + bottom) / 2.0;
             let half = (bottom - top) / 2.0;
             let mut outer = Matrix3x2::identity();
