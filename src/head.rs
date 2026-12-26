@@ -185,6 +185,9 @@ impl App {
         button(if self.pinned { Icon::PinSolid } else { Icon::Pin }, Action::Pin, self.pinned, 0.0);
         if !self.gear_in_bar() {
             button(Icon::Gear, Action::OpenSettings, false, 90.0);
+            if self.update_waits() {
+                self.draw_dot(t, brush, (at(x + TAB + 5.5), mid - 5.5 * s), 1.0);
+            }
         }
         for (i, (colour, icon, flag)) in self.privacy_colours().into_iter().rev().enumerate() {
             let action = Action::Privacy(flag);

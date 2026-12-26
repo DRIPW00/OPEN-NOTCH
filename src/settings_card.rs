@@ -13,8 +13,13 @@ impl App {
             TAB_GENERAL => SETTINGS_CONTENT + (self.general_rows().len() + 2) as f32 * SETTINGS_ROW + extra(2.0) + 8.0,
             TAB_MOTION => SETTINGS_CONTENT + 6.0 * SETTINGS_ROW + extra(5.0) + 8.0,
             TAB_PAGES => SETTINGS_TOP + (self.card_pages().len() + 1) as f32 * SETTINGS_ROW + 8.0,
-            _ => SETTINGS_CONTENT + if self.prefs.edge.sideways() { 184.0 } else { 104.0 },
+            _ => SETTINGS_CONTENT + self.about_h() + SETTINGS_ROW,
         }
+    }
+
+    /// The About tab, down to the switch at its end.
+    fn about_h(&self) -> f32 {
+        if self.prefs.edge.sideways() { 184.0 } else { 104.0 }
     }
 
     /// The pages it lists, in your order: those only the new look has aren't among them.
@@ -219,6 +224,10 @@ impl App {
                     self.gfx.text(t, label, &self.gfx.fonts.ring_value, r, brush);
                     hits.push((r, action));
                 }
+                let (top, action) = (top + self.about_h() - 8.0, Action::Part(Part::Updates));
+                self.draw_setting_row(t, brush, top, "Look for updates", if side { "Each time it starts" } else { "Asks GitHub each time OpenNotch starts" }, hovered(&action), alpha, ox, w_box);
+                self.draw_switch(t, brush, w_box - 48.0, top + (SETTINGS_ROW - 4.0) / 2.0, self.prefs.has(Part::Updates), alpha, ox);
+                hits.push((rect(ox, top * s, ox + w_box * s, (top + SETTINGS_ROW - 4.0) * s), action));
                 return hits;
             }
         }

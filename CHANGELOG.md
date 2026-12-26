@@ -2,7 +2,20 @@
 
 ## Unreleased
 
+### New
+- **OpenNotch tells you when there's a new version**: a dot on the gear, and a line in Settings > About. It looks each time it starts, and never installs anything by itself. Settings > About > Look for updates switches it off.
+
+### Changed
+- **Setup installs the newest version**, also from an old setup file: it asks GitHub as it opens. Without internet it installs its own, and says so.
+
 ### Fixed
+- **Dropdowns, notifications and Settings flickered with Acrylic.** For a moment as they opened, a window that was covered, or nothing at all, showed through them. What's behind is now only looked at again when it has changed, and the new picture is there before the old one goes.
+- **Settings showed the wrong window behind it** (WhatsApp, say) as it opened from behind other maximised windows.
+- **No dock with Windows' "Automatically hide the taskbar" on.** The dock takes its place now and hides itself instead; Windows' own setting is put back when the dock or OpenNotch goes.
+- An old setup file called it "Update" when it would have brought an older version back. It says "Go back to" then.
+- If a new version can't start after an update, the one before comes back and says so in Settings > About. Until now OpenNotch was just gone.
+- If setup can't install, the OpenNotch that was running runs again.
+- Setup no longer leaves an old copy of itself (3 MB) behind.
 - **Some apps had no icon in the dock, and a left click on them opened Windows' right-click menu** (Riot Client, for one). OpenNotch asks Windows itself now which app a window belongs to, where it went by names before, so any app on the taskbar has its icon and can be clicked. A left click never opens a menu any more.
 
 ## R2.0

@@ -332,7 +332,7 @@ impl App {
             Tab::Dock => {
                 let mut rows: Vec<Row> = [Part::Dock, Part::Start, Part::Previews, Part::Strips].into_iter().filter_map(part).collect();
                 rows.splice(1..1, [
-                    switch("Hide the dock", "It comes out when the pointer reaches the bottom edge", p.dock_hides, Action::DockHides),
+                    switch("Hide the dock", if p.their_hiding == dock::Hides::Held { "Windows' taskbar hides too; that's off while the dock is here" } else { "It comes out when the pointer reaches the bottom edge" }, p.dock_hides, Action::DockHides),
                     switch("Show the whole window", "Rest on a window's picture to see the window itself", p.peeks, Action::Peeks),
                     switch("Middle click closes", "An app, or one window in its preview; Shift opens another", p.middle_closes, Action::MiddleCloses),
                 ]);
@@ -376,10 +376,12 @@ impl App {
             Tab::Keys => shortcuts::SHORTCUTS.iter().enumerate().map(|(i, (name, note))| switch(name, note, !p.keys_off.contains(&i), Action::Shortcut(i))).collect(),
             Tab::About => {
                 let (note, does) = update::words(&update::state());
-                vec![
+                let mut rows = vec![
                     Row { name: "OpenNotch for Windows".into(), note: format!("Version {ABOUT_VERSION} · Made by {ABOUT_AUTHOR}").into(), control: Control::Button(Some("Quit OpenNotch"), Action::Quit) },
                     Row { name: "Updates".into(), note: note.into(), control: Control::Button(does, Action::Update) },
-                ]
+                ];
+                rows.extend(parts(Place::About));
+                rows
             }
             Tab::Pages => Vec::new(),
         }
@@ -796,6 +798,7 @@ impl App {
             Part::Mirror if self.mirror.is_some() => self.toggle_mirror(),
             Part::Calendar => (self.cal, self.cal_day) = (None, None),
             Part::Bar | Part::Dock | Part::Start | Part::Strips => self.update_parts(),
+            Part::Updates if self.prefs.has(part) => update::seek(self.hwnd),
             _ => {}
         }
         self.update_ticker();

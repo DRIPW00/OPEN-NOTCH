@@ -173,7 +173,7 @@ pub(crate) fn run() -> Result<()> {
         // Crisp rendering on high-DPI screens, per monitor.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        update::tidy();
+        update::begin();
         setup::note_version();
 
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -315,12 +315,18 @@ pub(crate) fn run() -> Result<()> {
             app.update_weather();
             app.update_ai();
             app.update_usage();
+            if app.prefs.has(Part::Updates) {
+                update::seek(hwnd);
+            }
         });
 
         run_message_loop();
 
         helper::end_all(); // or a thread of ours might wait for an answer
-        with_app(|app| app.glass_works());
+        with_app(|app| {
+            app.glass_works();
+            app.mind_hiding(false);
+        });
         APP.with(|a| a.borrow_mut().take()); // drop resources before exit
         glass::end();
         dock::end_guard();
@@ -787,6 +793,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 }
                 with_app(|app| {
                     app.redraw();
+                    app.refresh_bar();
                     app.prefs_changed();
                 });
                 LRESULT(0)

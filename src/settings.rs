@@ -63,6 +63,8 @@ pub struct Prefs {
     /// The top bar, and the dock, come out only when the pointer reaches their edge.
     pub bar_hides: bool,
     pub dock_hides: bool,
+    /// Windows' own setting for that, which we may have switched off for the time being.
+    pub their_hiding: crate::dock::Hides,
     /// A Start button in the dock, left of the apps.
     pub dock_start: bool,
     /// The apps pinned in Start, by ID; until you change them, those on the taskbar.
@@ -196,14 +198,15 @@ pub enum Part {
     Mixer, Mic, Awake, Dark, Lock, ScreenOff, Shot, Desktop, GrabText, GrabColour, Mirror, Layouts,
     Bar, Dock, Start, Previews, Strips,
     Drives,
+    Updates,
 }
 
 /// Where in Settings a part is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Place { PopUps, Looks, Closed, Home, Controls, Desk, Extras }
+pub enum Place { PopUps, Looks, Closed, Home, Controls, Desk, Extras, About }
 
 /// (part, name in the file, where it is, label, note), as listed in Settings.
-pub const PARTS: [(Part, &str, Place, &str, &str); 34] = [
+pub const PARTS: [(Part, &str, Place, &str, &str); 35] = [
     (Part::Notes, "notes", Place::PopUps, "Notifications", "In the notch instead of Windows' own pop-ups"),
     (Part::Song, "song", Place::PopUps, "New song", "Its cover, title and artist as it starts; not in the top bar"),
     (Part::Brightness, "brightness", Place::PopUps, "Brightness", "The notch's slider as you change it"),
@@ -238,15 +241,16 @@ pub const PARTS: [(Part, &str, Place, &str, &str); 34] = [
     (Part::Previews, "previews", Place::Desk, "Live pictures", "Of an app's windows, when you point at it in the dock"),
     (Part::Strips, "strips", Place::Desk, "Window colours", "The bar and the dock take those of a maximised window"),
     (Part::Drives, "drives", Place::Extras, "All drives", "Your other drives and partitions on the System page, if you have any"),
+    (Part::Updates, "updates", Place::About, "Look for updates", "Asks GitHub each time OpenNotch starts. Nothing is installed by itself"),
 ];
 
 /// What the notch doesn't have already.
 const BAR_USUAL: [BarItem; 4] = [BarItem::App, BarItem::Tray, BarItem::Bell, BarItem::Power];
 
 impl Prefs {
-    /// Is that part on? Classic, the original, has all it had; the desktop is the same in both.
+    /// Is that part on? Classic, the original, has all it had; the desktop and updates are the same in both.
     pub fn has(&self, part: Part) -> bool {
-        !self.off.contains(&part) || self.classic && PARTS.iter().any(|p| p.0 == part && p.2 != Place::Desk)
+        !self.off.contains(&part) || self.classic && PARTS.iter().any(|p| p.0 == part && !matches!(p.2, Place::Desk | Place::About))
     }
 
     pub fn toggle_part(&mut self, part: Part) {
@@ -281,7 +285,7 @@ impl Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, clear: CLEAR, off: Vec::new(), redesigned: false, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, dock_start: false, pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, glass: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
+        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, clear: CLEAR, off: Vec::new(), redesigned: false, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, glass: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
     }
 }
 
@@ -485,6 +489,7 @@ impl Prefs {
                 "middle_closes" => prefs.middle_closes = v.trim() != "0",
                 "bar_hides" => prefs.bar_hides = v.trim() == "1",
                 "dock_hides" => prefs.dock_hides = v.trim() == "1",
+                "taskbar_hides" => prefs.their_hiding = match v.trim() { "on" => crate::dock::Hides::On, "held" => crate::dock::Hides::Held, _ => crate::dock::Hides::Off },
                 "dock_start" => prefs.dock_start = v.trim() == "1",
                 "mac" => prefs.redesigned = v.trim() == "1",
                 "bar" => prefs.bar = BAR_ITEMS.iter().filter(|b| v.split(',').any(|k| k.trim() == b.1)).map(|b| b.0).collect(),
@@ -587,7 +592,8 @@ impl Prefs {
         let off = PARTS.iter().filter(|p| self.off.contains(&p.0)).map(|p| p.1).collect::<Vec<_>>().join(",");
         let looks = format!("material={}\nshape={}\nclear={}\noff={off}\n", if self.material == 0 { "black" } else { "acrylic" }, if self.pill { "pill" } else { "notch" }, self.clear);
         let glass = if self.glass.is_empty() { String::new() } else { format!("glass={}\n", self.glass) };
-        text + &looks + &glass + &pins + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides"), (self.dock_start, "dock_start"), (self.weather, "weather"), (self.rates, "rates"), (self.screen_time, "screen_time")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
+        let theirs = match self.their_hiding { crate::dock::Hides::Off => "", crate::dock::Hides::On => "taskbar_hides=on\n", crate::dock::Hides::Held => "taskbar_hides=held\n" };
+        text + &looks + &glass + &pins + theirs + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides"), (self.dock_start, "dock_start"), (self.weather, "weather"), (self.rates, "rates"), (self.screen_time, "screen_time")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
     }
 
     /// Resting the pointer on the notch opens it (Hover or Both).

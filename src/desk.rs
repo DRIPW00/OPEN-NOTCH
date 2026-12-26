@@ -297,6 +297,9 @@ impl App {
         }
         (self.menu, self.menu_was) = (None, None);
         self.start = None;
+        if self.desk.is_some() {
+            self.mind_hiding(false);
+        }
         apps::leave(); // it fills the list of the desk that goes
         self.desk = if self.prefs.redesigned { self.new_desk().ok() } else { None };
         self.update_key_catcher();
@@ -401,6 +404,41 @@ impl App {
         self.show_bar(!self.covered_whole());
     }
 
+    /// There's a newer version, and you want to hear of it.
+    pub(crate) fn update_waits(&self) -> bool {
+        self.prefs.has(Part::Updates) && update::found()
+    }
+
+    /// Something new behind an icon; `k`: how far it has popped up.
+    pub(crate) unsafe fn draw_dot(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, (x, y): (f32, f32), k: f32) {
+        if k > 0.02 {
+            let r = 3.2 * k * self.dpi_scale;
+            self.brush.SetColor(&self.accent_now());
+            self.brush.SetOpacity(1.0);
+            t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: r, radiusY: r }, brush);
+        }
+    }
+
+    /// Windows' "Automatically hide the taskbar" gives way to our dock, which hides instead, and is
+    /// put back when that goes. `dock`: it's there.
+    pub(crate) unsafe fn mind_hiding(&mut self, dock: bool) {
+        let was = self.prefs.their_hiding;
+        let (switch, now) = dock::mind(dock, dock::hides_itself(), was);
+        if let (Some(on), Some(desk)) = (switch, &self.desk) {
+            desk.tray.aside(|| dock::set_hides(on));
+        }
+        if now == was {
+            return;
+        }
+        self.prefs.their_hiding = now;
+        self.prefs.dock_hides |= was == dock::Hides::Off && now == dock::Hides::Held;
+        self.prefs.save();
+        if dock {
+            self.update_hiding();
+            self.prefs_changed();
+        }
+    }
+
     /// Match the taskbar and the bar to whether they hide.
     pub(crate) unsafe fn update_hiding(&mut self) {
         let Some(desk) = &mut self.desk else { return };
@@ -431,6 +469,7 @@ impl App {
         if self.desk.is_none() {
             return;
         }
+        self.mind_hiding(self.prefs.has(Part::Dock));
         self.close_menu(false);
         self.close_start(false);
         self.update_key_catcher();
@@ -804,15 +843,13 @@ impl App {
                     BarItem::Tray => icon(Icon::ChevronDown, 13.0, 1.8 * desk.arrow.value),
                     BarItem::Bell => {
                         icon(Icon::Bell, 14.0, desk.ring.map_or(10.0 * on, swing));
-                        let dot = (desk.dot.value / 100.0).max(0.0);
-                        if dot > 0.02 {
-                            self.brush.SetColor(&self.accent_now());
-                            self.brush.SetOpacity(1.0);
-                            t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: (x0 + x1) / 2.0 + 5.5 * s, Y: mid - 5.5 * s }, radiusX: 3.2 * dot * s, radiusY: 3.2 * dot * s }, brush);
-                        }
+                        self.draw_dot(t, brush, ((x0 + x1) / 2.0 + 5.5 * s, mid - 5.5 * s), (desk.dot.value / 100.0).max(0.0));
                     }
                     BarItem::Power => icon(Icon::Power, 14.0, 0.0),
-                    BarItem::Settings => icon(Icon::Gear, 14.0, 60.0 * on),
+                    BarItem::Settings => {
+                        icon(Icon::Gear, 14.0, 60.0 * on);
+                        self.draw_dot(t, brush, ((x0 + x1) / 2.0 + 5.5 * s, mid - 5.5 * s), self.update_waits() as u8 as f32);
+                    }
                     BarItem::App => {
                         // The name before goes up and out, this one comes from below.
                         let k = (desk.name.value / 100.0).clamp(0.0, 1.0);

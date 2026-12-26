@@ -1,6 +1,7 @@
 //! Setup and removal. They're the app itself: called "OpenNotch-Setup.exe" it installs a copy for
-//! you alone (no administrator rights), and with `--uninstall` it takes that away again. Its
-//! window is the notch: it drops from the top of the screen, asks, and shrinks into the real one.
+//! you alone (no administrator rights), and with `--uninstall` it takes that away again. If there's
+//! a newer version by now, it gets that one, as an old setup file would bring an old version back.
+//! Its window is the notch: it drops from the top of the screen, asks, and shrinks into the real one.
 
 use super::*;
 use gfx::Gfx;
@@ -17,12 +18,16 @@ use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 const REMOVE: &str = "--uninstall";
 /// Its place on Windows' list of installed apps.
 const LISTED: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OpenNotch");
-/// The work is done: LPARAM = Box<Result<usize, &str>>, how many old copies wouldn't go.
+/// The work is done: LPARAM = Box<Finished>.
 const WM_DONE: u32 = WM_APP + 1;
 /// An earlier version is coming down: WPARAM per cent.
 const WM_LOADED: u32 = WM_APP + 2;
 /// The old copies on this PC: LPARAM = Box<Vec<Old>>.
 const WM_FOUND: u32 = WM_APP + 3;
+/// GitHub has said which version is the newest (`update::newest`).
+const WM_NEWEST: u32 = WM_APP + 4;
+/// Somebody who's quicker than that waits this long for it; then it's the version this file is.
+const ANSWERS: Duration = Duration::from_secs(5);
 
 const OPEN: (f32, f32) = (470.0, 264.0);
 /// Removing asks one thing less.
@@ -64,7 +69,7 @@ pub(crate) fn home() -> Option<PathBuf> {
 
 /// Setup itself, kept beside it: earlier versions can't remove themselves, and "Modify" in
 /// Windows' list opens it to choose another version.
-fn keeper(exe: &Path) -> PathBuf {
+pub(crate) fn keeper(exe: &Path) -> PathBuf {
     exe.with_file_name("OpenNotch-Setup.exe")
 }
 
@@ -84,6 +89,15 @@ unsafe fn hide_app() -> Vec<HWND> {
 /// The running notch. Up to 1.03 it was called Dynamic Island.
 pub(crate) unsafe fn notch_window() -> Option<HWND> {
     [w!("OpenNotchWindow"), w!("DynamicIslandWindow")].into_iter().find_map(|class| FindWindowW(class, PCWSTR::null()).ok())
+}
+
+/// Does this process have the notch on the screen?
+pub(crate) unsafe fn notch_of(pid: u32) -> bool {
+    let mut of = 0;
+    notch_window().is_some_and(|h| {
+        GetWindowThreadProcessId(h, Some(&mut of));
+        of == pid && IsWindowVisible(h).as_bool()
+    })
 }
 
 /// Close the notch that's running and wait for it to be gone; both, if an old one runs too.
@@ -108,29 +122,120 @@ unsafe fn close_app() -> std::result::Result<(), &'static str> {
     Ok(())
 }
 
-/// `old`: that version instead of this one.
-unsafe fn install(startup: bool, old: Option<update::Release>, tell: &dyn Fn(u32)) -> std::result::Result<(), &'static str> {
-    const CANT: &str = "Couldn't write to your apps folder";
-    let exe = home().ok_or(CANT)?;
+/// A version to install.
+#[derive(Clone, PartialEq, Debug)]
+enum Offer {
+    /// The one this file is.
+    This,
+    /// A newer one, from GitHub.
+    Newest(update::Release),
+    Earlier(update::Release),
+}
+
+/// Which one is chosen, `pick` steps back from the newest.
+fn offer(pick: usize, newest: Option<&update::Release>, earlier: &[update::Release]) -> Offer {
+    match (pick.checked_sub(newest.is_some() as usize), newest) {
+        (None, Some(newest)) => Offer::Newest(newest.clone()),
+        (Some(back), _) if back > 0 => earlier.get(back - 1).cloned().map_or(Offer::This, Offer::Earlier),
+        _ => Offer::This,
+    }
+}
+
+impl Offer {
+    fn version(&self) -> &str {
+        match self {
+            Offer::This => ABOUT_VERSION,
+            Offer::Newest(r) | Offer::Earlier(r) => &r.version,
+        }
+    }
+
+    /// What the button says. `there`: the version that's installed; Some(""): one that doesn't say.
+    fn button(&self, there: Option<&str>) -> String {
+        let (to, short) = (self.version(), short(self.version()));
+        match there {
+            None if *self == Offer::This => "Install".into(),
+            None => format!("Install {short}"),
+            Some(v) if update::newer(v, to) => format!("Go back to {short}"),
+            Some(v) if v == to => "Install again".into(),
+            Some(_) if *self == Offer::This => "Update".into(),
+            Some(_) => format!("Update to {short}"),
+        }
+    }
+
+    /// The line under "Version". `reached`: GitHub has said which is the newest.
+    fn note(&self, there: Option<&str>, reached: bool) -> &'static str {
+        match self {
+            Offer::Earlier(_) => "Newer settings won't be kept",
+            _ if there.is_some_and(|v| update::newer(v, self.version())) => "Older than the one you have",
+            Offer::Newest(_) => "The newest one, from GitHub",
+            Offer::This if !reached => "Couldn't look for a newer one",
+            Offer::This => "Or go back to an earlier one",
+        }
+    }
+}
+
+fn short(version: &str) -> &str {
+    version.trim_start_matches("V-R")
+}
+
+fn found_newer(answer: Option<&'static update::State>) -> Option<&'static update::Release> {
+    if let Some(update::State::Found(r)) = answer { Some(r) } else { None }
+}
+
+/// How it went: the version that's there now, and how many old copies wouldn't go.
+type Finished = std::result::Result<(String, usize), &'static str>;
+
+/// Install that one. The version that's there now.
+unsafe fn install(startup: bool, what: Offer, tell: &dyn Fn(u32)) -> std::result::Result<String, &'static str> {
     // Read, not copied: a copy would keep the mark of a file from the internet.
     let us = std::env::current_exe().map_err(|_| "Couldn't read the setup file")?;
     let ours = std::fs::read(&us).map_err(|_| "Couldn't read the setup file")?;
-    let bytes = match &old {
-        Some(release) => &update::download(release, tell)?,
-        None => &ours,
+    let (what, bytes) = match &what {
+        Offer::This => (what, None),
+        Offer::Earlier(r) => (what.clone(), Some(update::download(r, tell)?)),
+        Offer::Newest(r) => match update::download(r, tell) {
+            Ok(bytes) => (what, Some(bytes)),
+            // GitHub answered, but won't give it: this one will do, unless there's a newer one already.
+            Err(why) if installed().is_some_and(|v| !update::newer(ABOUT_VERSION, &v)) => return Err(why),
+            Err(_) => (Offer::This, None),
+        },
     };
-    close_app()?;
+    let ran = oldcopies::running();
+    let done = close_app().and_then(|_| put(startup, &what, bytes.as_deref().unwrap_or(&ours), &ours, &us));
+    if done.is_err() && notch_window().is_none() {
+        // Whatever ran before runs again.
+        if let Some(exe) = ran {
+            let _ = std::process::Command::new(&exe).current_dir(exe.parent().unwrap_or(&exe)).spawn();
+        }
+    }
+    done.map(|_| what.version().to_string())
+}
+
+/// The version on Windows' list of installed apps, if it's there. "": it doesn't say.
+unsafe fn installed() -> Option<String> {
+    home().filter(|h| h.exists()).map(|_| startup::read(LISTED, w!("DisplayVersion")).map(|v| startup::text(&v)).unwrap_or_default())
+}
+
+/// `bytes` in its place, with all that belongs to it. `ours`: this setup, which is `us`.
+unsafe fn put(startup: bool, what: &Offer, bytes: &[u8], ours: &[u8], us: &Path) -> std::result::Result<(), &'static str> {
+    const CANT: &str = "Couldn't write to your apps folder";
+    let exe = home().ok_or(CANT)?;
     exe.parent().map(std::fs::create_dir_all).transpose().map_err(|_| CANT)?;
     update::swap(&exe, bytes).map_err(|_| CANT)?;
-    let keeper = keeper(&exe);
-    if us != keeper {
-        update::swap(&keeper, &ours).map_err(|_| CANT)?;
+    // The setup beside it is the newest there is; a version before setups can't remove itself.
+    let newest = matches!(what, Offer::Newest(_));
+    let mut setup = keeper(&exe);
+    if newest || us != setup {
+        let _ = update::swap(&setup, if newest { bytes } else { ours });
     }
-    let (path, setup) = (exe.to_string_lossy(), keeper.to_string_lossy());
+    if !setup.exists() {
+        setup = exe.clone(); // it's the same program, and removes itself as well
+    }
+    let (path, setup) = (exe.to_string_lossy(), setup.to_string_lossy());
     let _ = link(&exe);
     for (name, value) in [
         (w!("DisplayName"), "OpenNotch"),
-        (w!("DisplayVersion"), old.as_ref().map_or(ABOUT_VERSION, |r| &r.version)),
+        (w!("DisplayVersion"), what.version()),
         (w!("Publisher"), ABOUT_AUTHOR),
         (w!("DisplayIcon"), &path),
         (w!("UninstallString"), &format!("\"{setup}\" {REMOVE}")),
@@ -248,11 +353,11 @@ struct View {
     glow: [Spring; 7],
     /// Start with Windows, or keep the settings.
     on: bool,
-    /// The versions before this one, and which is chosen; 0: this one.
+    /// The versions before this one, and how many steps back from the newest is chosen.
     earlier: Vec<update::Release>,
     pick: usize,
-    /// There's a copy installed already.
-    again: bool,
+    /// The version that's installed already ("": it doesn't say), and in the end the one that is now.
+    there: Option<String>,
     /// Old copies on this PC, once looked for, and whether they're to go.
     olds: Option<Vec<Old>>,
     clear: bool,
@@ -300,9 +405,15 @@ pub(crate) fn run() -> Result<bool> {
         });
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        let hwnd = hwnd.0 as isize;
+        if job == Job::Install && with(|v| v.step != Step::Unfit).unwrap_or(false) {
+            std::thread::spawn(move || {
+                update::ask_newest();
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_NEWEST, WPARAM(0), LPARAM(0));
+            });
+        }
         if with(|v| v.step == Step::Before).unwrap_or(false) {
             // Already while they read the question.
-            let hwnd = hwnd.0 as isize;
             std::thread::spawn(move || {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                 let found = Box::into_raw(Box::new(oldcopies::all()));
@@ -387,8 +498,8 @@ impl View {
         let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let (target, brush) = create_render_target(&factory)?;
         let on = job == Job::Remove || startup::enabled();
-        let again = home().is_some_and(|h| h.exists());
-        let step = first_step(job, again, sysinfo::windows_build().0);
+        let there = installed();
+        let step = first_step(job, there.is_some(), sysinfo::windows_build().0);
         let from = |v: f32, to: f32, how| {
             let mut spring = Spring::new(v);
             spring.set_target(to, how);
@@ -411,7 +522,7 @@ impl View {
             on,
             earlier: update::earlier(),
             pick: 0,
-            again,
+            there,
             olds: None,
             clear: false,
             used: false,
@@ -435,6 +546,10 @@ impl View {
         self.height.set_target(tall(self.job, step, self.olds.as_ref().map_or(0, Vec::len)), spring::MOVE);
         self.pressed = None;
         self.hover(None);
+    }
+
+    fn offer(&self) -> Offer {
+        offer(self.pick, found_newer(update::newest(Duration::ZERO)), &self.earlier)
     }
 
     /// The answer to "Used it before?" was yes, and the looking is done.
@@ -465,7 +580,10 @@ impl View {
             self.said += dt;
             if self.said > SAID_S {
                 if let Some(exe) = home().filter(|_| self.job == Job::Install) {
-                    let _ = std::process::Command::new(&exe).current_dir(exe.parent().unwrap_or(&exe)).spawn();
+                    if std::process::Command::new(&exe).current_dir(exe.parent().unwrap_or(&exe)).spawn().is_err() {
+                        self.step = Step::Failed("It's installed, but Windows didn't let it start");
+                        return self.draw();
+                    }
                 }
                 self.leave();
             }
@@ -577,7 +695,7 @@ impl View {
                 let pop = 1.0 - (1.0 - p).powi(3) * (1.0 - 2.4 * p);
                 ink(&self.brush, CAMERA_GREEN, k * (p * 3.0).min(1.0));
                 self.gfx.icon(t, Icon::Check, mid, 122.0 * s, 34.0 * pop.max(0.0) * s, &brush);
-                say(if install { "Installed" } else { "Removed" }, &fonts.ring_big, at(x0, 146.0, x1, 172.0), 0xFFFFFF, 1.0);
+                say(&if install { format!("Installed {}", short(self.there.as_deref().unwrap_or_default())) } else { "Removed".into() }, &fonts.ring_big, at(x0, 146.0, x1, 172.0), 0xFFFFFF, 1.0);
             } else {
                 let idle = matches!(self.step, Step::Ask | Step::Failed(_));
                 // The switch's row.
@@ -588,16 +706,16 @@ impl View {
                 say(name, &fonts.pill, at(x0 + 14.0, 91.0, x1 - 60.0, 111.0), 0xFFFFFF, 0.95);
                 say(note, &fonts.time, at(x0 + 14.0, 109.0, x1 - 60.0, 127.0), 0xFFFFFF, 0.45);
                 sheet::switch(t, &self.brush, s, left / s + x1 - 12.0, 109.0, self.knob.value / 100.0, k);
-                // Which version: this one, or back to an earlier one.
-                let short = |v: &str| v.trim_start_matches("V-R").to_string();
-                let chosen = self.pick.checked_sub(1).and_then(|i| self.earlier.get(i));
-                let ends = [(Spot::Older, x1 - 154.0, Icon::ChevronLeft, self.pick < self.earlier.len()), (Spot::Newer, x1 - 38.0, Icon::ChevronRight, self.pick > 0)];
+                // Which version: the newest, or back to an earlier one.
+                let chosen = self.offer();
+                let ends = [(Spot::Older, x1 - 154.0, Icon::ChevronLeft, self.pick < self.oldest()), (Spot::Newer, x1 - 38.0, Icon::ChevronRight, self.pick > 0)];
                 if install {
                     ink(&self.brush, 0xFFFFFF, 0.07 * k);
                     round_box(t, &brush, at(x0, 138.0, x1, 184.0), 12.0 * s);
                     say("Version", &fonts.pill, at(x0 + 14.0, 143.0, x1 - 160.0, 163.0), 0xFFFFFF, 0.95);
-                    say(if chosen.is_some() { "Newer settings won't be kept" } else { "Or go back to an earlier one" }, &fonts.time, at(x0 + 14.0, 161.0, x1 - 160.0, 179.0), 0xFFFFFF, 0.45);
-                    say(&short(chosen.map_or(ABOUT_VERSION, |r| &r.version)), &fonts.ring_value, at(x1 - 126.0, 147.0, x1 - 38.0, 175.0), 0xFFFFFF, 0.95);
+                    let reached = !matches!(update::newest(Duration::ZERO), Some(update::State::Failed(_)));
+                    say(chosen.note(self.there.as_deref(), reached), &fonts.time, at(x0 + 14.0, 161.0, x1 - 160.0, 179.0), 0xFFFFFF, 0.45);
+                    say(short(chosen.version()), &fonts.ring_value, at(x1 - 126.0, 147.0, x1 - 38.0, 175.0), 0xFFFFFF, 0.95);
                     for (spot, x, icon, there) in ends {
                         let r = at(x, 147.0, x + 28.0, 175.0);
                         ink(&self.brush, 0xFFFFFF, (0.08 + 0.12 * glow(spot)) * k * if there { 1.0 } else { 0.5 });
@@ -622,14 +740,12 @@ impl View {
                     round_box(t, &brush, go, 18.0 * s);
                     t.PopAxisAlignedClip();
                 }
-                let label = match (self.step, self.job, chosen) {
-                    (Step::Loading(done), ..) => format!("Downloading, {done}%"),
-                    (Step::Working, Job::Install, _) => "Installing…".into(),
-                    (Step::Working, ..) => "Removing…".into(),
-                    (_, Job::Remove, _) => "Remove".into(),
-                    (_, _, Some(r)) if self.again => format!("Go back to {}", short(&r.version)),
-                    (_, _, Some(r)) => format!("Install {}", short(&r.version)),
-                    _ => if self.again { "Update" } else { "Install" }.into(),
+                let label = match (self.step, self.job) {
+                    (Step::Loading(done), _) => format!("Downloading, {done}%"),
+                    (Step::Working, Job::Install) => "Installing…".into(),
+                    (Step::Working, _) => "Removing…".into(),
+                    (_, Job::Remove) => "Remove".into(),
+                    _ => chosen.button(self.there.as_deref()),
                 };
                 say(&label, &fonts.ring_value, go, words, 1.0);
                 let (line, hex) = match self.step {
@@ -660,6 +776,11 @@ impl View {
         if drawn.is_ok() {
             let _ = self.sheet.show(Some(self.at), 1.0);
         }
+    }
+
+    /// How many steps back the first version is.
+    fn oldest(&self) -> usize {
+        self.earlier.len() + found_newer(update::newest(Duration::ZERO)).is_some() as usize
     }
 
     fn hover(&mut self, at: Option<(f32, f32)>) {
@@ -696,11 +817,11 @@ impl View {
                 self.on = !self.on;
                 self.knob.set_target(if self.on { 100.0 } else { 0.0 }, spring::MOVE);
             }
-            Spot::Older => self.pick = (self.pick + 1).min(self.earlier.len()),
+            Spot::Older => self.pick = (self.pick + 1).min(self.oldest()),
             Spot::Newer => self.pick = self.pick.saturating_sub(1),
             Spot::Go => {
-                let old = self.pick.checked_sub(1).and_then(|i| self.earlier.get(i)).cloned();
-                self.step = if old.is_some() { Step::Loading(0) } else { Step::Working };
+                let (what, first) = (self.offer(), self.pick == 0);
+                self.step = if what == Offer::This { Step::Working } else { Step::Loading(0) };
                 self.hover(None);
                 let (job, on, hwnd) = (self.job, self.on, self.sheet.hwnd.0 as isize);
                 let olds = self.olds.clone().filter(|_| self.clear).unwrap_or_default();
@@ -709,7 +830,14 @@ impl View {
                     let tell = |done: u32| {
                         let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_LOADED, WPARAM(done as usize), LPARAM(0));
                     };
-                    let done = Box::into_raw(Box::new(if job == Job::Install { install(on, old, &tell).map(|_| oldcopies::recycle(&olds)) } else { remove(on).map(|_| 0) }));
+                    let done: Finished = if job == Job::Install {
+                        // Clicked before GitHub had said which is the newest?
+                        let what = if what == Offer::This && first { offer(0, found_newer(update::newest(ANSWERS)), &[]) } else { what };
+                        install(on, what, &tell).map(|now| (now, oldcopies::recycle(&olds)))
+                    } else {
+                        remove(on).map(|_| Default::default())
+                    };
+                    let done = Box::into_raw(Box::new(done));
                     if PostMessageW(Some(HWND(hwnd as *mut _)), WM_DONE, WPARAM(0), LPARAM(done as isize)).is_err() {
                         drop(Box::from_raw(done));
                     }
@@ -773,10 +901,23 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 });
             }
             WM_DONE => {
-                let done = *Box::from_raw(lparam.0 as *mut std::result::Result<usize, &'static str>);
+                let done = *Box::from_raw(lparam.0 as *mut Finished);
                 with(|v| {
-                    v.stuck = done.unwrap_or(0);
-                    v.step = done.map_or_else(Step::Failed, |_| Step::Done);
+                    v.step = match done {
+                        Ok((now, stuck)) => {
+                            (v.there, v.stuck) = (Some(now), stuck);
+                            Step::Done
+                        }
+                        Err(why) => Step::Failed(why),
+                    };
+                    v.draw()
+                });
+            }
+            WM_NEWEST => {
+                with(|v| {
+                    if v.pick > 0 && found_newer(update::newest(Duration::ZERO)).is_some() {
+                        v.pick += 1; // the same one as before
+                    }
                     v.draw()
                 });
             }

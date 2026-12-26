@@ -29,7 +29,7 @@ pub(crate) struct Old {
 }
 
 /// The program that's running now, whatever it's called.
-unsafe fn running() -> Option<PathBuf> {
+pub(crate) unsafe fn running() -> Option<PathBuf> {
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
     let mut pid = 0;
     GetWindowThreadProcessId(setup::notch_window()?, Some(&mut pid));

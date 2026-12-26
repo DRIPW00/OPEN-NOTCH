@@ -313,6 +313,9 @@ impl App {
             }
             self.gfx.icon(t, Icon::Gear, gx, gy, 13.0 * s, brush);
             t.SetTransform(&self.view);
+            if self.update_waits() {
+                self.draw_dot(t, brush, (gx + 5.5 * s, gy - 5.5 * s), home_near);
+            }
             if home_at.abs() < 0.001 {
                 hits.insert(0, (rect(gx - 12.0 * s, 0.0, gx + 12.0 * s, gy + 12.0 * s), gear));
             }

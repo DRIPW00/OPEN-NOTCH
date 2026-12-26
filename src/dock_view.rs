@@ -268,6 +268,9 @@ impl App {
     pub(crate) unsafe fn dock_changed(&mut self) {
         let s = self.dpi_scale;
         let start = self.prefs.dock_start && self.prefs.has(Part::Start);
+        if self.prefs.has(Part::Dock) {
+            self.mind_hiding(true);
+        }
         let Some(d) = self.desk.as_mut().map(|d| &mut d.dock) else { return };
         let Ok(mut now) = d.dock.now.lock().map(|n| n.clone()) else { return };
         if start {

@@ -1,10 +1,12 @@
-//! A newer OpenNotch, when you ask for it (Settings > About): the version out now and its
-//! SHA-256 come from release/latest.txt in the repository; the program itself is checked against
-//! that before it takes this one's place. Nothing is looked up unless you click. Setup gets
-//! earlier versions the same way, checked against the list built into it (versions.txt).
+//! A newer OpenNotch: the version out now and its SHA-256 come from release/latest.txt in the
+//! repository; the program itself is checked against that before it takes this one's place. It's
+//! looked for each time OpenNotch starts (Settings > About), and only told of: nothing is installed
+//! unless you click. Setup gets the newest version the same way, and earlier ones, checked against
+//! the list built into it (versions.txt).
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
@@ -16,6 +18,15 @@ pub const WM_UPDATE: u32 = WM_APP + 22;
 const HOST: &str = "github.com";
 /// Files as they were at a tag, or are on main.
 const RAW: &str = "/DRIPW00/OPEN-NOTCH/raw";
+/// We were started because the version after us didn't start.
+const UNDONE: &str = "--update-undone";
+/// Looking by ourselves: so long after the start, s, and again if nobody answers, as right after
+/// signing in there may be no network yet.
+const SEEK_S: [u64; 3] = [8, 60, 600];
+/// A new version has this long to be there, on a slow PC too, and then has to stay a moment.
+const COMES: Duration = Duration::from_secs(40);
+const STAYS: Duration = Duration::from_millis(1500);
+
 /// No version is anywhere near this large.
 const MOST: usize = 64 << 20;
 
@@ -96,6 +107,54 @@ pub(crate) fn click(notify: HWND) {
     }
 }
 
+/// Look by ourselves, once: only a newer version is told of.
+pub(crate) fn seek(notify: HWND) {
+    let notify = notify.0 as isize;
+    std::thread::spawn(move || {
+        for wait in SEEK_S {
+            std::thread::sleep(Duration::from_secs(wait));
+            crate::games::wait();
+            if state() != State::Idle {
+                return; // you've asked yourself
+            }
+            match look() {
+                State::Failed(_) => {}
+                found @ State::Found(_) => {
+                    if STATE.lock().is_ok_and(|mut s| *s == State::Idle && { *s = found; true }) {
+                        // SAFETY: a plain message; a window that's gone just fails.
+                        let _ = unsafe { PostMessageW(Some(HWND(notify as *mut _)), WM_UPDATE, WPARAM(0), LPARAM(0)) };
+                    }
+                    return;
+                }
+                _ => return,
+            }
+        }
+    });
+}
+
+/// There's a newer one to be had.
+pub(crate) fn found() -> bool {
+    matches!(state(), State::Found(_))
+}
+
+static NEWEST: OnceLock<State> = OnceLock::new();
+
+/// Setup asks once, as it opens, and hears in `newest`.
+pub(crate) fn ask_newest() {
+    let _ = NEWEST.set(look());
+}
+
+/// What GitHub said to that. None: nothing within `wait`.
+pub(crate) fn newest(wait: Duration) -> Option<&'static State> {
+    let since = Instant::now();
+    loop {
+        match NEWEST.get() {
+            None if since.elapsed() < wait => std::thread::sleep(Duration::from_millis(30)),
+            answer => return answer,
+        }
+    }
+}
+
 fn look() -> State {
     match crate::claude::https("GET", HOST, &format!("{RAW}/main/release/latest.txt"), "", "") {
         Some((200, text)) => match read(&text) {
@@ -131,7 +190,7 @@ fn numbers(version: &str) -> Option<Vec<u32>> {
     version.strip_prefix("V-R")?.split('.').map(digits).collect()
 }
 
-fn newer(there: &str, here: &str) -> bool {
+pub(crate) fn newer(there: &str, here: &str) -> bool {
     numbers(there) > numbers(here)
 }
 
@@ -189,26 +248,78 @@ pub(crate) fn swap(exe: &Path, bytes: &[u8]) -> std::io::Result<()> {
     done
 }
 
-/// Remove the version before this one, once it has ended.
-pub(crate) fn tidy() {
-    let Ok(old) = std::env::current_exe().map(|exe| beside(&exe, ".old")) else { return };
-    if old.exists() {
+/// What versions before leave beside `exe`: the one before it, and if it's installed (`home`) also
+/// the setup before the one there.
+fn leftovers(exe: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    let setup = home.filter(|h| *h == exe).map(|h| beside(&crate::setup::keeper(h), ".old"));
+    [Some(beside(exe, ".old")), setup].into_iter().flatten().filter(|p| p.exists()).collect()
+}
+
+/// We've started: remove what's left of the version before this one, once it has ended.
+pub(crate) fn begin() {
+    if std::env::args().nth(1).as_deref() == Some(UNDONE) {
+        if let Ok(mut state) = STATE.lock() {
+            *state = State::Failed("The new version didn't start, so this one is back");
+        }
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut old = leftovers(&exe, crate::setup::home().as_deref());
+    if !old.is_empty() {
         std::thread::spawn(move || {
             for _ in 0..10 {
-                if std::fs::remove_file(&old).is_ok() {
+                old.retain(|p| std::fs::remove_file(p).is_err());
+                if old.is_empty() {
                     return;
                 }
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                std::thread::sleep(Duration::from_secs(1));
             }
         });
     }
 }
 
-/// This one has ended and let go of everything: start the new one, if it was updated.
+/// This one has ended and let go of everything: start the new one, if it was updated. If that
+/// doesn't come, whatever kept it from it, this one takes its place back.
 pub(crate) fn restart() {
-    if state() == State::Swapped {
-        let _ = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
+    if state() != State::Swapped {
+        return;
     }
+    let Ok(exe) = std::env::current_exe() else { return };
+    // SAFETY: only looks for a window.
+    let there = |pid: u32| unsafe { crate::setup::notch_of(pid) };
+    if !comes(&exe, &there, COMES, STAYS) && undo(&exe).is_ok() {
+        let _ = std::process::Command::new(&exe).arg(UNDONE).spawn();
+    }
+}
+
+/// Start it. True once it has its window (`there`, by process) and is still running after that.
+fn comes(exe: &Path, there: &dyn Fn(u32) -> bool, patience: Duration, stays: Duration) -> bool {
+    let Ok(mut new) = std::process::Command::new(exe).spawn() else { return false };
+    let since = Instant::now();
+    while since.elapsed() < patience && matches!(new.try_wait(), Ok(None)) {
+        if there(new.id()) {
+            std::thread::sleep(stays);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if matches!(new.try_wait(), Ok(None)) && there(new.id()) {
+        return true;
+    }
+    let _ = (new.kill(), new.wait()); // one that hangs would be in the way
+    false
+}
+
+/// The version before is in `exe`'s place again. That's us: a running program can be renamed.
+fn undo(exe: &Path) -> std::io::Result<()> {
+    let (old, bad) = (beside(exe, ".old"), beside(exe, ".bad"));
+    if !old.exists() {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    let _ = std::fs::remove_file(&bad);
+    let _ = std::fs::rename(exe, &bad); // it may be gone altogether
+    std::fs::rename(&old, exe)?;
+    let _ = std::fs::remove_file(&bad);
+    Ok(())
 }
 
 #[cfg(test)]

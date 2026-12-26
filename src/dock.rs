@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::IEnumFullIDList;
+use windows::Win32::UI::Shell::{IEnumFullIDList, SHAppBarMessage, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::audio::take_string;
@@ -357,6 +357,9 @@ pub(crate) fn guarding() -> bool {
                 give_back(bar);
             }
             fit_windows(false);
+            if crate::settings::Prefs::load().their_hiding == Hides::Held {
+                set_hides(true);
+            }
             crate::banner::restore_any();
             crate::osd::restore_any();
             crate::winstart::restore();
@@ -429,8 +432,37 @@ unsafe fn previews() -> Option<HWND> {
     }
 }
 
-/// "Automatically hide the taskbar" is on: it has to notice the pointer itself, so it's left alone.
-unsafe fn hides_itself() -> bool {
+/// Windows' own "Automatically hide the taskbar", as it stands with us. While that's on Explorer
+/// doesn't list the taskbar's apps, so there could be no dock: ours hides in its place.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Hides {
+    #[default]
+    Off,
+    /// You have it on, and so it is.
+    On,
+    /// You have it on, and we've switched it off for as long as our dock is there.
+    Held,
+}
+
+/// What to switch it to, and how it stands then. `dock`: ours is there; `on`: it's on now.
+pub(crate) fn mind(dock: bool, on: bool, was: Hides) -> (Option<bool>, Hides) {
+    match (dock, on, was) {
+        (true, true, _) => (Some(false), Hides::Held),
+        (true, false, Hides::On) => (None, Hides::Off), // you've switched it off meanwhile
+        (false, _, Hides::Held) => (Some(true), Hides::On),
+        _ => (None, was),
+    }
+}
+
+/// Switch it, as Windows' own setting does. Not through a tray window of ours (`TrayHost::aside`).
+pub(crate) unsafe fn set_hides(on: bool) {
+    let state = if on { ABS_AUTOHIDE } else { ABS_ALWAYSONTOP };
+    let mut data = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: taskbar().unwrap_or_default(), lParam: LPARAM(state as isize), ..Default::default() };
+    SHAppBarMessage(ABM_SETSTATE, &mut data);
+}
+
+/// Is it on? Then it has to notice the pointer itself, and is left alone.
+pub(crate) unsafe fn hides_itself() -> bool {
     let mut data = [0u8; 128];
     let mut size = data.len() as u32;
     let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StuckRects3");
@@ -483,7 +515,8 @@ unsafe fn run(said: Receiver<Say>, now: &Mutex<Taskbar>, pins: &Mutex<Pins>, tel
         }
         // None: Explorer is restarting, or busy; what we know stays.
         let (Some(finder), Some(bar)) = (&mut finder, taskbar()) else { continue };
-        let found = if hides_itself() {
+        let found_hiding = hides_itself();
+        let found = if found_hiding {
             finder.helper = Helper::default();
             Some(Taskbar::default())
         } else {
@@ -496,7 +529,8 @@ unsafe fn run(said: Receiver<Say>, now: &Mutex<Taskbar>, pins: &Mutex<Pins>, tel
             *was = found;
             changed
         });
-        if changed {
+        // The notch's thread does something about that (`mind_hiding`).
+        if changed || found_hiding && WANT.load(Ordering::SeqCst) {
             tell();
         }
         if !empty && WANT.load(Ordering::SeqCst) {

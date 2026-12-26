@@ -7,7 +7,8 @@ moves it draws nothing, so it uses almost no CPU while idle, and what isn't in u
 ## Get started
 
 1. Download **[OpenNotch-Setup.exe](https://github.com/DRIPW00/OPEN-NOTCH/releases/latest/download/OpenNotch-Setup.exe)**.
-2. Double-click it and choose **Install**. It's for you only and needs no administrator rights.
+2. Double-click it and choose **Install**. It's for you only and needs no administrator rights. If there's
+   a newer version than the file you have, setup gets that one.
    If you've used OpenNotch before, say so: setup finds the old copies you downloaded and, if you want,
    puts them in the Recycle Bin. Your settings are kept.
 
@@ -26,8 +27,9 @@ compare the result with the SHA-256 listed in that version's notes on the Releas
 To quit, click the notch icon in the tray (by the clock) and choose **Quit OpenNotch**, or use
 Settings > About > Quit OpenNotch.
 
-**To update**, open Settings > About and click **Check for updates**. If there's a newer version,
-click **Update and restart**. Version 1.07 and older don't have this yet: run the new setup once.
+**To update**, open Settings > About and click **Update and restart**. A dot on the gear tells you when there's
+a newer version: OpenNotch looks each time it starts (you can switch that off there). If the new version
+doesn't start, the one you had comes back. Version 1.07 and older don't have this yet: run the new setup once.
 
 **To go back to an earlier version**, run the setup again (or choose Modify in Windows' list of
 installed apps), pick the version with the arrows and click **Go back**. Every version since 1.00 is there.
@@ -156,9 +158,10 @@ volume keys over a video. **Maximised apps**: it shrinks to a thin bar that open
 - Tasks, pinned copies, window layouts and screen time (the last 14 days) are kept on this PC only, beside
   settings.ini and encrypted for your Windows account.
   Text on the screen is read by Windows itself, and the camera's pictures are never saved.
-- Updates: only when you click Check for updates, OpenNotch asks GitHub which version is the latest
-  and, if you then choose to update, downloads it from there. Setup downloads an earlier version
-  only if you pick one.
+- Updates: each time it starts, OpenNotch asks GitHub which version is the latest. That's one small file; nothing
+  about you or your PC goes with it, and nothing is downloaded or installed until you click Update and restart. Switch it off in
+  Settings > About, and it's only asked when you click Check for updates. Setup asks as it opens and downloads the
+  latest version if it isn't that itself, or an earlier one if you pick one.
 - Notifications are read from Windows' own list and records to show them in the notch, on their tab and behind the
   top bar's bell, and never saved or sent. Turn off Notifications (Settings > Pop-ups) and take the bell out and the
   tab off (Settings > Pages), and

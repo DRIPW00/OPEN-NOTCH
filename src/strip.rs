@@ -523,6 +523,9 @@ impl App {
             t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 17.0 * s, radiusY: 17.0 * s }, brush);
             set(0xFFFFFF, home_near);
             self.gfx.icon(t, Icon::Gear, cx, cy, 16.0 * s, brush);
+            if self.update_waits() {
+                self.draw_dot(t, brush, (cx + 6.0 * s, cy - 6.0 * s), home_near);
+            }
             if home_near > 0.999 {
                 hits.insert(0, (rect(cx - 20.0 * s, cy - 20.0 * s, cx + 20.0 * s, cy + 20.0 * s), gear));
             }
