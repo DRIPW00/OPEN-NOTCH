@@ -418,7 +418,7 @@ impl App {
                     switch("Weather on Home", if p.city.is_none() { "Needs the internet, and your city below" } else { "From open-meteo.com, which is told the city's rough position every 30 min" }, p.weather, Action::Weather),
                     Row { name: "City".into(), note: city.into(), control: Control::Text(p.city.as_ref().map(|c| c.name.clone()).unwrap_or_default(), "Your city", Action::CityBox) },
                     switch("Currency rates in search", "20 usd in eur: daily rates from frankfurter.dev, asked for when you need them", p.rates, Action::Rates),
-                    switch("Screen time", "How long each app is open while you're there, on the System page. Kept on this PC, for 14 days", p.screen_time, Action::ScreenTime),
+                    switch("Screen time (in testing)", "How long each app is open. Its times may still be off. Kept on this PC, for 14 days", p.screen_time, Action::ScreenTime),
                 ];
                 rows.into_iter().chain(parts(Place::Extras)).collect()
             }

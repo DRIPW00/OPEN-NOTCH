@@ -14,7 +14,7 @@
 ### Changed
 - A click on a tab further off goes straight there; the pages between no longer flash by (new look).
 - On the bottom edge a page stays above the tabs while the card opens, where it ran over them for a moment.
-- **Screen time makes sense again.**
+- **Screen time is marked as in testing**, and stays off until you turn it on (Settings > Extras). How it counts has changed:
   - A day goes from 4 in the morning to 4, so an evening that ends after midnight belongs to that evening, and a night you stay up through isn't cut in two. It started at nothing at midnight.
   - Reading or thinking counts: each move of the mouse or key counts for five minutes. Pauses of more than two were left out altogether.
   - The time OpenNotch wasn't running while the PC was on is shown as "Not counted", where the day just looked shorter.

@@ -71,7 +71,7 @@ its left or right edge); the pages go round in a loop, and it opens on the page 
 - **Notifications**: what's waiting, an app's together. Click one to open it, take it away with its cross, or clear them all.
   A red dot on the tab says that something new came. A new one also shows for a few seconds in the closed notch: point at it to
   read all of it and open it.
-- **System**: CPU, RAM, GPU and disk usage, for each of your drives and partitions; and screen time, if you turn it on: how long each app is open while you're there.
+- **System**: CPU, RAM, GPU and disk usage, for each of your drives and partitions; and screen time, if you turn it on: how long each app is open while you're there. Screen time is still in testing, so its numbers may be off.
 - **Timer**: click the minutes to start it, or set hours, minutes and seconds: scroll each one, or click it and type
   (two digits go on to the next). The closed notch counts down beside
   the clock or the song, and says when time's up, with a sound.
@@ -111,7 +111,7 @@ its left or right edge); the pages go round in a loop, and it opens on the page 
   animation speed, how long the pointer rests on the notch before it opens (0.15 to
   1.5 seconds), and whether it opens on hover, click or both.
 - **Pages**: turn pages on or off and drag them into your own order.
-- **Extras**: the weather on Home and your city (click it for the next hours and days), currency rates in search, and screen time. All off until you turn them on.
+- **Extras**: the weather on Home and your city (click it for the next hours and days), currency rates in search, and screen time (in testing). All off until you turn them on.
 - **Shortcuts**: Windows+Alt+Space opens the notch (arrow keys, Enter, Esc), +T adds a task, +C copies text from the
   screen, +P picks a colour, +M switches the microphone; Windows+V opens the Clipboard page. Switch off any you don't want.
 - **Top bar** and **Dock and Start** (with Redesigned desktop on): switch the bar, the dock, or Start and search off by

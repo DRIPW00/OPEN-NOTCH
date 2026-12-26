@@ -12,6 +12,8 @@
 //!   the screen on, like a film or a call. Reading is being there. After that you're away until your next.
 //! - Nothing counts while the PC is locked or asleep, or its screen is off.
 //! - What went by while OpenNotch was closed isn't known, so it's said, not guessed.
+//!
+//! Off until it's switched on, and marked as in testing (user, 27 Dec 2026).
 
 use super::*;
 use std::sync::Arc;
@@ -511,7 +513,7 @@ impl App {
             self.gfx.text(t, two, &fonts.time, rect(at(48.0), y(mid), at(end), y(mid + 16.0)), brush);
         };
         if !on {
-            words("Screen time", if self.tall() { "Stays on this PC" } else { "See how long your apps are open. It stays on this PC." });
+            words("Screen time", if self.tall() { "In testing" } else { "In testing. See how long your apps are open; it stays on this PC." });
             let r = rect(at(w_box - 88.0), y(mid - 14.0), at(w_box - 12.0), y(mid + 14.0));
             set(0xFFFFFF, 0.14 + 0.1 * self.hot(&action));
             round(r, 14.0);
@@ -524,9 +526,9 @@ impl App {
         let spent = long(self.usage.total(day));
         let missed = self.usage.missed(day);
         if self.tall() {
-            words(&spent, "Today");
+            words(&spent, "Today, in testing");
         } else {
-            words(&format!("{spent} today"), &if missed > 0.0 { format!("Screen time  \u{b7}  not counted: {}, OpenNotch was closed", long(missed)) } else { "Screen time".into() });
+            words(&format!("{spent} today"), &if missed > 0.0 { format!("Screen time, in testing  \u{b7}  {} not counted", long(missed)) } else { "Screen time, in testing".into() });
         }
         // The last seven days, today's lit.
         let week: Vec<f32> = (0..7).map(|i| self.usage.total(day - 6 + i)).collect();
