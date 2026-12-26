@@ -6,7 +6,8 @@
 //! drops a hook that answers too slowly). It only checks the key and posts a message to the
 //! notch, so typing never slows. Every other key goes on untouched. While the switch is off
 //! the volume keys go to Windows; while a game is full screen (games.rs) the hook is removed
-//! altogether, so games run with no keyboard hook from us.
+//! altogether, so games run with no keyboard hook from us. Game mode asks Windows for
+//! Windows+Alt+Space then (`hot_key`), and our Start opens by winstart.rs.
 //!
 //! It also tells the notch when Caps Lock is released (for its On/Off pop-up); that key is
 //! never swallowed.
@@ -128,6 +129,20 @@ unsafe fn run() {
         if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
             break;
         }
+    }
+}
+
+/// Windows+Alt+Space without the hook, for a game: Windows itself tells the notch (WM_HOTKEY). If
+/// another program has it, it stays theirs.
+pub(crate) unsafe fn hot_key(notch: HWND, on: bool) {
+    static ON: AtomicBool = AtomicBool::new(false);
+    if ON.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    if on {
+        let _ = RegisterHotKey(Some(notch), 1, MOD_WIN | MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32);
+    } else {
+        let _ = UnregisterHotKey(Some(notch), 1);
     }
 }
 
@@ -288,7 +303,7 @@ impl WinKey {
             (_, Some(i)) => Do::Shortcut(i),
             _ if with == With::Alt => return Do::Leave,
             (VK_S, _) if want.start => Do::Search,
-            (VK_N, _) if want.start && want.notes => Do::Notes,
+            (VK_N, _) if want.notes => Do::Notes,
             _ => return Do::Leave,
         };
         // Held down it repeats.
@@ -323,7 +338,7 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
         }
     }
     let want = Wants { start: START.load(Ordering::SeqCst), notes: NOTES.load(Ordering::SeqCst), shortcuts: SHORTCUTS.load(Ordering::SeqCst) };
-    if code == HC_ACTION as i32 && (want.start || want.shortcuts != 0) {
+    if code == HC_ACTION as i32 && (want.start || want.notes || want.shortcuts != 0) {
         let event = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         if event.dwExtraInfo != OURS {
             let up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);

@@ -5,6 +5,80 @@ use super::*;
 /// Bars in the closed now-playing waveform.
 pub(crate) const WAVE_BARS: usize = 6;
 
+/// The part of the canvas the closed notch's waveform is on, as it is without it.
+pub(crate) struct Under {
+    pub(crate) part: RECT,
+    px: Vec<u32>,
+    /// With the bars, as it was handed to Windows last.
+    last: Vec<u32>,
+}
+
+impl Under {
+    /// # Safety
+    /// `bits` are a bitmap's, `wide` pixels to a row, and `part` is inside it.
+    pub(crate) unsafe fn of(bits: *mut u32, wide: i32, part: RECT) -> Under {
+        let _ = GdiFlush(); // it may still be on its way there
+        let n = (part.right - part.left).max(0) as usize;
+        let px = (part.top..part.bottom).flat_map(|y| std::slice::from_raw_parts(bits.add((y * wide + part.left) as usize), n)).copied().collect();
+        Under { part, px, last: Vec::new() }
+    }
+}
+
+/// A bar, round at both ends: its left side, middle and height, and how wide it is.
+#[derive(Clone, Copy)]
+struct Bar {
+    x: f32,
+    cy: f32,
+    h: f32,
+    w: f32,
+    alpha: f32,
+}
+
+impl Bar {
+    /// How much of each pixel it covers, given to `put` as (x, y, how much). By where its sides are
+    /// on `FINE` lines across each row.
+    fn cover(&self, mut put: impl FnMut(i32, i32, f32)) {
+        const FINE: usize = 16;
+        let (r, top, bottom) = (self.w / 2.0, self.cy - self.h / 2.0, self.cy + self.h / 2.0);
+        let mid = self.x + r;
+        let (x0, x1) = (self.x.floor() as i32, (self.x + self.w).ceil() as i32);
+        for y in top.floor() as i32..bottom.ceil() as i32 {
+            let mut part = [0.0f32; 16];
+            for i in 0..FINE {
+                let line = y as f32 + (i as f32 + 0.5) / FINE as f32;
+                if line <= top || line >= bottom {
+                    continue;
+                }
+                // How far into one of its round ends that is.
+                let end = (top + r - line).max(line - (bottom - r)).max(0.0);
+                let half = (r * r - end * end).max(0.0).sqrt();
+                for x in x0..x1.min(x0 + part.len() as i32) {
+                    part[(x - x0) as usize] += ((mid + half).min((x + 1) as f32) - (mid - half).max(x as f32)).max(0.0);
+                }
+            }
+            for x in x0..x1.min(x0 + part.len() as i32) {
+                put(x, y, part[(x - x0) as usize] / FINE as f32);
+            }
+        }
+    }
+}
+
+/// The colour `k` of the way from a waveform's low corner to its high one.
+fn along([low, mid, tip]: [[f32; 3]; 3], k: f32) -> [f32; 3] {
+    let k = k.clamp(0.0, 1.0);
+    let (a, b, k) = if k < MIDDLE { (low, mid, k / MIDDLE) } else { (mid, tip, (k - MIDDLE) / (1.0 - MIDDLE)) };
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * k)
+}
+
+/// Where the accent itself is on that way.
+const MIDDLE: f32 = 0.45;
+
+/// `colour`, as solid as `a`, over a pixel (alpha, red, green, blue; multiplied by its alpha).
+fn over(under: u32, colour: [f32; 3], a: f32) -> u32 {
+    let part = |shift: u32, v: f32| ((v * a * 255.0 + (under >> shift & 0xFF) as f32 * (1.0 - a) + 0.5) as u32).min(255) << shift;
+    part(24, 1.0) | part(16, colour[0]) | part(8, colour[1]) | part(0, colour[2])
+}
+
 /// Height of waveform bar `i` (0–1 of its full height) at `time` seconds: taller in the
 /// middle, each bar moving at its own pace; low and still when paused.
 pub(crate) fn wave_level(i: usize, time: f32, playing: bool) -> f32 {
@@ -18,6 +92,15 @@ pub(crate) fn wave_level(i: usize, time: f32, playing: bool) -> f32 {
 }
 
 impl App {
+    /// What the invented motion goes by, s.
+    fn wave_time(&self) -> f32 {
+        #[cfg(test)]
+        if let Some(time) = tests::FROZEN.get() {
+            return time;
+        }
+        self.started.elapsed().as_secs_f32()
+    }
+
     /// The waveform inside the open card: grows from the closed notch's size to full size
     /// as the notch opens. `right`/`cy` in pixels.
     pub(crate) unsafe fn draw_open_waveform(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, right: f32, cy: f32, alpha: f32) {
@@ -37,7 +120,7 @@ impl App {
         let accent = session.art.as_ref().map(|a| a.accent).unwrap_or([0.95, 0.65, 0.25]);
         self.brush.SetColor(&D2D1_COLOR_F { r: accent[0], g: accent[1], b: accent[2], a: 1.0 });
         self.brush.SetOpacity(alpha);
-        let time = self.started.elapsed().as_secs_f32();
+        let time = self.wave_time();
         let playing = session.status == Status::Playing;
         if self.fancy() {
             let levels = std::array::from_fn(|i| self.heard_bar(i).unwrap_or_else(|| wave_level(i, time, playing)));
@@ -52,6 +135,48 @@ impl App {
         }
     }
 
+    /// The closed notch's bars, as `draw_eq` draws them, straight onto what's under them: some
+    /// hundred pixels, which take Direct2D a hundred times as long, and come out less exact. False:
+    /// they're there already.
+    pub(crate) unsafe fn put_bars(&mut self) -> bool {
+        let time = self.wave_time();
+        let playing = self.current().is_some_and(|s| s.status == Status::Playing);
+        let levels: [f32; WAVE_BARS] = std::array::from_fn(|i| self.heard_bar(i).unwrap_or_else(|| wave_level(i, time, playing)));
+        let one = self.accent_now();
+        self.fx_wake(); // it may be on its way to another colour
+        let colours = eq_colours([one.r, one.g, one.b]);
+        let (s, (right, cy, _, tall)) = (self.dpi_scale, self.closed_wave());
+        let (right, cy) = (right + self.view.M31, cy + self.view.M32);
+        let (w, gap) = (2.5 * s, 2.0 * s);
+        let left = right - WAVE_BARS as f32 * (w + gap) + gap;
+        let Some(under) = &mut self.under else { return false };
+        let (part, wide) = (under.part, (under.part.right - under.part.left) as usize);
+        // From the low corner on the left to the high one on the right.
+        let (dx, dy) = (right - left, -tall);
+        let far = dx * dx + dy * dy;
+        let mut px = under.px.clone();
+        for (i, level) in levels.into_iter().enumerate() {
+            let bar = Bar { x: left + i as f32 * (w + gap), cy, h: (tall * level).max(w), w, alpha: 0.6 + 0.4 * level };
+            bar.cover(|x, y, much| {
+                if much > 0.0 && (part.left..part.right).contains(&x) && (part.top..part.bottom).contains(&y) {
+                    let k = ((x as f32 + 0.5 - left) * dx + (y as f32 + 0.5 - (cy + tall * 0.5)) * dy) / far;
+                    let to = &mut px[(y - part.top) as usize * wide + (x - part.left) as usize];
+                    *to = over(*to, along(colours, k), much * bar.alpha);
+                }
+            });
+        }
+        if px == under.last {
+            return false;
+        }
+        let _ = GdiFlush();
+        for (row, y) in px.chunks_exact(wide).zip(part.top..) {
+            // SAFETY: the canvas' own pixels, and `part` is inside it (`render_wave`).
+            std::ptr::copy_nonoverlapping(row.as_ptr(), self.bits.add((y * self.px_w + part.left) as usize), wide);
+        }
+        under.last = px;
+        true
+    }
+
     /// The new look's waveform: the album's two colours run across it and lighten towards the
     /// tips, and louder bars are brighter. As bars, dots or a line (`prefs.eq`).
     #[allow(clippy::too_many_arguments)]
@@ -61,7 +186,7 @@ impl App {
         let left = right - WAVE_BARS as f32 * (bar_w + gap) + gap;
         let stop = |position: f32, c: [f32; 3]| D2D1_GRADIENT_STOP { position, color: D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: 1.0 } };
         // Corner to corner, so every bar has its own mix and changes along its height.
-        let Ok(stops) = t.CreateGradientStopCollection(&[stop(0.0, low), stop(0.45, mid), stop(1.0, tip)], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+        let Ok(stops) = t.CreateGradientStopCollection(&[stop(0.0, low), stop(MIDDLE, mid), stop(1.0, tip)], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: left, Y: cy + max_h * 0.5 }, endPoint: Vector2 { X: right, Y: cy - max_h * 0.5 } };
         let Ok(paint) = t.CreateLinearGradientBrush(&props, None, &stops) else { return };
         let x_of = |i: usize| left + i as f32 * (bar_w + gap);

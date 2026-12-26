@@ -20,6 +20,9 @@ impl App {
     /// Camera/mic indicators to show, camera first: (colour, icon, flag).
     pub(crate) fn privacy_colours(&self) -> Vec<(u32, Icon, u8)> {
         let mut v = Vec::new();
+        if !self.prefs.has(Part::Dots) {
+            return v;
+        }
         if self.privacy & privacy::CAMERA != 0 {
             v.push((CAMERA_GREEN, Icon::Camera, privacy::CAMERA));
         }
@@ -345,7 +348,7 @@ impl App {
         let s = self.dpi_scale;
         let w = self.layout.0 * s;
         let cx = self.px_w as f32 / 2.0;
-        let (left, right) = (cx - w / 2.0, cx + w / 2.0);
+        let left = cx - w / 2.0;
         let h = 32.0 * s;
         let (art_x, art, round) = self.closed_art();
         let size = art * s;
@@ -353,9 +356,8 @@ impl App {
         if !flying {
             self.draw_art(t, brush, session, left + art_x * s, (h - size) / 2.0, size, round * s, alpha, false);
         }
-        let wave_right = right - if self.pill() { 13.0 } else { 14.0 } * s;
-        self.draw_waveform(t, brush, wave_right, h / 2.0, 2.5 * s, 2.0 * s, 16.0 * s, alpha);
-        let wave_w = WAVE_BARS as f32 * 4.5 * s;
+        self.draw_closed_wave(t, brush, alpha);
+        let (wave_right, _, wave_w, _) = self.closed_wave();
         let dots_right = wave_right - wave_w - 8.0 * s;
         let dots_right = dots_right - self.draw_timer_chip(t, brush, dots_right, h / 2.0, alpha);
         self.draw_privacy_dots(t, brush, dots_right, h / 2.0, alpha);
@@ -391,6 +393,23 @@ impl App {
             song(&self.song_was.0, &self.song_was.1, -13.0 * new * s, alpha * (1.0 - new));
         }
         song(&session.title, &session.artist, 13.0 * (1.0 - new) * s, alpha * new);
+    }
+
+    /// Where its waveform is: the right end, the middle, and how wide and tall, px.
+    pub(crate) fn closed_wave(&self) -> (f32, f32, f32, f32) {
+        let s = self.dpi_scale;
+        let right = self.px_w as f32 / 2.0 + self.layout.0 * s / 2.0;
+        // Without it what's beside it goes to the end.
+        let wide = if self.prefs.has(Part::Wave) { WAVE_BARS as f32 * 4.5 } else { -8.0 };
+        (right - if self.pill() { 13.0 } else { 14.0 } * s, 32.0 * s / 2.0, wide * s, 16.0 * s)
+    }
+
+    pub(crate) unsafe fn draw_closed_wave(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+        if self.by_hand || !self.prefs.has(Part::Wave) {
+            return; // `put_bars` does it, once the rest is there
+        }
+        let (s, (right, cy, _, tall)) = (self.dpi_scale, self.closed_wave());
+        self.draw_waveform(t, brush, right, cy, 2.5 * s, 2.0 * s, tall, alpha);
     }
 
     /// The new-song pop-up: [art] title / artist … time left, waveform.

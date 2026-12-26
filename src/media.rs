@@ -28,8 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub const WM_MEDIA_UPDATE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 
 /// Album art sizes, in pixels. Big enough for the hover card at 300% scaling.
-const ART_BIG: u32 = 192;
-const ART_SMALL: u32 = 64;
+pub(crate) const ART_BIG: u32 = 192;
+pub(crate) const ART_SMALL: u32 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
@@ -54,8 +54,18 @@ pub struct Art {
     pub small_size: u32,
     /// A bright colour taken from the artwork (for the waveform), RGB 0..1.
     pub accent: [f32; 3],
-    /// The artwork's average colour, light enough to read on black: the new look's accent.
-    pub average: [f32; 3],
+    /// Its main colour, light enough to read on dark: the new look's accent.
+    pub bright: [f32; 3],
+    /// Its two main colours, deep: the theme's (theme.rs).
+    pub two: [[f32; 3]; 2],
+}
+
+impl Art {
+    /// From a cover's pixels, ART_BIG and ART_SMALL large.
+    pub(crate) fn made(key: u64, big: Vec<u8>, small: Vec<u8>) -> Art {
+        let (accent, (two, bright)) = (accent_colour(&small), crate::theme::colours_of(&small));
+        Art { key, big, big_size: ART_BIG, small, small_size: ART_SMALL, accent, bright, two }
+    }
 }
 
 #[derive(Clone)]
@@ -90,6 +100,18 @@ pub struct Session {
     /// The song hasn't been heard yet (songclock.rs): `position` stands still.
     pub held: bool,
     pub art: Option<Arc<Art>>,
+}
+
+impl Session {
+    /// Does this look the same as `was` on the notch? A song that plays goes on by itself; a
+    /// position that's off by more than that shows.
+    pub(crate) fn looks_like(&self, was: &Session, now: Instant) -> bool {
+        let words = |s: &Session| (s.id.clone(), s.app_name.clone(), s.title.clone(), s.artist.clone(), s.album.clone());
+        let can = |s: &Session| (s.status, s.can_play_pause, s.can_next, s.can_prev, s.can_seek, s.shuffle, s.repeat, s.held);
+        words(self) == words(was) && can(self) == can(was) && self.duration == was.duration && self.rate == was.rate
+            && self.art.as_ref().map(|a| a.key) == was.art.as_ref().map(|a| a.key)
+            && (self.position_at(now) - was.position_at(now)).abs() < 0.01
+    }
 }
 
 /// How long a position correction takes to blend in.
@@ -549,9 +571,7 @@ impl Reader {
         };
         let big = resize(ART_BIG)?;
         let small = resize(ART_SMALL)?;
-        let accent = accent_colour(&small);
-        let average = average_colour(&small);
-        Some(Art { key, big, big_size: ART_BIG, small, small_size: ART_SMALL, accent, average })
+        Some(Art::made(key, big, small))
     }
 
     /// Forward a button press to the app.
@@ -700,26 +720,6 @@ fn accent_colour(pixels: &[u8]) -> [f32; 3] {
     let lift = (0.85 / max).max(1.0); // brighten dark colours
     [(r * lift).min(1.0), (g * lift).min(1.0), (b * lift).min(1.0)]
 }
-
-/// The artwork's average colour, brightened until it reads on black. Its hue and strength stay.
-fn average_colour(pixels: &[u8]) -> [f32; 3] {
-    let mut sum = [0.0f32; 3];
-    for px in pixels.as_chunks::<4>().0 {
-        for (s, v) in sum.iter_mut().zip([px[2], px[1], px[0]]) {
-            *s += v as f32;
-        }
-    }
-    let most = sum[0].max(sum[1]).max(sum[2]);
-    if most <= 0.0 {
-        return [READABLE; 3]; // all black
-    }
-    let mean = most / (pixels.len() / 4) as f32 / 255.0;
-    let lift = READABLE.max(mean) / most;
-    sum.map(|v| (v * lift).min(1.0))
-}
-
-/// How bright the strongest channel of `average_colour` is at least.
-const READABLE: f32 = 0.82;
 
 #[cfg(test)]
 #[path = "tests/media.rs"]

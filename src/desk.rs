@@ -42,7 +42,7 @@ thread_local! {
     /// Sent when Explorer restarts: it has forgotten our strip of the screen.
     static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The bar's window, the dock's and the strip's behind it, to keep on top.
-    pub(crate) static WINDOWS: std::cell::Cell<[isize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    pub(crate) static WINDOWS: std::cell::Cell<[isize; 4]> = const { std::cell::Cell::new([0; 4]) };
     /// The window being minimised: it's as good as gone, though Windows still counts it.
     static LEAVING: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
@@ -61,6 +61,9 @@ struct Shown {
 
 pub(crate) struct Desk {
     pub(crate) sheet: Sheet,
+    /// The strip it's in, with `tone` on it: below it, as the dock's is, or it would hide what its
+    /// pieces are made of. It takes the clicks beside them.
+    strip: Sheet,
     shown: Option<Shown>,
     pub(crate) hits: Vec<(f32, f32, BarItem)>,
     hover: Option<BarItem>,
@@ -108,9 +111,6 @@ pub(crate) struct Desk {
     pub(crate) dock: DockView,
     pub(crate) tray: TrayHost,
     pub(crate) apps: apps::Apps,
-    pub(crate) notes: notes::Notes,
-    /// When the newest notification came that you've seen.
-    pub(crate) seen: i64,
     /// Windows' own Start, kept out of sight.
     pub(crate) theirs: winstart::Theirs,
     /// Windows' taskbar, to know when Explorer has made a new one.
@@ -121,7 +121,7 @@ impl Drop for Desk {
     fn drop(&mut self) {
         // SAFETY: our own strip of the screen, given back once.
         unsafe {
-            WINDOWS.with(|h| h.set([0; 3]));
+            WINDOWS.with(|h| h.set([0; 4]));
             self.tray.aside(|| SHAppBarMessage(ABM_REMOVE, &mut strip(self.sheet.hwnd)));
             dock::widen(false);
         }
@@ -301,6 +301,7 @@ impl App {
         self.desk = if self.prefs.redesigned { self.new_desk().ok() } else { None };
         self.update_key_catcher();
         if self.desk.is_some() {
+            dock::stand_in(self.prefs.has(Part::Dock));
             self.place_bar(true);
             self.update_hiding();
         }
@@ -318,9 +319,10 @@ impl App {
 
     unsafe fn new_desk(&self) -> Result<Desk> {
         let sheet = Sheet::new(w!("OpenNotchBar"), bar_proc, WS_EX_NOACTIVATE)?;
+        let below = Sheet::new(w!("OpenNotchBarStrip"), dock_view::strip_proc, WS_EX_NOACTIVATE)?;
         TASKBAR_CREATED.with(|m| m.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
         let dock = DockView::new(sheet.hwnd, self.prefs.dock.clone())?;
-        WINDOWS.with(|w| w.set([sheet.hwnd, dock.sheet.hwnd, dock.strip.hwnd].map(|h| h.0 as isize)));
+        WINDOWS.with(|w| w.set([sheet.hwnd, below.hwnd, dock.sheet.hwnd, dock.strip.hwnd].map(|h| h.0 as isize)));
         Ok(Desk {
             shown: None,
             hits: Vec::new(),
@@ -353,11 +355,10 @@ impl App {
             dock,
             tray: TrayHost::start(sheet.hwnd, WM_MENU),
             apps: apps::Apps::default(),
-            notes: notes::Notes::start(sheet.hwnd, WM_MENU),
             theirs: winstart::Theirs::start(HWND(window::NOTCH_HWND.with(|h| h.get()) as *mut _)),
-            seen: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64),
             taskbar: dock::taskbar().map(|h| h.0 as isize),
             sheet,
+            strip: below,
         })
     }
 
@@ -370,7 +371,7 @@ impl App {
         let h = (BAR_H * self.dpi_scale).round() as i32;
         let mut data = strip(desk.sheet.hwnd);
         // A bar that hides leaves the whole screen to the windows.
-        let keep = !self.prefs.bar_hides;
+        let keep = !self.prefs.no_bar();
         desk.tray.aside(|| {
             if !keep {
                 if desk.strip_taken {
@@ -387,12 +388,15 @@ impl App {
             SHAppBarMessage(ABM_SETPOS, &mut data);
         });
         desk.strip_taken = keep;
-        if desk.sheet.fit((m.right - m.left, h)).is_err() {
-            return;
+        for part in [&mut desk.sheet, &mut desk.strip] {
+            if part.fit((m.right - m.left, h)).is_err() {
+                return;
+            }
+            let _ = SetWindowPos(part.hwnd, None, m.left, m.top, part.size.0, h, SWP_NOACTIVATE | SWP_NOZORDER);
         }
-        let _ = SetWindowPos(desk.sheet.hwnd, None, m.left, m.top, desk.sheet.size.0, h, SWP_NOACTIVATE | SWP_NOZORDER);
         desk.shown = None;
         desk.dock.look();
+        let _ = self.draw_bar_strip();
         self.refresh_bar();
         self.show_bar(!self.covered_whole());
     }
@@ -400,20 +404,45 @@ impl App {
     /// Match the taskbar and the bar to whether they hide.
     pub(crate) unsafe fn update_hiding(&mut self) {
         let Some(desk) = &mut self.desk else { return };
-        let hide = self.prefs.dock_hides;
+        let hide = self.prefs.dock_hides && self.prefs.has(Part::Dock);
         desk.dock.hides = hide;
         desk.known.clear(); // windows end elsewhere now
         desk.look_again();
         self.place_bar(false);
         dock::widen(hide);
         if let Some(desk) = &mut self.desk {
-            desk.hiding.follow(!self.prefs.bar_hides);
-            desk.dock.hiding.follow(!hide);
+            for (hiding, hides) in [(&mut desk.hiding, self.prefs.bar_hides), (&mut desk.dock.hiding, hide)] {
+                if !hides && hiding.hidden() {
+                    hiding.slide(true);
+                }
+            }
         }
+        self.watch_edges();
         self.set_bar_mode(self.covered && !self.hovered);
         self.covered = !self.covered;
         self.check_covered();
         self.start_animation();
+    }
+
+    /// The bar, the dock or Start was switched on or off. Without the dock Windows' own taskbar is
+    /// there again, and without Start its Windows key.
+    pub(crate) unsafe fn update_parts(&mut self) {
+        dock::stand_in(self.prefs.has(Part::Dock));
+        if self.desk.is_none() {
+            return;
+        }
+        self.close_menu(false);
+        self.close_start(false);
+        self.update_key_catcher();
+        self.update_hiding();
+        if let Some(desk) = &mut self.desk {
+            desk.shown = None;
+            desk.dock.look();
+        }
+        self.dock_changed(); // its Start button goes with Start
+        self.position_window();
+        self.refresh_bar();
+        self.redraw();
     }
 
     /// Hidden behind full-screen apps, like the notch.
@@ -424,10 +453,8 @@ impl App {
             self.peek.want(None);
         }
         if let Some(desk) = &self.desk {
-            let how = if on { SW_SHOWNOACTIVATE } else { SW_HIDE };
-            glass::show_window(desk.sheet.hwnd, how);
-            for part in [&desk.dock.strip, &desk.dock.sheet] {
-                glass::show_window(part.hwnd, how);
+            for (sheet, part) in [(&desk.sheet, Part::Bar), (&desk.strip, Part::Bar), (&desk.dock.strip, Part::Dock), (&desk.dock.sheet, Part::Dock)] {
+                glass::show_window(sheet.hwnd, if on && self.prefs.has(part) { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
             if on {
                 stay_on_top(self.hwnd);
@@ -479,11 +506,13 @@ impl App {
         let (all, any) = windows_on(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY));
         // Nor is there over a full-screen app: that shows between them.
         let over = self.over_full.is_some();
-        let (bar_hides, dock_hides) = (self.prefs.bar_hides || over, self.prefs.dock_hides || over);
+        let (bar_hides, dock_hides) = (self.prefs.no_bar() || over, self.prefs.no_dock() || over);
         let Some(desk) = &mut self.desk else { return false };
         // The dock comes out over an empty desktop, and goes again when something opens.
         let came = std::mem::replace(&mut desk.dock.alone, !any) == any && dock_hides;
         // Behind something that hides there is no strip to fill, nor one to leave behind.
+        let plain = !self.prefs.has(Part::Strips);
+        let (bar_hides, dock_hides) = (bar_hides || plain, dock_hides || plain);
         if bar_hides {
             desk.tone.clear();
         }
@@ -563,16 +592,20 @@ impl App {
         if self.follow_windows() {
             self.start_animation();
         }
-        let front = self.front_app();
+        let front = self.front_window();
         if self.leave_minimised(front) {
             return;
         }
-        let items = self.prefs.bar.clone();
+        self.update_notes();
+        let mut items = self.prefs.bar.clone();
+        if !self.prefs.has(Part::Start) {
+            items.retain(|i| !matches!(i, BarItem::Start | BarItem::Search));
+        }
         let clock = if items.contains(&BarItem::Clock) { date_and_time(&self.clock) } else { String::new() };
         let battery = self.battery.map(|b| (b.percent, b.charging));
         let Some(desk) = &mut self.desk else { return };
         let mut other = false;
-        match desk.dock.in_menu(front) {
+        match desk.dock.in_menu(front, self.prefs.has(Part::Dock) && !missing::busy()) {
             Some(true) => {
                 let was = HWND(desk.front.0 as *mut _);
                 let there = IsWindowVisible(was).as_bool() && !IsIconic(was).as_bool();
@@ -584,7 +617,7 @@ impl App {
             None => {}
         }
         // After one of its menus the taskbar itself is in front: that's no app.
-        if desk.front.0 != front.0 as isize && !front.is_invalid() && dock::taskbar() != Some(front) && !winstart::is(front) {
+        if desk.front.0 != front.0 as isize && !front.is_invalid() && !missing::theirs(front) && !winstart::is(front) {
             let mut pid = 0;
             GetWindowThreadProcessId(front, Some(&mut pid));
             if pid != std::process::id() {
@@ -607,9 +640,8 @@ impl App {
         if other {
             desk.dock.front = desk.front.0;
         }
-        let bell = items.contains(&BarItem::Bell);
-        desk.notes.set_wanted(bell);
-        let shown = Shown { news: bell && desk.notes.newest() > desk.seen, app: desk.front.1.clone(), lang: if items.contains(&BarItem::Lang) { language(front) } else { None }, clock, battery, items };
+        let bell = items.contains(&BarItem::Bell) && self.prefs.has(Part::Bar);
+        let shown = Shown { news: bell && self.notes.newest() > self.notes_seen, app: desk.front.1.clone(), lang: if items.contains(&BarItem::Lang) { language(front) } else { None }, clock, battery, items };
         let changed = desk.shown.as_ref() != Some(&shown);
         if changed {
             if let Some(was) = desk.shown.replace(shown.clone()) {
@@ -642,30 +674,39 @@ impl App {
         let open = self.menu.as_ref().is_some_and(|m| m.kind == Kind::Tray && !m.closing());
         let all = |d: &Desk| d.glow.iter().chain(&d.reach).chain([&d.press, &d.name, &d.arrow, &d.dot]).all(Spring::is_settled) && d.ring.is_none() && d.rolling <= 0.0;
         desk.arrow.set_target(if open { 100.0 } else { 0.0 }, spring::MOVE);
-        let used = desk.hover.is_some() || self.menu.as_ref().is_some_and(|m| m.kind != Kind::App);
-        if self.over_full.is_none() && self.quitting.is_none() {
-            desk.hiding.follow(used || !self.prefs.bar_hides);
-        }
         let hiding = desk.hiding.step(dt);
         if self.over_full == Some(false) && desk.hiding.gone() {
             self.end_over();
             return false;
         }
         let Some(desk) = &mut self.desk else { return false };
-        if all(desk) && desk.tone.is_settled() && !hiding {
+        let fading = desk.tone.step(dt);
+        if fading {
+            let _ = self.draw_bar_strip();
+        }
+        let Some(desk) = &mut self.desk else { return false };
+        if !fading {
+            desk.strip.rest();
+        }
+        if all(desk) && !hiding {
             desk.sheet.rest();
-            return false;
+            return fading;
         }
         desk.glow.iter_mut().chain(&mut desk.reach).chain([&mut desk.press, &mut desk.name, &mut desk.arrow, &mut desk.dot]).for_each(|g| g.step(dt));
         desk.ring = desk.ring.map(|t| t + dt).filter(|t| *t < RING_S);
         desk.rolling -= dt;
-        desk.tone.step(dt);
-        let moving = !all(desk) || !desk.tone.is_settled() || hiding;
+        let moving = !all(desk) || hiding;
         let _ = self.draw_bar();
         if let Some(desk) = self.desk.as_ref().filter(|_| !moving) {
             desk.sheet.rest();
         }
-        moving
+        moving || fading
+    }
+
+    unsafe fn draw_bar_strip(&self) -> Result<()> {
+        let Some(desk) = &self.desk else { return Ok(()) };
+        self.on_sheet(&desk.strip, |t, brush| self.draw_tone(t, brush, &desk.tone, desk.strip.size))?;
+        desk.strip.show(None, 1.0)
     }
 
     /// Draw both anew, as they are.
@@ -733,13 +774,6 @@ impl App {
         let ends = [desk.reach[0].value.max(0.0), w - desk.reach[1].value.max(0.0)];
         let mut hits = Vec::new();
         self.on_sheet(&desk.sheet, |t, brush| {
-            self.draw_tone(t, brush, &desk.tone, desk.sheet.size);
-            if desk.hiding.hidden() {
-                // What the pointer finds at the edge: too faint to see. Not over the corner where
-                // a maximised window has its close button.
-                self.ink(0x000000, 1.0 / 255.0);
-                t.FillRectangle(&rect(0.0, 0.0, w - if desk.below == 0 { 0.0 } else { 150.0 * s }, 2.0), brush);
-            }
             t.SetTransform(&Matrix3x2::translation(0.0, -desk.hiding.away() * (h + 2.0)));
             if ends[0] > 1.0 {
                 self.draw_island(t, brush, (0.0, ends[0]), h, (false, true), None);
@@ -756,7 +790,8 @@ impl App {
                         self.ink(0xFFFFFF, 0.16 * on);
                         self.round_box(t, brush, rect(x0 + 1.0 * s, 3.0 * s, x1 - 1.0 * s, h - 4.0 * s), 9.0);
                     }
-                    hits.push((x0, x1, item));
+                    // The one in the corner goes on to the screen's edge, where a pointer that's thrown there ends.
+                    hits.push((if x0 <= 6.0 * s { 0.0 } else { x0 }, if x1 >= w - 6.0 * s { w } else { x1 }, item));
                 }
                 self.ink(0xFFFFFF, 0.88 + 0.12 * on);
                 // Each icon does its own thing under the pointer, and gives when it's pressed.
@@ -834,6 +869,55 @@ impl App {
         desk.sheet.show(None, 1.0)
     }
 
+    /// Look where the pointer is for as long as the bar or the dock hides.
+    pub(crate) unsafe fn watch_edges(&self) {
+        let hides = self.prefs.bar_hides && self.prefs.has(Part::Bar) || self.prefs.dock_hides && self.prefs.has(Part::Dock);
+        if self.desk.is_some() && hides && !self.fullscreen {
+            SetTimer(Some(self.hwnd), EDGE_TIMER, BAR_POLL_MS, None);
+        } else {
+            let _ = KillTimer(Some(self.hwnd), EDGE_TIMER);
+        }
+    }
+
+    /// Bring the bar or the dock out when the pointer rests at its edge, and let it go when it has left,
+    /// as `poll_bar` does for the notch. What hides lets everything through, so the edge and the
+    /// buttons of the window there stay in reach.
+    pub(crate) unsafe fn poll_edges(&mut self) {
+        let mut p = POINT::default();
+        if self.over_full.is_some() || self.quitting.is_some() || GetCursorPos(&mut p).is_err() {
+            return;
+        }
+        // Not while something is dragged there, like a window to the top of the screen.
+        let drags = [VK_LBUTTON, VK_RBUTTON].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0);
+        let (delay, now, s) = (Duration::from_millis(self.prefs.hover_ms as u64), Instant::now(), self.dpi_scale);
+        let on_notch = self.pointer_over_notch();
+        let menu = self.menu.as_ref().filter(|m| !m.closing()).map(|m| m.kind);
+        let mut moves = false;
+        if self.prefs.bar_hides && self.prefs.has(Part::Bar) {
+            let open = self.hovered;
+            let Some(desk) = &mut self.desk else { return };
+            let mut r = RECT::default();
+            let _ = GetWindowRect(desk.sheet.hwnd, &mut r);
+            let ends = (r.left + desk.reach[0].target.ceil() as i32, r.right - desk.reach[1].target.ceil() as i32);
+            let hidden = desk.hiding.hidden();
+            let there = on_bar(p, r, ends, hidden) && !(hidden && (on_notch || drags));
+            let keep = menu.is_some_and(|m| m != Kind::App) || !hidden && (open || drags);
+            moves |= desk.hiding.point(there, keep, delay, now);
+            // It came out under a pointer that hasn't moved since, which nobody tells it of.
+            let x = (p.x - r.left) as f32;
+            let item = if there && !hidden { desk.hits.iter().find(|h| x >= h.0 && x < h.1).map(|h| h.2) } else { None };
+            if !hidden && desk.hover != item {
+                self.bar_hover(item);
+            }
+        }
+        if let Some(desk) = &mut self.desk {
+            moves |= desk.dock.point(p, drags, menu == Some(Kind::App), delay, now, s);
+        }
+        if moves {
+            self.start_animation();
+        }
+    }
+
     unsafe fn bar_hover(&mut self, to: Option<BarItem>) {
         let Some(desk) = &mut self.desk else { return };
         if desk.hover != to {
@@ -872,6 +956,18 @@ impl App {
     }
 }
 
+/// So far from the edge, px, the pointer still is at it.
+pub(crate) const EDGE: i32 = 2;
+
+/// Is the pointer where the bar comes out, all along the top of its screen `r`? What brought it out keeps
+/// it there; so do its pieces, which reach in to `ends`, and a little below them, as with the notch's line.
+fn on_bar(p: POINT, r: RECT, ends: (i32, i32), hidden: bool) -> bool {
+    if p.x < r.left || p.x >= r.right || p.y < r.top {
+        return false;
+    }
+    p.y < r.top + EDGE || !hidden && p.y < r.bottom + 4 && (p.x < ends.0 || p.x >= ends.1)
+}
+
 extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -881,10 +977,6 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 window::with_app(|app| {
                     let item = app.desk.as_ref().and_then(|d| d.hits.iter().find(|(a, b, _)| x >= *a && x < *b).map(|h| h.2));
                     app.bar_hover(item);
-                    if let Some(desk) = app.desk.as_mut().filter(|d| d.hiding.hidden()) {
-                        desk.hiding.at_edge(true);
-                        app.start_animation();
-                    }
                     if let Some(desk) = app.desk.as_mut().filter(|d| !d.tracking) {
                         desk.tracking = dock_view::watch_leave(hwnd);
                     }
@@ -895,10 +987,8 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 window::with_app(|app| {
                     if let Some(desk) = &mut app.desk {
                         desk.tracking = false;
-                        desk.hiding.at_edge(false);
                     }
                     app.bar_hover(None);
-                    app.start_animation(); // it may hide now
                 });
                 return LRESULT(0);
             }
@@ -913,6 +1003,9 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             WM_MENU => {
                 window::with_app(|app| {
                     app.menu_changed();
+                    if wparam.0 == tray_host::ICONS {
+                        return;
+                    }
                     app.refresh_bar();
                     app.start_changed();
                     app.choose_ready();

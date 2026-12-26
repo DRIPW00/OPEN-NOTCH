@@ -1,7 +1,7 @@
 //! How much of your plan with other AI tools is used, beside Claude's (claude.rs): ChatGPT's Codex,
 //! GitHub Copilot and Google's Antigravity. Each is asked with the sign-in its own tool keeps on
 //! this PC, only for this, and only once it's switched on (Settings > AI). A sign-in is never
-//! renewed or changed here: that's for the tool it belongs to. As gently as Claude: every 3 minutes
+//! renewed or changed here: that's for the tool it belongs to, which connect.rs has do it. As gently as Claude: every 3 minutes
 //! while its page is open, else every 10 (`every`), and much less after "too many requests".
 //! Numbers that are shown were fetched by us; nothing is kept on disk.
 //!
@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -21,6 +21,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::claude::{self, field, State};
+use crate::connect;
 use crate::gfx::Icon;
 use crate::when;
 
@@ -75,29 +76,47 @@ enum Say {
     Want(Vec<Who>),
     /// The page is open.
     Fast(bool),
+    /// Game mode: ask nothing until it's over.
+    Rest(bool),
+    /// It was set up just now: ask it.
+    Again(Who),
 }
 
-/// Is there a sign-in to ask with? Whether it still works shows once it's asked. Settings wants to
-/// know at every frame, and looking through PATH takes 1 ms: so it's looked for every 2 seconds.
-pub(crate) fn signed_in(who: Who) -> bool {
+/// Is its tool on this PC? Settings wants to know at every frame, and looking through PATH takes
+/// 1 ms: so it's looked for every 2 seconds.
+pub(crate) fn has_tool(who: Who) -> bool {
     static SEEN: Mutex<Vec<(Who, Instant, bool)>> = Mutex::new(Vec::new());
     let Ok(mut seen) = SEEN.lock() else { return false };
     seen.retain(|s| s.1.elapsed() < Duration::from_secs(2));
     if let Some(s) = seen.iter().find(|s| s.0 == who) {
         return s.2;
     }
-    let there = look_for(who);
+    let there = connect::find(who).is_some();
     seen.push((who, Instant::now(), there));
     there
 }
 
-fn look_for(who: Who) -> bool {
+/// Is there a sign-in, by looking on this PC only? Whether it still works shows once it's asked.
+/// Takes a moment: Google's tool has to be started for it.
+pub(crate) fn signed_in_now(who: Who) -> bool {
     match who {
         Who::Claude => claude::present(),
         Who::Codex => codex_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|t| codex_sign_in(&t).is_some()),
-        Who::Copilot => copilot_token().is_some() || gh().is_some(),
-        Who::Antigravity => agy().is_some(),
+        Who::Copilot => copilot_token().is_some() || gh_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|t| gh_knows(&t)),
+        Who::Antigravity => connect::find(who).is_some_and(|agy| agy_status(&agy) == Some(true)),
     }
+}
+
+/// What a sign-in is kept in, as it is now: it's no use asking again with one that was refused, or
+/// without any, until this has changed. Google's isn't in a file.
+pub(crate) fn mark(who: Who) -> Vec<Option<(std::time::SystemTime, u64)>> {
+    let files = match who {
+        Who::Codex => vec![codex_file()],
+        Who::Copilot => ["apps.json", "hosts.json"].map(|f| Some(copilot_folder()?.join(f))).into_iter().chain([gh_file()]).collect(),
+        Who::Claude => vec![claude::creds_path()],
+        Who::Antigravity => Vec::new(),
+    };
+    files.into_iter().map(|f| std::fs::metadata(f?).ok().and_then(|m| Some((m.modified().ok()?, m.len())))).collect()
 }
 
 /// Asks nothing, and has no thread, until something is switched on.
@@ -131,6 +150,22 @@ impl Monitor {
         }
     }
 
+    /// It has a sign-in now: ask with it, and say so meanwhile.
+    pub(crate) fn again(&self, who: Who) {
+        if let Ok(mut plans) = self.plans.lock() {
+            plans.insert(who, Plan::default());
+        }
+        if let Some(say) = &self.say {
+            let _ = say.send(Say::Again(who));
+        }
+    }
+
+    pub(crate) fn rest(&self, on: bool) {
+        if let Some(say) = &self.say {
+            let _ = say.send(Say::Rest(on));
+        }
+    }
+
     pub(crate) fn get(&self, who: Who) -> Plan {
         self.plans.lock().ok().and_then(|p| p.get(&who).cloned()).unwrap_or_default()
     }
@@ -142,24 +177,56 @@ fn every(who: Who, fast: bool, strikes: u32) -> Duration {
     claude::poll_every(fast, strikes) * if who == Who::Antigravity { 3 } else { 1 }
 }
 
+/// Without a sign-in, look for one this often while the page is open: you may be signing in just
+/// now, and nobody should wait for the next time it'd be asked.
+const LOOK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
+
+/// How it went the last time.
+struct Asked {
+    at: Instant,
+    /// How often in a row it said "too many".
+    strikes: u32,
+    /// There was no sign-in, or it was refused: what it was kept in then.
+    without: Option<Vec<Option<(std::time::SystemTime, u64)>>>,
+}
+
+impl Asked {
+    /// How long until it's asked again.
+    fn left(&self, who: Who, fast: bool) -> Duration {
+        let period = match &self.without {
+            // Its own tool only looks on this PC.
+            Some(_) if who == Who::Antigravity && fast => LOOK,
+            Some(was) if *was != mark(who) => Duration::ZERO,
+            _ => every(who, fast, self.strikes),
+        };
+        period.saturating_sub(self.at.elapsed())
+    }
+
+    /// ...and until it's worth a look whether that has changed.
+    fn wake(&self, who: Who, fast: bool) -> Duration {
+        let left = self.left(who, fast);
+        if self.without.is_some() && fast { left.min(LOOK) } else { left }
+    }
+}
+
 fn run(said: &Receiver<Say>, plans: &Mutex<HashMap<Who, Plan>>, notify: isize) {
-    let (mut want, mut fast) = (Vec::new(), false);
-    // When each was asked last, and how often in a row it said "too many".
-    let mut asked: HashMap<Who, (Instant, u32)> = HashMap::new();
+    let (mut want, mut fast, mut rests) = (Vec::new(), false, false);
+    let mut asked: HashMap<Who, Asked> = HashMap::new();
     loop {
-        for who in &want {
-            let (last, strikes) = asked.get(who).map_or((None, 0), |a| (Some(a.0), a.1));
-            if last.is_some_and(|l| l.elapsed() < every(*who, fast, strikes)) {
+        for who in want.iter().filter(|_| !rests) {
+            let strikes = asked.get(who).map_or(0, |a| a.strikes);
+            if asked.get(who).is_some_and(|a| !a.left(*who, fast).is_zero()) {
                 continue;
             }
+            let now = mark(*who);
             let answer = match who {
                 Who::Claude => continue, // by claude.rs
                 Who::Codex => ask_codex(),
                 Who::Copilot => ask_copilot(),
                 Who::Antigravity => ask_antigravity(),
             };
-            let limited = answer == Answer::Limited;
-            asked.insert(*who, (Instant::now(), if limited { (strikes + 1).min(4) } else { 0 }));
+            let strikes = if answer == Answer::Limited { (strikes + 1).min(4) } else { 0 };
+            asked.insert(*who, Asked { at: Instant::now(), strikes, without: (answer == Answer::NoLogin).then_some(now) });
             if let Ok(mut plans) = plans.lock() {
                 let plan = plans.entry(*who).or_default();
                 *plan = after(plan, answer, when::unix_now());
@@ -167,14 +234,16 @@ fn run(said: &Receiver<Say>, plans: &Mutex<HashMap<Who, Plan>>, notify: isize) {
             // SAFETY: a plain message; a window that's gone just fails.
             let _ = unsafe { PostMessageW(Some(HWND(notify as *mut _)), WM_AI, WPARAM(0), LPARAM(0)) };
         }
-        let next = want.iter().filter_map(|w| Some((w, asked.get(w)?))).map(|(w, (l, strikes))| every(*w, fast, *strikes).saturating_sub(l.elapsed())).min();
+        let next = want.iter().filter(|_| !rests).filter_map(|w| Some(asked.get(w)?.wake(*w, fast))).min();
         match said.recv_timeout(next.unwrap_or(Duration::from_secs(3600)).max(Duration::from_millis(50))) {
             Ok(Say::Want(now)) => {
                 // One switched off and on again is asked at once.
-                asked.retain(|who, a| now.contains(who) || a.1 > 0);
+                asked.retain(|who, a| now.contains(who) || a.strikes > 0);
                 want = now;
             }
             Ok(Say::Fast(on)) => fast = on,
+            Ok(Say::Rest(on)) => rests = on,
+            Ok(Say::Again(who)) => drop(asked.remove(&who)),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -197,6 +266,7 @@ fn after(was: &Plan, answer: Answer, now: i64) -> Plan {
     let mut plan = match answer {
         Answer::Is(plan) => Plan { updated: now, state: if plan.limits.is_empty() { State::NoLimits } else { State::Ok }, ..plan },
         Answer::NoLogin => Plan { state: State::NoLogin, ..Plan::default() },
+        Answer::Limited if was.updated == 0 => Plan { state: State::Busy, ..was.clone() },
         Answer::Limited => was.clone(),
         Answer::Error => Plan { state: State::Error, ..was.clone() },
     };
@@ -318,9 +388,13 @@ fn span(secs: i64) -> String {
 
 const COPILOT: &str = "copilot_internal/user";
 
+fn copilot_folder() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("github-copilot"))
+}
+
 /// The sign-in Copilot's own plug-ins keep (JetBrains, Neovim, Vim).
 fn copilot_token() -> Option<String> {
-    let folder = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("github-copilot");
+    let folder = copilot_folder()?;
     ["apps.json", "hosts.json"].iter().find_map(|f| {
         let text = std::fs::read_to_string(folder.join(f)).ok()?;
         github_token(&text).map(str::to_string)
@@ -336,14 +410,15 @@ fn github_token(text: &str) -> Option<&str> {
     })
 }
 
-fn gh() -> Option<PathBuf> {
-    in_path("gh.exe")
+/// Where GitHub's tool says who's signed in. (The sign-in itself Windows keeps for it.)
+fn gh_file() -> Option<PathBuf> {
+    let own = std::env::var_os("GH_CONFIG_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
+    Some(own.or_else(|| Some(PathBuf::from(std::env::var_os("APPDATA")?).join("GitHub CLI")))?.join("hosts.yml"))
 }
 
-/// A command line tool, by its full path: by its name alone, one that lies beside our exe would
-/// run instead.
-fn in_path(tool: &str) -> Option<PathBuf> {
-    folders(&std::env::var("PATH").ok()?).into_iter().map(|p| p.join(tool)).find(|p| p.is_file())
+/// Is there someone for github.com itself in that file?
+fn gh_knows(text: &str) -> bool {
+    text.lines().skip_while(|l| l.trim_end() != "github.com:").skip(1).take_while(|l| l.starts_with(char::is_whitespace)).any(|l| l.trim_start().starts_with("user:"))
 }
 
 /// Runs a service's own tool, unseen, and waits for it. It uses its own sign-in, which we never
@@ -364,19 +439,13 @@ fn ended(tool: &mut Command) -> Option<Output> {
     child.wait_with_output().ok()
 }
 
-/// The folders in PATH. Not by `split_paths`: a single stray quote mark, which some installers
-/// leave there, makes it take all that follows for one folder.
-fn folders(path: &str) -> Vec<PathBuf> {
-    path.split(';').map(|p| PathBuf::from(p.trim().trim_matches('"'))).filter(|p| p.is_absolute()).collect()
-}
-
 fn ask_copilot() -> Answer {
     if let Some(token) = copilot_token() {
         let headers = format!("Authorization: token {token}\r\nAccept: application/json\r\n");
         let Some((status, body)) = claude::https("GET", "api.github.com", &format!("/{COPILOT}"), &headers, "") else { return Answer::Error };
         return by_status(status, || copilot_plan(&body));
     }
-    let Some(gh) = gh() else { return Answer::NoLogin };
+    let Some(gh) = connect::find(Who::Copilot) else { return Answer::NoLogin };
     let Some(out) = ended(Command::new(gh).args(["api", COPILOT])) else { return Answer::Error };
     if out.status.success() {
         return copilot_plan(&String::from_utf8_lossy(&out.stdout)).map_or(Answer::Error, Answer::Is);
@@ -431,24 +500,30 @@ fn month_before(reset: i64) -> i64 {
 
 // ---- Antigravity: Google's plan
 
-/// Google's command line tool. Its setup puts it here, and in PATH only for programs started later.
-fn agy() -> Option<PathBuf> {
-    let own = || Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"agy\bin\agy.exe"));
-    in_path("agy.exe").or_else(|| own().filter(|p| p.is_file()))
+/// Google's command line tool. In its own folder, so it doesn't take another for a project of yours;
+/// and without updating itself, which is for you to start.
+fn run_agy(agy: &Path, args: [&str; 2]) -> Option<Output> {
+    ended(Command::new(agy).args(args).current_dir(agy.with_file_name("")).env("AGY_CLI_DISABLE_AUTO_UPDATE", "true"))
+}
+
+/// Is it signed in? This only looks. None: it can't say.
+fn agy_status(agy: &Path) -> Option<bool> {
+    match run_agy(agy, ["login", "--status"])?.status.code()? {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
 }
 
 fn ask_antigravity() -> Answer {
-    let Some(agy) = agy() else { return Answer::NoLogin };
-    // In its own folder, so it doesn't take another for a project of yours; and without updating
-    // itself, which is for you to start.
-    let run = |args: [&str; 2]| ended(Command::new(&agy).args(args).current_dir(agy.with_file_name("")).env("AGY_CLI_DISABLE_AUTO_UPDATE", "true"));
-    // This only looks. Asked for the numbers without a sign-in, it might open the browser for one.
-    match run(["login", "--status"]) {
-        Some(out) if out.status.success() => {}
-        Some(_) => return Answer::NoLogin,
+    let Some(agy) = connect::find(Who::Antigravity) else { return Answer::NoLogin };
+    // Asked for the numbers without a sign-in, it might open the browser for one.
+    match agy_status(&agy) {
+        Some(true) => {}
+        Some(false) => return Answer::NoLogin,
         None => return Answer::Error,
     }
-    let Some(out) = run(["usage", "--json"]) else { return Answer::Error };
+    let Some(out) = run_agy(&agy, ["usage", "--json"]) else { return Answer::Error };
     agy_said(out.status.success(), &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr))
 }
 

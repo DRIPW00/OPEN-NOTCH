@@ -1,9 +1,32 @@
 //! Is the full-screen app in front a game? Over a video or a presentation our keys and pop-ups
 //! go on working; in a game everything stays Windows', and we have no keyboard hook at all.
 
+use std::sync::{Condvar, Mutex};
+
 use windows::core::HSTRING;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+
+/// Game mode: something is full screen and nothing of ours shows (`App::update_rest`).
+static RESTS: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+pub(crate) fn rest(on: bool) {
+    if let Ok(mut rests) = RESTS.0.lock() {
+        *rests = on;
+    }
+    RESTS.1.notify_all();
+}
+
+pub(crate) fn resting() -> bool {
+    RESTS.0.lock().is_ok_and(|r| *r)
+}
+
+/// For a thread that looks at something again and again: wait here until game mode is over.
+pub(crate) fn wait() {
+    if let Ok(rests) = RESTS.0.lock() {
+        drop(RESTS.1.wait_while(rests, |r| *r));
+    }
+}
 
 /// Windows' own list of games it has seen running.
 const SEEN: &str = "System\\GameConfigStore\\Children";

@@ -7,7 +7,8 @@ use field::{Field, Focus, Typed};
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
 
 pub(crate) const TODO_TIMER: usize = 18;
-pub(crate) const COLOUR: u32 = 0x30D158;
+/// Not quite the camera's green: this one follows the theme.
+pub(crate) const COLOUR: u32 = 0x31D158;
 /// "Later" is this much, s.
 const LATER: i64 = 600;
 const BOX_H: f32 = 38.0;

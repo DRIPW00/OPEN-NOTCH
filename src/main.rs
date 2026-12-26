@@ -39,9 +39,9 @@ mod brightness;
 mod calendar;
 mod ear;
 mod edge;
-mod eye;
 mod frame;
 mod claude;
+mod connect;
 mod claude_view;
 mod clip;
 mod desk;
@@ -72,6 +72,8 @@ mod prefs_view;
 mod rest;
 mod music;
 mod notes;
+mod notes_view;
+mod osd;
 mod online;
 mod network_page;
 mod pics;
@@ -115,6 +117,7 @@ mod input;
 mod render;
 mod screen;
 mod shelf_ui;
+mod theme;
 mod sizes;
 mod sysinfo;
 mod tray;
@@ -133,6 +136,7 @@ use edge::{Edge, EDGES};
 use gfx::{rect, rgb, Gfx, Icon};
 use media::{Command, Media, MediaSnapshot, Repeat, Session, Status, WM_MEDIA_UPDATE};
 use music::{format_time, time_left};
+use settings::Part;
 use waveform::WAVE_BARS;
 use frame::{create_render_target, Made, find_dxgi_output, monitor_refresh_hz, run_message_loop};
 use window::{app_covers_screen, stay_on_top};
@@ -205,7 +209,7 @@ const TAB_GENERAL: usize = 0;
 const TAB_MOTION: usize = 1;
 const TAB_PAGES: usize = 2;
 /// Shown under About in Settings.
-const ABOUT_VERSION: &str = "V-R1.08";
+const ABOUT_VERSION: &str = "V-R2.0";
 const ABOUT_AUTHOR: &str = "DRIPWOO";
 /// The notch while files are dragged over it (the drop zone).
 const DROP: (f32, f32) = (CARD_W, 140.0);
@@ -263,6 +267,7 @@ const PAUSED_TIMER: usize = 11;
 const HELD_NOTE_FOR: Duration = Duration::from_secs(10);
 /// The music timer while lyrics move on screen (see update_ticker).
 const LYRICS_TICK_MS: u32 = 15;
+const WAVE_TICK_MS: u32 = 30;
 /// Extra Music page height for the lyrics block (line before, line sung, next line).
 /// ...and in the tall view.
 const LYRICS_TALL_H: f32 = 224.0;
@@ -276,6 +281,8 @@ const HOVER_TIMER: usize = 10;
 /// arrive; instead we check where it is every 100 ms. Resting on the bar for 0.75 s opens it.
 const BAR_POLL_TIMER: usize = 8;
 const BAR_POLL_MS: u32 = 100;
+/// The same for the top bar and the dock while they hide (`poll_edges`).
+const EDGE_TIMER: usize = 28;
 /// Posted (by the window-event hooks) to re-check whether an app covers the screen.
 const WM_CHECK_COVER: u32 = WM_APP + 11;
 /// Re-reads the keyboard language after the bar switched it.
@@ -318,6 +325,8 @@ pub enum Page {
     Clipboard,
     Timer,
     Todo,
+    /// Your notifications.
+    Notes,
 }
 
 /// What the closed notch's slider shows after a key press.
@@ -355,6 +364,17 @@ struct App {
     gfx: Made<Gfx>,
     mem_dc: HDC,
     bitmap: HBITMAP,
+    /// Its pixels (BGRA, rows from the top down).
+    bits: *mut u32,
+    /// What's under the closed notch's waveform, as long as `painted` is what's there.
+    under: Option<waveform::Under>,
+    /// That waveform is drawn by `put_bars`.
+    by_hand: bool,
+    /// How much of it the last frame drew on: its size then, and so many rows from the top.
+    drawn: (i32, i32, i32),
+    /// All of it was drawn at this size, with this line of the song on it: a frame may add to that
+    /// (`tick_music`).
+    painted: Option<(i32, i32, Option<u64>)>,
     px_w: i32,
     px_h: i32,
     /// Where the content goes for the notch's edge in the frame being drawn (edge.rs), so
@@ -374,8 +394,8 @@ struct App {
     last_frame: Option<Instant>,
     animating: bool,
     hovered: bool,
-    /// The accent picked in Windows (look.rs).
-    windows_accent: [f32; 3],
+    /// The cover's colours, for everything (theme.rs).
+    theme: theme::Theme,
     /// The new look's animations (look.rs).
     fx: RefCell<look::Fx>,
     /// The sound's level, for the waveform (meter.rs).
@@ -473,6 +493,7 @@ struct App {
     hud: Option<Hud>,
     /// Windows' pop-ups, the one we show, those waiting, and the numbers of all that are up.
     banner: Option<banner::Banner>,
+    osd: Option<osd::Osd>,
     pop: Option<toast::Pop>,
     waiting: Vec<banner::Toast>,
     known: Vec<u32>,
@@ -486,6 +507,10 @@ struct App {
     /// The button on the card the arrow keys are on.
     key_at: Option<Action>,
     todo: todo::Todo,
+    notes: notes::Notes,
+    notes_page: notes_view::NotesPage,
+    /// When the newest notification came that you've seen.
+    notes_seen: i64,
     online: Option<online::Online>,
     /// Picking something off the screen, and what's to be picked next.
     grab: Option<grab::Grab>,
@@ -560,6 +585,9 @@ struct App {
     /// The full-screen window in front, and whether it's a game: then everything is Windows'.
     full_app: isize,
     game: bool,
+    /// Game mode, now: something is full screen and nothing of ours shows, so nothing works
+    /// either (`update_rest`).
+    rests: bool,
     /// Shown for a moment over a full-screen app: a key changed the volume or the brightness.
     peeking: bool,
     /// The bar and the dock are shown over a full-screen app, with Start: true. On their way
@@ -683,6 +711,11 @@ impl App {
             gfx,
             mem_dc: CreateCompatibleDC(None),
             bitmap: HBITMAP::default(),
+            bits: std::ptr::null_mut(),
+            under: None,
+            by_hand: false,
+            drawn: (0, 0, 0),
+            painted: None,
             px_w: 0,
             px_h: 0,
             view: Matrix3x2::identity(),
@@ -694,7 +727,7 @@ impl App {
             last_frame: None,
             animating: false,
             hovered: false,
-            windows_accent: look::windows_accent(),
+            theme: theme::Theme::new(),
             fx: RefCell::new(look::Fx::new()),
             meter: RefCell::new(meter::Meter::new()),
             desk: None,
@@ -753,6 +786,7 @@ impl App {
             dragging: None,
             hud: None,
             banner: None,
+            osd: None,
             pop: None,
             waiting: Vec::new(),
             known: Vec::new(),
@@ -762,6 +796,9 @@ impl App {
             focus_from: 0,
             key_at: None,
             todo: todo::Todo::load(),
+            notes: notes::Notes::new(hwnd, notes_view::WM_NOTES),
+            notes_page: notes_view::NotesPage::new(Some(Vec::new())),
+            notes_seen: when::unix_now(),
             online: None,
             grab: None,
             grab_what: grab::What::Text,
@@ -805,6 +842,7 @@ impl App {
             fullscreen: false,
             full_app: 0,
             game: false,
+            rests: false,
             peeking: false,
             over_full: None,
             dwell_since: None,
@@ -820,9 +858,9 @@ impl App {
             sys: stats::Stats::default(),
             ai: ai::Monitor::default(),
             ai_warned: HashMap::new(),
-            claude: claude::Monitor::start(hwnd, prefs.ai.contains(&ai::Who::Claude)),
+            claude: claude::Monitor::start(hwnd, prefs.ai_wanted().contains(&ai::Who::Claude)),
             claude_usage: claude::Usage::default(),
-            claude_present: claude::present() && prefs.ai.contains(&ai::Who::Claude),
+            claude_present: claude::present() && prefs.ai_wanted().contains(&ai::Who::Claude),
             claude_warned: (0, 0),
             claude_focus: false,
             shelf: Vec::new(),
@@ -852,7 +890,11 @@ impl App {
             shadow_key: (-1, -1),
             shadow_canvas: Vec::new(),
         };
+        glass::set_clear(app.prefs.clear);
         glass::choose(if app.fancy() { app.prefs.material } else { 0 });
+        app.try_glass();
+        app.follow_shadows();
+        dock::stand_in(app.prefs.has(Part::Dock));
         app.resize_surface()?;
         Ok(app)
     }
@@ -861,7 +903,8 @@ impl App {
     unsafe fn resize_surface(&mut self) -> Result<()> {
         apps::set_scale(self.dpi_scale);
         let size = self.room();
-        let (bitmap, _) = pixels(self.mem_dc, size)?;
+        let (bitmap, bits) = pixels(self.mem_dc, size)?;
+        (self.bits, self.painted) = (bits, None);
         (self.px_w, self.px_h) = size;
         if !self.bitmap.is_invalid() {
             let _ = DeleteObject(self.bitmap.into());
@@ -893,7 +936,8 @@ impl App {
         GetWindowRect(self.hwnd, &mut place)?;
         let old = CreateCompatibleDC(None);
         let made = pixels(self.mem_dc, size);
-        if let Ok((bitmap, _)) = made {
+        if let Ok((bitmap, bits)) = made {
+            (self.bits, self.painted) = (bits, None);
             // Against its edge and in the middle of it, as the window is on the screen.
             let within = RECT { left: 0, top: 0, right: size.0, bottom: size.1 };
             let (x, y) = self.prefs.edge.place(within, within, was.0, was.1);
@@ -933,7 +977,7 @@ impl App {
         };
         let _ = GetMonitorInfoW(monitor, &mut info);
         let mut work = info.rcWork;
-        if self.desk.is_some() {
+        if self.desk.is_some() && self.prefs.has(Part::Bar) {
             work.top = info.rcMonitor.top; // in our own bar, not under it
         }
         let (x, y) = self.prefs.edge.place(info.rcMonitor, work, self.px_w, self.px_h);
@@ -972,6 +1016,7 @@ unsafe fn pixels(dc: HDC, size: (i32, i32)) -> Result<(HBITMAP, *mut u32)> {
     let mut bits = std::ptr::null_mut();
     let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
     SelectObject(dc, bitmap.into());
+    frame::unbind();
     Ok((bitmap, bits.cast()))
 }
 
@@ -988,7 +1033,8 @@ fn device_icon(name: &str) -> Icon {
 impl App {
     /// We're closing, or Windows is: what isn't on disk yet.
     pub(crate) fn save_rest(&mut self) {
-        self.usage.save();
+        // SAFETY: only asks the time.
+        unsafe { self.usage_end() };
         if let Some(pins) = self.pins_saved.take() {
             let _ = pins.join();
         }
@@ -997,6 +1043,7 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        connect::stop_all();
         self.save_rest();
         unsafe {
             self.drop_drawing();
@@ -1010,7 +1057,7 @@ impl Drop for App {
 
 fn main() -> Result<()> {
     // Started by ourselves for one job, in memory of its own that goes with it?
-    if dock::guarding() || claude::asked() || mirror::helping() || eye::helping() {
+    if dock::guarding() || claude::asked() || mirror::helping() {
         return Ok(());
     }
     if setup::run()? {

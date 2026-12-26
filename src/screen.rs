@@ -15,6 +15,7 @@ impl App {
         (self.peeking, self.over_full) = (false, None);
         self.update_key_catcher(); // in a game: the volume keys go to Windows (its pop-up shows)
         if full {
+            self.update_rest();
             self.pinned = false;
             self.close_card();
             self.hide_hud();
@@ -26,15 +27,18 @@ impl App {
         } else {
             let _ = self.resize_surface(); // fails only if Windows is out of memory
             self.position_window(); // the edge may have changed meanwhile (tray menu)
+            self.update_rest(); // not before there's something to draw on
             self.come_in();
             let _ = self.render(); // first, or the picture from before shows
             glass::show_window(self.shadow_hwnd, SW_SHOWNOACTIVATE);
             glass::show_window(self.hwnd, SW_SHOWNOACTIVATE);
             stay_on_top(self.hwnd);
+            self.redraw_desk(); // another song's colours, perhaps
             self.show_bar(true);
             self.redraw();
             self.low_devices();
         }
+        self.watch_edges();
         self.update_banner();
     }
 
@@ -43,26 +47,71 @@ impl App {
         self.fullscreen || self.peeking
     }
 
+    /// Nothing comes out by itself over what's full screen: it's a game, or game mode is on.
+    pub(crate) fn quiet(&self) -> bool {
+        self.game || self.prefs.game_mode
+    }
+
+    /// Game mode begins or ends: everything that looks at something again and again stops while
+    /// something is full screen and nothing of ours shows, and catches up after. What goes on: the
+    /// look at what's in front, the timer, reminders, screen time, the tray and the taskbar.
+    pub(crate) unsafe fn update_rest(&mut self) {
+        let rests = self.fullscreen && self.prefs.game_mode;
+        if self.rests == rests {
+            return;
+        }
+        self.rests = rests;
+        games::rest(rests);
+        self.update_ticker();
+        self.update_ear();
+        self.claude.rest(rests);
+        self.ai.rest(rests);
+        if let Some(online) = &self.online {
+            online.rest(rests);
+        }
+        if let Some(desk) = &self.desk {
+            if !rests {
+                desk.dock.look();
+            }
+        }
+        self.update_notes();
+        self.timer_tick();
+        if !rests {
+            behind::stir();
+            self.update_lyrics();
+        }
+    }
+
     /// Show the notch over a full-screen app for a moment (not over a game), or hide it again.
     pub(crate) unsafe fn peek(&mut self, on: bool) {
-        if on && self.fullscreen && !self.game {
-            (self.fullscreen, self.peeking) = (false, true);
-            let _ = self.resize_surface();
-            self.position_window();
-            self.come_in();
-            let _ = self.render();
-            glass::show_window(self.hwnd, SW_SHOWNOACTIVATE);
-            stay_on_top(self.hwnd);
+        if on && !self.game {
+            self.come_over();
         } else if !on && self.peeking {
             (self.fullscreen, self.peeking) = (true, false);
             self.close_card();
             glass::show_window(self.hwnd, SW_HIDE);
             self.free_surfaces();
+            self.update_rest();
         }
     }
 
+    /// The same, also over a game: you asked for it.
+    pub(crate) unsafe fn come_over(&mut self) {
+        if !self.fullscreen {
+            return;
+        }
+        (self.fullscreen, self.peeking) = (false, true);
+        let _ = self.resize_surface();
+        self.position_window();
+        self.update_rest(); // not before there's something to draw on
+        self.come_in();
+        let _ = self.render();
+        glass::show_window(self.hwnd, SW_SHOWNOACTIVATE);
+        stay_on_top(self.hwnd);
+    }
+
     /// Start opens over a full-screen app: the notch, the bar and the dock come with it, as
-    /// Windows' taskbar does.
+    /// Windows' taskbar does. Over a game Start comes alone.
     pub(crate) unsafe fn show_over(&mut self) {
         self.peek(true);
         if !self.peeking {
@@ -81,8 +130,10 @@ impl App {
         self.refresh_bar();
         self.redraw_desk();
         if let Some(desk) = &self.desk {
-            for part in [&desk.sheet, &desk.dock.sheet] {
-                glass::show_window(part.hwnd, SW_SHOWNOACTIVATE);
+            for (part, there) in [(&desk.sheet, Part::Bar), (&desk.dock.sheet, Part::Dock)] {
+                if self.prefs.has(there) {
+                    glass::show_window(part.hwnd, SW_SHOWNOACTIVATE);
+                }
             }
         }
         stay_on_top(self.hwnd);
@@ -126,7 +177,9 @@ impl App {
             }
             *bitmap = tiny;
         }
+        frame::unbind();
         self.shadow_bits = std::ptr::null_mut();
+        (self.bits, self.painted) = (std::ptr::null_mut(), None);
         self.shadow_key = (-1, -1);
     }
 
@@ -141,7 +194,7 @@ impl App {
         }
         if let Some(menu) = &self.menu {
             // Our own menu is in front, so nothing has changed behind it; anything else closes it.
-            if menu.left_for(GetForegroundWindow()) {
+            if !missing::busy() && menu.left_for(GetForegroundWindow()) {
                 self.close_menu(false);
             }
             return;
@@ -225,13 +278,20 @@ impl App {
     }
 
     /// Catch the volume keys while Replace Windows pop-ups is on and the notch is showing.
-    pub(crate) fn update_key_catcher(&self) {
+    pub(crate) fn update_key_catcher(&mut self) {
         let game = self.covered_whole() && self.game;
         keys::attach(!game); // no keyboard hook at all in a game
-        keys::take_start(self.desk.is_some(), self.prefs.bar.contains(&settings::BarItem::Bell), self.shortcuts_on());
+        let (desk, start) = (self.desk.is_some(), self.prefs.has(Part::Start));
+        keys::take_start(desk && start, desk && self.prefs.has(Part::Bar) && self.prefs.bar.contains(&settings::BarItem::Bell), self.shortcuts_on());
         keys::set_active(self.prefs.replace_flyouts && !game);
         if let Some(desk) = &self.desk {
-            desk.theirs.stand_in(!game);
+            // Without the hook it's how our Start opens in a game.
+            desk.theirs.stand_in(start && (!game || self.prefs.game_mode));
+        }
+        // SAFETY: for our own window, on its thread; and plain calls on a window of Explorer's.
+        unsafe {
+            keys::hot_key(self.hwnd, game && self.prefs.game_mode && self.shortcuts_on() & 1 != 0);
+            self.update_osd(self.prefs.replace_flyouts && !game); // for earphones and speakers
         }
     }
 
@@ -332,6 +392,9 @@ impl App {
 
     /// Caps Lock was released: show whether it's now on or off.
     pub(crate) unsafe fn caps_changed(&mut self) {
+        if !self.prefs.has(Part::Caps) {
+            return;
+        }
         let on = GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0;
         let (colour, word) = if on { (CAMERA_GREEN, "On") } else { (0x8E8E93, "Off") };
         self.show_note(Icon::CapsLock, colour, format!("Caps Lock {word}"), word);
@@ -342,6 +405,7 @@ impl App {
         let before = self.battery;
         self.battery = sysinfo::battery();
         match (&self.battery, before) {
+            _ if !self.prefs.has(Part::Battery) => self.redraw(),
             (Some(b), Some(was)) if low_battery(was, *b) => {
                 self.show_note(Icon::Bolt, DAY_RED, format!("Battery low · {}%", b.percent), &format!("{}%", b.percent));
             }
@@ -357,11 +421,17 @@ impl App {
     /// Sound moved to another device (headphones connected, a cable pulled).
     pub(crate) unsafe fn output_changed(&mut self) {
         let name = self.sound.output_name();
+        if !self.prefs.has(Part::Device) {
+            return;
+        }
         self.show_note(device_icon(&name), 0xFFFFFF, name, "Sound");
     }
 
     /// A download finished in the Downloads folder.
     pub(crate) unsafe fn download_done(&mut self, name: &str) {
+        if !self.prefs.has(Part::Download) {
+            return;
+        }
         self.show_note(Icon::ArrowDown, WIFI_BLUE, format!("Downloaded · {name}"), "Done");
     }
 
@@ -369,7 +439,8 @@ impl App {
     pub(crate) unsafe fn on_brightness(&mut self, level: u8) {
         let changed = self.bright.is_some_and(|old| old != level);
         self.bright = Some(level);
-        if changed && self.dragging.is_none() {
+        if changed && self.dragging.is_none() && self.prefs.has(Part::Brightness) {
+            self.osd_told(false);
             self.show_hud(Hud::Brightness);
         }
         self.redraw();
@@ -379,7 +450,7 @@ impl App {
 impl App {
     /// A headphone, mouse or controller is running low: say so once at 20% and once at 10%.
     pub(crate) unsafe fn low_devices(&mut self) {
-        if self.fullscreen || !self.fancy() {
+        if self.fullscreen || !self.fancy() || !self.prefs.has(Part::Device) {
             return; // it waits; Classic has no such pop-up
         }
         let low: Vec<(u64, String, u8)> = self.bt_state.devices.iter().filter(|d| d.connected).filter_map(|d| Some((d.address, d.name.clone(), d.battery?))).collect();

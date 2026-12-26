@@ -53,7 +53,7 @@ impl App {
     /// Open the card and give it the keyboard.
     unsafe fn open_by_key(&mut self, page: Option<Page>, focus: Focus) {
         if self.covered_whole() {
-            self.peek(true); // over a film; in a game these keys aren't taken
+            self.come_over();
         }
         if self.fullscreen {
             return;
@@ -96,7 +96,7 @@ impl App {
             }
             // Digits on the Timer page set it.
             0x30..=0x39 if self.page_kind() == Page::Timer && !self.timer.on() => {
-                self.act(Action::TimerPart(1), 0.0);
+                self.act(Action::TimerPart(60), 0.0);
                 self.type_timer(ch);
             }
             0x20 if self.has_media() => self.act(Action::PlayPause, 0.0),
@@ -122,8 +122,14 @@ impl App {
         match self.focus {
             Some(Focus::Find) if dy != 0 => return self.find_step(dy),
             Some(Focus::Card) => {}
+            Some(Focus::Timer) => {
+                if self.timer_key(dx, dy) {
+                    return;
+                }
+                self.focus = Some(Focus::Card); // on from its last wheel
+            }
             // Down out of a box: about the page it's on.
-            Some(Focus::Task | Focus::Timer) if dy > 0 => self.focus = Some(Focus::Card),
+            Some(Focus::Task) if dy > 0 => self.focus = Some(Focus::Card),
             _ => return,
         }
         if let Some((action, r)) = self.key_place() {

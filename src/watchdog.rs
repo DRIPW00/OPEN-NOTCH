@@ -23,11 +23,15 @@ const STALL_MS: u64 = 1000;
 /// A ping is out and not answered yet.
 static PENDING: AtomicBool = AtomicBool::new(false);
 
-/// Start pinging `notch` (call once).
+/// Start pinging `notch` (call once). Only in builds for finding out why: nobody else reads it.
 pub fn start(notch: HWND) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
     let notch = notch.0 as isize;
     std::thread::spawn(move || loop {
         std::thread::sleep(EVERY);
+        crate::games::wait();
         if !PENDING.swap(true, Ordering::SeqCst) {
             // SAFETY: plain message post.
             let sent = unsafe { GetTickCount64() };

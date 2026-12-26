@@ -86,6 +86,7 @@ pub fn start(notify: HWND) -> Arc<Shared> {
         let devices: Option<IMMDeviceEnumerator> = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
         let mut names = Names::default();
         loop {
+            crate::games::wait();
             if let Some(devices) = &devices {
                 let pids = mic_users(devices);
                 names.keep(&pids);
@@ -249,7 +250,7 @@ impl IMFSensorActivitiesReportCallback_Impl for CameraWatch_Impl {
     }
 }
 
-/// Start Windows' camera activity monitor (Windows 10 2004 and later).
+/// Start Windows' camera activity monitor.
 unsafe fn start_camera_monitor(state: Arc<Shared>) -> Option<IMFSensorActivityMonitor> {
     MFStartup(MF_VERSION, MFSTARTUP_LITE).ok()?;
     let callback: IMFSensorActivitiesReportCallback = CameraWatch { state, names: Mutex::new(Names::default()) }.into();

@@ -1,71 +1,58 @@
 //! What the new look's black shapes are made of (Settings > Appearance > Material). Black needs
-//! nothing. For the others the black is only a tint, and right behind each of our windows is a
-//! pane: a window that lets clicks through, cut to the same shapes. Mica is Windows' own blurred
-//! wallpaper, drawn by Windows. Acrylic and liquid glass show what's really behind, blurred
-//! (behind.rs); liquid glass also bends it at its edge, as a thick piece of glass would.
+//! nothing. For Acrylic the black is only a tint, and right behind each of our windows is a pane: a
+//! window that lets clicks through, cut to the same shapes, in which Windows' own window manager
+//! shows what's really behind, blurred (behind.rs). Where it doesn't, all is black.
 
 use super::*;
-use behind::{Look, Picture};
+use behind::{Maker, View};
 use shadow::Outline;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use windows::core::{implement, Interface, Ref};
 use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
-use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows_numerics::Vector3;
 use windows::Win32::System::WinRT::Graphics::Direct2D::{IGeometrySource2DInterop, IGeometrySource2DInterop_Impl};
-use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT};
-use windows::System::DispatcherQueueController;
-use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows::UI::Composition::{CompositionBrush, CompositionPath, Compositor, ContainerVisual, SpriteVisual};
-use windows_numerics::{Matrix4x4, Vector2 as Size};
-
+use windows::UI::Composition::CompositionPath;
 /// The choices, as Settings names them.
-pub(crate) const MATERIALS: [&str; 4] = ["Black", "Mica", "Acrylic", "Liquid"];
-const ACRYLIC: u8 = 2;
-const LIQUID: u8 = 3;
+pub(crate) const MATERIALS: [&str; 2] = ["Black", "Acrylic"];
 
 static MATERIAL: AtomicU8 = AtomicU8::new(0);
 
+/// How much of what's behind it lets through, %.
+static CLEAR: AtomicU8 = AtomicU8::new(50);
+
 /// Is there anything behind the black?
 pub(crate) fn on() -> bool {
-    MATERIAL.load(Relaxed) != 0
+    MATERIAL.load(Relaxed) != 0 && !behind::blind()
 }
 
-pub(crate) fn liquid() -> bool {
-    MATERIAL.load(Relaxed) == LIQUID
+/// Settings > Appearance > Transparency.
+pub(crate) fn set_clear(percent: u32) {
+    CLEAR.store(percent.min(settings::CLEAR_MAX) as u8, Relaxed);
 }
 
-/// Pictures of what's behind, if this material is made of them.
-fn sees() -> Option<Look> {
-    match MATERIAL.load(Relaxed) {
-        _ if behind::blind() => None,
-        ACRYLIC => Some(Look { fold: 4, blur: 6, vivid: 1.5, calm: 1.0 }),
-        LIQUID => Some(Look { fold: 2, blur: 2, vivid: 1.3, calm: 0.9 }),
-        _ => None,
+/// How solid the black is that a window draws. On glass it's the pane that has it, or a bright
+/// wallpaper would shine through at the edge: two soft edges over each other let more through
+/// there than further in. What's left is too faint to see, but the pointer finds it.
+pub(crate) fn tint() -> f32 {
+    if on() { 1.0 / 255.0 } else { 1.0 }
+}
+
+/// How solid it is in all; `large`: for a window full of words.
+fn shade(large: bool) -> f32 {
+    if !on() {
+        return 1.0;
     }
+    (1.0 - CLEAR.load(Relaxed) as f32 / 100.0 + if large { 0.1 } else { 0.0 }).min(1.0)
 }
 
-/// Windows itself cuts this material, to the outlines we draw.
-pub(crate) fn keeps_outlines() -> bool {
-    on() && sees().is_none()
-}
-
-/// How solid the black is; `large`: for a window full of words.
-pub(crate) fn tint(large: bool) -> f32 {
-    let (small, more) = match (MATERIAL.load(Relaxed), sees()) {
-        (0, _) => return 1.0,
-        (LIQUID, Some(_)) => (0.4, 0.2),
-        (_, Some(_)) => (0.5, 0.1),
-        _ => (0.8, 0.04), // the wallpaper
-    };
-    if large { small + more } else { small }
+/// How solid colours are that lie over it: they let less through than the black alone.
+pub(crate) fn colour_over() -> f32 {
+    if on() { 1.0 - CLEAR.load(Relaxed) as f32 / 100.0 * 0.8 } else { 1.0 }
 }
 
 /// Follow the setting (`kind`: index into MATERIALS).
 pub(crate) fn choose(kind: usize) {
-    if MATERIAL.swap(kind as u8, Relaxed) != kind as u8 {
-        PANES.with(|p| p.borrow_mut().all.clear()); // made anew as they're next drawn
-    }
+    MATERIAL.store(kind as u8, Relaxed);
 }
 
 /// A shape's outline as numbers, to know how far from its edge a pixel is.
@@ -79,13 +66,14 @@ pub(crate) struct Cut {
 /// A shape drawn on one of our windows, for the pane behind it.
 #[derive(Clone)]
 pub(crate) struct Shape {
-    /// Its outline, only for the material that's cut to it: it holds on to all of Direct2D.
-    what: Option<ID2D1Geometry>,
-    cut: Cut,
+    pub(crate) cut: Cut,
     /// Tells one outline from another: it's cut again only when this changes.
     pub(crate) key: [f32; 7],
     pub(crate) at: Matrix3x2,
-    pub(crate) alpha: f32,
+    /// How much black there is over what's behind it.
+    shade: f32,
+    /// It lies over other things: a panel, which has a shadow (shadow.rs).
+    pub(crate) casts: bool,
 }
 
 thread_local! {
@@ -94,13 +82,11 @@ thread_local! {
     static DRAWN: RefCell<Vec<Shape>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A black shape was drawn on `t`.
-pub(crate) unsafe fn drawn(t: &ID2D1RenderTarget, what: &ID2D1Geometry, cut: Cut, key: [f32; 7], alpha: f32) {
-    if on() {
-        let mut at = Matrix3x2::identity();
-        t.GetTransform(&mut at);
-        DRAWN.with(|d| d.borrow_mut().push(Shape { what: keeps_outlines().then(|| what.clone()), cut, key, at, alpha }));
-    }
+/// A black shape was drawn on `t`, as solid as `tint()`.
+pub(crate) unsafe fn drawn(t: &ID2D1RenderTarget, cut: Cut, key: [f32; 7], large: bool) {
+    let mut at = Matrix3x2::identity();
+    t.GetTransform(&mut at);
+    DRAWN.with(|d| d.borrow_mut().push(Shape { cut, key, at, shade: shade(large), casts: large }));
 }
 
 /// All of them since the last time.
@@ -108,60 +94,26 @@ pub(crate) fn take() -> Vec<Shape> {
     DRAWN.with(|d| std::mem::take(&mut *d.borrow_mut()))
 }
 
-#[implement(IGeometrySource2D, IGeometrySource2DInterop)]
-struct Outline2D(ID2D1Geometry);
-
-impl IGeometrySource2D_Impl for Outline2D_Impl {}
-
-impl IGeometrySource2DInterop_Impl for Outline2D_Impl {
-    fn GetGeometry(&self) -> Result<ID2D1Geometry> {
-        Ok(self.0.clone())
-    }
-    fn TryGetGeometryUsingFactory(&self, _factory: Ref<ID2D1Factory>) -> Result<ID2D1Geometry> {
-        Err(E_NOTIMPL.into())
-    }
-}
-
-/// The part of a pane behind one shape.
-struct Piece {
-    sprite: SpriteVisual,
-    key: [f32; 7],
-}
-
-/// What a pane shows.
-enum Back {
-    /// Windows' blurred wallpaper.
-    Wall { _target: DesktopWindowTarget, root: ContainerVisual, pieces: Vec<Piece> },
-    /// Our own pixels.
-    /// ... with the area looked at, the one needed, and since when that has been the same.
-    Seen { dc: HDC, bitmap: HBITMAP, bits: *mut u32, size: (i32, i32), area: RECT, need: RECT, since: Instant },
-}
-
 struct Pane {
     hwnd: HWND,
-    behind: HWND,
-    back: Back,
-    place: (i32, i32, i32, i32),
+    view: View,
+    /// Where its window was last, and where the pane itself is. That only ever gets larger: moved and
+    /// cut in two steps, it would be somewhere else for a moment in between.
+    place: RECT,
+    frame: RECT,
     /// What it was last cut to, and how solid.
     shapes: Vec<Shape>,
     alpha: f32,
-    /// What it shows: which picture, where, and cut to what.
     shown: Option<Showing>,
-    /// That isn't on the screen yet.
-    fresh: bool,
 }
 
-type Showing = (Arc<Picture>, (i32, i32, i32, i32), u32, Vec<([f32; 7], [f32; 6], f32)>);
+/// What a pane shows: cut to what, how solid and how black.
+type Showing = (Vec<([f32; 7], [f32; 6])>, u32, u32);
 
 impl Drop for Pane {
     fn drop(&mut self) {
-        behind::forget(self.behind);
-        // SAFETY: our own window and bitmap, not used again.
+        // SAFETY: our own window, not used again.
         unsafe {
-            if let Back::Seen { dc, bitmap, .. } = self.back {
-                let _ = DeleteDC(dc);
-                let _ = DeleteObject(bitmap.into());
-            }
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -169,10 +121,142 @@ impl Drop for Pane {
 
 #[derive(Default)]
 struct Panes {
-    /// Kept for as long as we run: the compositor works on this thread's queue.
-    maker: Option<(Compositor, DispatcherQueueController)>,
+    /// There while there are panes, and what their outlines are drawn with.
+    maker: Option<(Maker, ID2D1Factory)>,
     /// By the window each is behind.
     all: HashMap<isize, Pane>,
+    /// What was drawn last on each window, whatever it's made of; for `Still`.
+    cuts: HashMap<isize, Vec<Shape>>,
+    stills: Stills,
+}
+
+/// While the look changes: each window as it was, right over it. A new material isn't there at
+/// once, nor on every window at the same time, and until then there'd be nothing behind them.
+#[derive(Default)]
+struct Stills {
+    all: Vec<Still>,
+    since: Option<Instant>,
+    /// How far they're gone, to 100, once all that's new is there.
+    gone: Option<Spring>,
+}
+
+struct Still {
+    hwnd: HWND,
+    over: HWND,
+    place: RECT,
+    dc: HDC,
+    bitmap: HBITMAP,
+}
+
+impl Drop for Still {
+    fn drop(&mut self) {
+        // SAFETY: our own window and bitmap, not used again.
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+            let _ = DeleteDC(self.dc);
+            let _ = DeleteObject(self.bitmap.into());
+        }
+    }
+}
+
+/// The compositor needs a frame or two to show what it was told.
+const SETTLED: Duration = Duration::from_millis(60);
+/// Panes that don't come aren't waited for any longer.
+const PATIENCE: Duration = Duration::from_millis(900);
+
+impl Still {
+    /// `window` as it is on the screen now, only as far as our shapes on it go.
+    unsafe fn of(window: HWND, shapes: &[Shape]) -> Option<Still> {
+        let mut r = RECT::default();
+        GetWindowRect(window, &mut r).ok()?;
+        // No more than the box around them.
+        let within = rect(0.0, 0.0, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
+        let b = shapes.iter().map(|s| s.bounds(&within)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))?;
+        let (w, h) = (b.2 - b.0, b.3 - b.1);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let at = (r.left + b.0, r.top + b.1);
+        let mut px = desk::part_of_screen(at.0, at.1, w, h)?;
+        for (i, p) in px.iter_mut().enumerate() {
+            let (x, y) = ((b.0 + i as i32 % w) as f32 + 0.5, (b.1 + i as i32 / w) as f32 + 0.5);
+            let much = shapes.iter().map(|s| (0.5 - s.distance(x, y)).clamp(0.0, 1.0)).fold(0.0, f32::max);
+            let part = |shift: u32| (((*p >> shift & 0xFF) as f32 * much + 0.5) as u32) << shift;
+            *p = ((255.0 * much + 0.5) as u32) << 24 | part(16) | part(8) | part(0);
+        }
+        let (dc, info) = (CreateCompatibleDC(None), BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() });
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        SelectObject(dc, bitmap.into());
+        // SAFETY: the bitmap made above, this large.
+        std::ptr::copy_nonoverlapping(px.as_ptr(), bits.cast(), px.len());
+        let top = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST;
+        let hwnd = window_of_glass(top).ok()?;
+        let still = Still { hwnd, over: window, place: r, dc, bitmap };
+        let (to, size) = (POINT { x: at.0, y: at.1 }, SIZE { cx: w, cy: h });
+        still.put(Some((&to, &size)), 1.0).ok()?;
+        // Right over its window, and under what's over that.
+        let above = GetWindow(window, GW_HWNDPREV).ok().filter(|a| !a.is_invalid()).unwrap_or(if top.0 != 0 { HWND_TOPMOST } else { HWND_TOP });
+        let _ = SetWindowPos(hwnd, Some(above), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        Some(still)
+    }
+
+    unsafe fn put(&self, at: Option<(&POINT, &SIZE)>, alpha: f32) -> Result<()> {
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let from = POINT::default();
+        UpdateLayeredWindow(self.hwnd, None, at.map(|a| a.0 as *const _), at.map(|a| a.1 as *const _), at.map(|_| self.dc), at.map(|_| &raw const from), COLORREF(0), Some(&blend), ULW_ALPHA)
+    }
+
+    /// Its window is where it was, and there.
+    unsafe fn holds(&self) -> bool {
+        let mut r = RECT::default();
+        IsWindowVisible(self.over).as_bool() && GetWindowRect(self.over, &mut r).is_ok() && (r.left, r.top) == (self.place.left, self.place.top)
+    }
+}
+
+/// The look is about to change: everything of ours stays as it is on the screen until the new one
+/// is ready on all of it (`step`).
+pub(crate) unsafe fn hold_still() {
+    PANES.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return };
+        // Changed again before it was through: what's on the screen now is a mixture, and stays that.
+        let all = p.cuts.iter().filter(|(w, _)| IsWindowVisible(HWND(**w as *mut _)).as_bool()).filter_map(|(w, shapes)| Still::of(HWND(*w as *mut _), shapes)).collect();
+        p.stills = Stills { all, since: Some(Instant::now()), gone: None };
+    });
+}
+
+/// They're there.
+pub(crate) fn holding() -> bool {
+    PANES.with(|p| p.try_borrow().is_ok_and(|p| p.stills.since.is_some()))
+}
+
+/// One step of that. True while there's something to do.
+pub(crate) unsafe fn step(dt: f32) -> bool {
+    PANES.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return false };
+        let Some(since) = p.stills.since else { return false };
+        p.stills.all.retain(|s| s.holds());
+        let there = !on() || p.cuts.iter().all(|(w, shapes)| shapes.is_empty() || !IsWindowVisible(HWND(*w as *mut _)).as_bool() || p.all.contains_key(w));
+        if p.stills.gone.is_none() && (there && since.elapsed() > SETTLED || since.elapsed() > PATIENCE) {
+            let mut way = Spring::new(0.0);
+            way.set_target(100.0, spring::MOVE);
+            p.stills.gone = Some(way);
+        }
+        if let Some(way) = &mut p.stills.gone {
+            way.step(dt);
+            let (left, over) = (1.0 - way.value / 100.0, way.is_settled());
+            for still in &p.stills.all {
+                let _ = still.put(None, left);
+            }
+            if over {
+                p.stills = Stills::default();
+            }
+        }
+        if p.stills.all.is_empty() {
+            p.stills = Stills::default();
+        }
+        p.stills.since.is_some()
+    })
 }
 
 extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -180,252 +264,188 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// A window that's only looked through, and lets clicks through.
+unsafe fn window_of_glass(more: WINDOW_EX_STYLE) -> Result<HWND> {
+    let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+    let class = w!("OpenNotchGlass");
+    RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance, lpszClassName: class, ..Default::default() }); // again: fails harmlessly
+    CreateWindowExW(more | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None)
+}
+
+/// The panes' shapes as Windows' compositor wants them.
+#[implement(IGeometrySource2D, IGeometrySource2DInterop)]
+struct Drawn(ID2D1Geometry);
+
+impl IGeometrySource2D_Impl for Drawn_Impl {}
+
+impl IGeometrySource2DInterop_Impl for Drawn_Impl {
+    fn GetGeometry(&self) -> Result<ID2D1Geometry> {
+        Ok(self.0.clone())
+    }
+    fn TryGetGeometryUsingFactory(&self, _: Ref<ID2D1Factory>) -> Result<ID2D1Geometry> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
 impl Panes {
-    unsafe fn compositor(&mut self) -> Result<Compositor> {
-        if self.maker.is_none() {
-            let queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE })?;
-            self.maker = Some((Compositor::new()?, queue));
-        }
-        self.maker.as_ref().map(|m| m.0.clone()).ok_or(E_FAIL.into())
-    }
-
-    unsafe fn pane(&mut self, behind: HWND) -> Result<Pane> {
-        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = w!("OpenNotchGlass");
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance, lpszClassName: class, ..Default::default() }); // again: fails harmlessly
-        let seen = sees().is_some();
-        let kind = if seen { WINDOW_EX_STYLE(0) } else { WS_EX_NOREDIRECTIONBITMAP };
-        let top = WINDOW_EX_STYLE(GetWindowLongPtrW(behind, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST;
-        let hwnd = CreateWindowExW(kind | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | top, class, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None)?;
-        let back = if seen {
-            Back::Seen { dc: CreateCompatibleDC(None), bitmap: HBITMAP::default(), bits: std::ptr::null_mut(), size: (0, 0), area: RECT::default(), need: RECT::default(), since: Instant::now() }
-        } else {
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-            let c = self.compositor()?;
-            let target = c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)?;
-            let root = c.CreateContainerVisual()?;
-            target.SetRoot(&root)?;
-            Back::Wall { _target: target, root, pieces: Vec::new() }
-        };
-        Ok(Pane { hwnd, behind, back, place: (0, 0, 0, 0), shapes: Vec::new(), alpha: 1.0, shown: None, fresh: false })
-    }
-
     /// Get the pane behind `window` ready for these shapes, with the window at `place`.
     unsafe fn ready(&mut self, window: HWND, shapes: &[Shape], alpha: f32, place: RECT) -> Result<()> {
         let key = window.0 as isize;
+        self.cuts.insert(key, shapes.to_vec());
         if !on() {
-            self.all.remove(&key);
-            return Ok(());
+            return Ok(()); // a pane there still is goes once the window is black (`show`)
         }
-        if let std::collections::hash_map::Entry::Vacant(_) = self.all.entry(key) {
-            let pane = self.pane(window)?;
-            self.all.insert(key, pane);
+        if shapes.is_empty() && !self.all.contains_key(&key) {
+            return Ok(()); // the strips behind the bar and the dock have none
         }
-        let Some(pane) = self.all.get_mut(&key) else { return Ok(()) };
+        if self.maker.is_none() {
+            self.maker = Some((Maker::new()?, D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?));
+        }
+        let Some((maker, factory)) = &self.maker else { return Ok(()) };
+        let pane = match self.all.entry(key) {
+            std::collections::hash_map::Entry::Occupied(pane) => pane.into_mut(),
+            std::collections::hash_map::Entry::Vacant(free) => {
+                let top = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST;
+                let hwnd = window_of_glass(top | WS_EX_NOREDIRECTIONBITMAP)?;
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                let view = View::new(maker, hwnd, window, place).inspect_err(|_| {
+                    let _ = DestroyWindow(hwnd);
+                })?;
+                free.insert(Pane { hwnd, view, place: RECT::default(), frame: RECT::default(), shapes: Vec::new(), alpha: 1.0, shown: None })
+            }
+        };
         (pane.shapes, pane.alpha) = (shapes.to_vec(), alpha);
-        pane.see(place)
+        pane.view.follow(maker, window, place)?;
+        pane.cut(maker, factory, place)
+    }
+
+    /// All that `ready` changed is on the screen with the next frame. Before the window over it
+    /// changes: what's drawn at once would be ahead otherwise.
+    unsafe fn change(&mut self, window: HWND, place: RECT) -> Result<()> {
+        let (Some((maker, _)), Some(pane)) = (&self.maker, self.all.get_mut(&(window.0 as isize))) else { return Ok(()) };
+        if on() {
+            pane.stretch(place)?;
+            maker.commit()?;
+        }
+        Ok(())
     }
 
     /// The window is there: now its pane.
-    unsafe fn show(&mut self, window: HWND) -> Result<()> {
-        let c = if on() && sees().is_none() { Some(self.compositor()?) } else { None };
-        let Some(pane) = self.all.get_mut(&(window.0 as isize)) else { return Ok(()) };
-        match c {
-            Some(c) => pane.wall(&c)?,
-            None => pane.present()?,
+    unsafe fn show(&mut self, window: HWND, place: RECT) -> Result<()> {
+        if !on() {
+            self.all.remove(&(window.0 as isize));
+            if self.all.is_empty() {
+                self.maker = None; // nothing of it stays with Black
+            }
+            return Ok(());
         }
+        let Some(pane) = self.all.get_mut(&(window.0 as isize)) else { return Ok(()) };
+        pane.go(place)?;
         let visible = IsWindowVisible(window).as_bool();
         if visible != IsWindowVisible(pane.hwnd).as_bool() {
-            let _ = ShowWindow(pane.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            keep_below(pane.hwnd, window);
+            put_below(pane.hwnd, window, visible);
         }
         Ok(())
     }
 }
 
-/// Liquid glass is this thick at its edge, design px, but never so much of its size...
-const BEVEL: (f32, f32) = (26.0, 0.38);
-/// ...and moves what's behind by up to so many times that.
-const BEND: f32 = 1.7;
-/// Red bends this much less, and blue more.
-const SPLIT: f32 = 0.09;
-/// A picture goes this much further than what it's for: blur and bend reach there. While its
-/// window is dragged, further still, so there's something to show where it's going.
-const AROUND: i32 = 40;
-const AHEAD: i32 = 180;
-/// Unchanged for this long, a pane is looked behind only as far as it needs.
-const STILL: Duration = Duration::from_millis(400);
+/// Where a pane is, and then has to be, when its window goes from `was` to `place`.
+fn framed(frame: RECT, was: RECT, place: RECT) -> RECT {
+    let same = (was.right - was.left, was.bottom - was.top) == (place.right - place.left, place.bottom - place.top);
+    if same {
+        let (x, y) = (place.left - was.left, place.top - was.top);
+        return RECT { left: frame.left + x, top: frame.top + y, right: frame.right + x, bottom: frame.bottom + y };
+    }
+    if frame == RECT::default() {
+        return place;
+    }
+    RECT { left: frame.left.min(place.left), top: frame.top.min(place.top), right: frame.right.max(place.right), bottom: frame.bottom.max(place.bottom) }
+}
 
 impl Pane {
-    unsafe fn wall(&mut self, c: &Compositor) -> Result<()> {
-        let Back::Wall { root, pieces, .. } = &mut self.back else { return Ok(()) };
-        let mut r = RECT::default();
-        GetWindowRect(self.behind, &mut r)?;
-        while pieces.len() > self.shapes.len() {
-            if let Some(piece) = pieces.pop() {
-                root.Children()?.Remove(&piece.sprite)?;
-            }
+    unsafe fn at(&self) -> Result<()> {
+        let f = self.frame;
+        SetWindowPos(self.hwnd, None, f.left, f.top, f.right - f.left, f.bottom - f.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+    }
+
+    /// Large enough for `place`, and the shapes on it where that is.
+    unsafe fn stretch(&mut self, place: RECT) -> Result<()> {
+        let frame = framed(self.frame, self.place, place);
+        if (frame.right - frame.left, frame.bottom - frame.top) != (self.frame.right - self.frame.left, self.frame.bottom - self.frame.top) {
+            (self.frame, self.place) = (frame, place);
+            self.at()?;
         }
-        while pieces.len() < self.shapes.len() {
-            let sprite = c.CreateSpriteVisual()?;
-            let brush: CompositionBrush = c.TryCreateBlurredWallpaperBackdropBrush()?.cast()?;
-            sprite.SetBrush(&brush)?;
-            root.Children()?.InsertAtTop(&sprite)?;
-            pieces.push(Piece { sprite, key: [f32::NAN; 7] });
+        let same = (self.place.right - self.place.left, self.place.bottom - self.place.top) == (place.right - place.left, place.bottom - place.top);
+        if !same {
+            self.place = place; // it has its place in the frame; one that only moves goes with it (`go`)
         }
-        for (piece, shape) in pieces.iter_mut().zip(&self.shapes) {
-            piece.sprite.SetSize(Size { X: (r.right - r.left) as f32, Y: (r.bottom - r.top) as f32 })?;
-            piece.sprite.SetOpacity((shape.alpha * self.alpha).clamp(0.0, 1.0))?;
-            let m = &shape.at;
-            piece.sprite.SetTransformMatrix(Matrix4x4 { M11: m.M11, M12: m.M12, M21: m.M21, M22: m.M22, M33: 1.0, M41: m.M31, M42: m.M32, M44: 1.0, ..Default::default() })?;
-            if piece.key != shape.key {
-                let Some(what) = shape.what.clone() else {
-                    piece.sprite.SetOpacity(0.0)?; // it was drawn for another material
-                    continue;
-                };
-                let source: IGeometrySource2D = Outline2D(what).into();
-                let cut = c.CreatePathGeometryWithPath(&CompositionPath::Create(&source)?)?;
-                piece.sprite.SetClip(&c.CreateGeometricClipWithGeometry(&cut)?)?;
-                piece.key = shape.key;
-            }
-        }
-        let place = (r.left, r.top, r.right - r.left, r.bottom - r.top);
-        if place != self.place {
-            self.place = place;
-            let _ = SetWindowPos(self.hwnd, Some(self.behind), place.0, place.1, place.2, place.3, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        self.view.root.SetOffset(Vector3 { X: (self.place.left - self.frame.left) as f32, Y: (self.place.top - self.frame.top) as f32, Z: 0.0 })
+    }
+
+    /// Along with its window.
+    unsafe fn go(&mut self, place: RECT) -> Result<()> {
+        if self.place != place {
+            (self.frame, self.place) = (framed(self.frame, self.place, place), place);
+            self.at()?;
         }
         Ok(())
     }
 
-    /// Draw what's behind as it was last seen, for the window at `r`, and see to it that it's
-    /// looked at. `present` puts it on the screen.
-    unsafe fn see(&mut self, r: RECT) -> Result<()> {
-        let Some(look) = sees() else { return Ok(()) };
-        let Back::Seen { dc, bitmap, bits, size, area, need, since } = &mut self.back else { return Ok(()) };
-        // The box around all the shapes, inside the window.
-        let within = rect(0.0, 0.0, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
-        let mut b = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        for one in self.shapes.iter().map(|s| s.bounds(&within)) {
-            b = (b.0.min(one.0), b.1.min(one.1), b.2.max(one.2), b.3.max(one.3));
+    /// Cut it to its shapes, for the window at `place`. The screen has that after `commit`.
+    unsafe fn cut(&mut self, maker: &Maker, factory: &ID2D1Factory, place: RECT) -> Result<()> {
+        let black = self.shapes.iter().map(|s| s.shade).fold(0.0, f32::max);
+        let cuts = self.shapes.iter().map(|s| (s.key, [s.at.M11, s.at.M12, s.at.M21, s.at.M22, s.at.M31, s.at.M32])).collect();
+        let now = (cuts, self.alpha.to_bits(), black.to_bits());
+        let size = Vector2 { X: (place.right - place.left) as f32, Y: (place.bottom - place.top) as f32 };
+        if self.view.root.Size()? != size {
+            self.view.root.SetSize(size)?;
+            self.view.dark.SetSize(size)?;
         }
-        let (w, h) = (b.2.saturating_sub(b.0), b.3.saturating_sub(b.1));
-        if w <= 0 || h <= 0 {
-            (b, self.place) = ((0, 0, 1, 1), (0, 0, 0, 0));
-        }
-        let (w, h) = (w.max(1), h.max(1));
-        let at = (r.left + b.0, r.top + b.1);
-        let more = |r: RECT, by: i32| RECT { left: r.left - by, top: r.top - by, right: r.right + by, bottom: r.bottom + by };
-        let now = more(RECT { left: at.0, top: at.1, right: at.0 + w, bottom: at.1 + h }, AROUND);
-        let size_of = |r: &RECT| (r.right - r.left, r.bottom - r.top);
-        let dragged = now != *need && size_of(&now) == size_of(need);
-        if now != *need {
-            (*need, *since) = (now, Instant::now());
-        }
-        let holds = area.left <= now.left && area.top <= now.top && area.right >= now.right && area.bottom >= now.bottom;
-        let still = holds && since.elapsed() > STILL;
-        if !holds {
-            *area = more(r, if dragged { AHEAD } else { AROUND }); // all of the window, once
-        } else if still {
-            *area = now;
-        }
-        let [x, y, across, down] = [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(|m| GetSystemMetrics(m));
-        let part = if still {
-            RECT { left: area.left.max(x), top: area.top.max(y), right: area.right.min(x + across), bottom: area.bottom.min(y + down) }
-        } else {
-            onto(*area, RECT { left: x, top: y, right: x + across, bottom: y + down })
-        };
-        if part.right > part.left && part.bottom > part.top {
-            behind::want(self.behind, self.hwnd, part, look);
-        }
-        let Some(picture) = behind::picture(self.behind) else { return Ok(()) };
-        // The same again: it's there already.
-        let same = |now: &Showing, was: &Showing| Arc::ptr_eq(&now.0, &was.0) && (now.1, now.2, &now.3) == (was.1, was.2, &was.3);
-        let cuts = self.shapes.iter().map(|s| (s.key, [s.at.M11, s.at.M12, s.at.M21, s.at.M22, s.at.M31, s.at.M32], s.alpha)).collect();
-        let now = (picture.clone(), (at.0, at.1, w, h), self.alpha.to_bits(), cuts);
-        if self.shown.as_ref().is_some_and(|was| same(&now, was)) {
+        if self.shown.as_ref() == Some(&now) {
             return Ok(());
         }
+        if self.shown.as_ref().is_none_or(|was| was.0 != now.0) {
+            let path = factory.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+            for shape in &self.shapes {
+                shape.draw(&sink);
+            }
+            sink.Close()?;
+            let source: IGeometrySource2D = Drawn(path.cast()?).into();
+            let cut = maker.c.CreatePathGeometryWithPath(&CompositionPath::Create(&source)?)?;
+            self.view.root.SetClip(&maker.c.CreateGeometricClipWithGeometry(&cut)?)?;
+        }
+        self.view.dark.SetOpacity(black)?;
+        self.view.root.SetOpacity(if self.shapes.is_empty() { 0.0 } else { self.alpha.clamp(0.0, 1.0) })?;
         self.shown = Some(now);
-        self.fresh = true;
-        // As large as it ever had to be, until it has rested at much less.
-        let less = still && w * h * 4 < size.0 * size.1;
-        if w > size.0 || h > size.1 || less {
-            let new = if less { (w, h) } else { (w.max(size.0), h.max(size.1)) };
-            let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: new.0, biHeight: -new.1, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
-            let mut to = std::ptr::null_mut();
-            let made = CreateDIBSection(Some(*dc), &info, DIB_RGB_COLORS, &mut to, None, 0)?;
-            SelectObject(*dc, made.into());
-            if !bitmap.is_invalid() {
-                let _ = DeleteObject((*bitmap).into());
-            }
-            (*bitmap, *bits, *size) = (made, to.cast(), new);
-        }
-        let _ = GdiFlush();
-        let wide = size.0 as usize;
-        // SAFETY: the bitmap made above, this large.
-        let pixels = std::slice::from_raw_parts_mut(*bits, wide * size.1 as usize);
-        for row in pixels.chunks_exact_mut(wide).take(h as usize) {
-            row[..w as usize].fill(0);
-        }
-        let s = GetDpiForWindow(self.behind).max(96) as f32 / 96.0;
-        // A large pane in bands, each on a core of its own.
-        let bands = if w * h > 60_000 { std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 6)) } else { 1 };
-        let tall = (h as usize).div_ceil(bands);
-        let bends = if liquid() { s } else { 0.0 };
-        let shapes: Vec<Slice> = self.shapes.iter().map(|s| Slice { cut: s.cut, at: s.at, alpha: s.alpha }).collect();
-        let band = |i: usize, rows: &mut [u32]| {
-            let from = (i * tall) as i32;
-            let size = (w as usize, tall.min(h as usize - i * tall));
-            for shape in &shapes {
-                shape.paint(rows, wide, size, (b.0, b.1 + from), (at.0, at.1 + from), &picture, bends);
-            }
-        };
-        std::thread::scope(|on| {
-            let mut rows = pixels[..wide * h as usize].chunks_mut(wide * tall).enumerate();
-            let first = rows.next();
-            for (i, rows) in rows {
-                let band = &band;
-                on.spawn(move || band(i, rows));
-            }
-            if let Some((i, rows)) = first {
-                band(i, rows);
-            }
-        });
         Ok(())
     }
-
-    /// Put on the screen what `see` drew.
-    unsafe fn present(&mut self) -> Result<()> {
-        let (Back::Seen { dc, .. }, Some((_, (x, y, w, h), ..))) = (&self.back, &self.shown) else { return Ok(()) };
-        if !std::mem::take(&mut self.fresh) {
-            return Ok(());
-        }
-        let (to, size) = (POINT { x: *x, y: *y }, SIZE { cx: *w, cy: *h });
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (self.alpha.clamp(0.0, 1.0) * 255.0) as u8, AlphaFormat: AC_SRC_ALPHA as u8 };
-        UpdateLayeredWindow(self.hwnd, None, Some(&to), Some(&size), Some(*dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA)
-    }
-}
-
-/// `area` pushed onto the screen, as large as it is if it fits: the magnifier needs a moment each
-/// time that changes.
-fn onto(area: RECT, screen: RECT) -> RECT {
-    let side = |a: i32, b: i32, from: i32, to: i32| {
-        let n = (b - a).min(to - from);
-        let a = a.clamp(from, to - n);
-        (a, a + n)
-    };
-    let (x, y) = (side(area.left, area.right, screen.left, screen.right), side(area.top, area.bottom, screen.top, screen.bottom));
-    RECT { left: x.0, top: y.0, right: x.1, bottom: y.1 }
-}
-
-/// What painting a shape needs of it, for any thread.
-struct Slice {
-    cut: Cut,
-    at: Matrix3x2,
-    alpha: f32,
 }
 
 impl Shape {
+    /// How far a place on its window is from its edge: more than 0 is outside.
+    fn distance(&self, x: f32, y: f32) -> f32 {
+        // From the window to the shape's own canvas: it's only ever moved, turned and flipped.
+        let (m, dx, dy) = (&self.at, x - self.at.M31, y - self.at.M32);
+        self.cut.distance(dx * m.M11 + dy * m.M12, dx * m.M21 + dy * m.M22)
+    }
+
+    /// Its outline on its window, for the compositor.
+    unsafe fn draw(&self, sink: &ID2D1GeometrySink) {
+        let (o, m) = (&self.cut.outline, &self.at);
+        let p = |x: f32, y: f32| {
+            let y = self.cut.up.map_or(y, |h| h - y);
+            Vector2 { X: x * m.M11 + y * m.M21 + m.M31, Y: x * m.M12 + y * m.M22 + m.M32 }
+        };
+        let points = outline(o);
+        sink.BeginFigure(p(points[0][0].0, points[0][0].1), D2D1_FIGURE_BEGIN_FILLED);
+        for [_, a, b, end] in points {
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(a.0, a.1), point2: p(b.0, b.1), point3: p(end.0, end.1) });
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    }
+
     /// The pixels it can touch on its window: left, top, right, bottom.
     fn bounds(&self, within: &D2D_RECT_F) -> (i32, i32, i32, i32) {
         let b = self.cut.bounds();
@@ -439,63 +459,53 @@ impl Shape {
 
 }
 
-impl Slice {
-    /// Fill it with the picture: into `pixels`, `size` of them from `from` on the window, which
-    /// is `at` on the screen. `bends`: pixels to a design px, or 0: it doesn't.
-    #[allow(clippy::too_many_arguments)]
-    fn paint(&self, pixels: &mut [u32], wide: usize, size: (usize, usize), from: (i32, i32), at: (i32, i32), picture: &Picture, bends: f32) {
-        let m = &self.at;
-        let b = self.cut.bounds();
-        let thin = (b.right - b.left).min(b.bottom - b.top);
-        let bevel = (BEVEL.0 * bends).min(BEVEL.1 * thin);
-        let deep = bevel + 10.0; // from here in it's plain glass, round corners or not
-        let out = |x: f32, y: f32| {
-            // From the window to the shape's own canvas: it's only ever moved, turned and flipped.
-            let (dx, dy) = (x - m.M31, y - m.M32);
-            self.cut.distance(dx * m.M11 + dy * m.M12, dx * m.M21 + dy * m.M22)
-        };
-        let inner = {
-            let to = |x: f32, y: f32| (x * m.M11 + y * m.M21 + m.M31, x * m.M12 + y * m.M22 + m.M32);
-            let (p, q) = (to(b.left, b.top), to(b.right, b.bottom));
-            rect(p.0.min(q.0) + deep, p.1.min(q.1) + deep, p.0.max(q.0) - deep, p.1.max(q.1) - deep)
-        };
-        let mut line = behind::Line::default();
-        for j in 0..size.1 {
-            let y = (from.1 + j as i32) as f32 + 0.5;
-            let sy = (at.1 + j as i32) as f32 + 0.5;
-            picture.row(sy, &mut line);
-            for i in 0..size.0 {
-                let x = (from.0 + i as i32) as f32 + 0.5;
-                let sx = (at.0 + i as i32) as f32 + 0.5;
-                let (mut colour, mut cover) = ([0.0; 3], 1.0);
-                if x > inner.left && x < inner.right && y > inner.top && y < inner.bottom {
-                    colour = picture.along(&line, sx);
-                } else {
-                    let d = out(x, y);
-                    cover = (0.5 - d).clamp(0.0, 1.0);
-                    if cover <= 0.0 {
-                        continue;
-                    }
-                    if bends > 0.0 && -d < bevel {
-                        // Flat inside and ever steeper towards the edge, so what's back there is
-                        // squeezed, and right at the edge turned over.
-                        let up = 1.0 - (-d / bevel).clamp(0.0, 1.0);
-                        let by = bevel * BEND * up * up;
-                        let (nx, ny) = (out(x + 1.0, y) - d, out(x, y + 1.0) - d);
-                        let n = by / shadow::length(nx, ny).max(0.01);
-                        for (c, k) in [1.0 - SPLIT, 1.0, 1.0 + SPLIT].into_iter().enumerate() {
-                            colour[c] = picture.part(c, sx - nx * n * k, sy - ny * n * k);
-                        }
-                    } else {
-                        colour = picture.along(&line, sx);
-                    }
-                }
-                let a = cover * self.alpha.clamp(0.0, 1.0);
-                let [r, g, b] = colour.map(|v| (v * a * 255.0 + 0.5) as u32);
-                pixels[j * wide + i] = ((a * 255.0 + 0.5) as u32) << 24 | r << 16 | g << 8 | b;
-            }
-        }
+/// A shape that hangs from the top goes on up there: further than any window.
+const UP: f32 = 4096.0;
+
+/// The way around an outline, in pieces: from where, two points that bend it, to where. Bent, as
+/// arcs couldn't be turned and flipped with the rest; they're a circle's to 1/4000 of its size.
+fn outline(o: &Outline) -> Vec<[(f32, f32); 4]> {
+    const K: f32 = 0.552_285;
+    let half = o.w / 2.0;
+    let (l, r, top) = (o.cx - half, o.cx + half, o.top.unwrap_or(-UP));
+    let round = o.r.min(half).min((o.h - top) / 2.0).max(0.0);
+    let mut all = Vec::with_capacity(12);
+    let mut at = (l + if o.top.is_some() { round } else { 0.0 }, top);
+    let mut go = |a: Option<((f32, f32), (f32, f32))>, to: (f32, f32)| {
+        let (a, b) = a.unwrap_or((at, to));
+        all.push([at, a, b, to]);
+        at = to;
+    };
+    let k = round * (1.0 - K);
+    if o.top.is_some() {
+        go(None, (r - round, top));
+        go(Some(((r - k, top), (r, top + k))), (r, top + round));
+    } else {
+        go(None, (r, top));
     }
+    let s = o.shoulder.max(0.0);
+    let flare = s * (1.0 - K);
+    if s > 0.0 {
+        go(None, (r, 0.0));
+        go(None, (r + s, 0.0));
+        go(Some(((r + flare, 0.0), (r, flare))), (r, s));
+    }
+    go(None, (r, o.h - round));
+    go(Some(((r, o.h - k), (r - k, o.h))), (r - round, o.h));
+    go(None, (l + round, o.h));
+    go(Some(((l + k, o.h), (l, o.h - k))), (l, o.h - round));
+    if s > 0.0 {
+        go(None, (l, s));
+        go(Some(((l, flare), (l - flare, 0.0))), (l - s, 0.0));
+        go(None, (l, 0.0));
+    }
+    if o.top.is_some() {
+        go(None, (l, top + round));
+        go(Some(((l, top + k), (l + k, top))), (l + round, top));
+    } else {
+        go(None, (l, top));
+    }
+    all
 }
 
 impl Cut {
@@ -512,31 +522,38 @@ impl Cut {
     }
 }
 
-/// There's a new picture behind `window`.
-pub(crate) unsafe fn refresh(window: HWND) {
+/// Windows' window manager or its desktop has started again: all panes are made anew.
+pub(crate) fn again() {
     PANES.with(|p| {
-        if let Some(pane) = p.try_borrow_mut().ok().as_mut().and_then(|p| p.all.get_mut(&(window.0 as isize))) {
-            let mut r = RECT::default();
-            if GetWindowRect(window, &mut r).is_ok() && pane.see(r).is_ok() {
-                let _ = pane.present();
-            }
-        }
+        let mut p = p.borrow_mut();
+        p.all.clear();
+        p.maker = None;
     });
 }
 
 /// We're closing.
 pub(crate) fn end() {
-    PANES.with(|p| p.borrow_mut().all.clear());
-    behind::end();
+    PANES.with(|p| {
+        let mut p = p.borrow_mut();
+        p.stills = Stills::default();
+        p.all.clear();
+        p.maker = None;
+    });
 }
 
-/// There can't be pictures here: start over, with the wallpaper.
+/// There can't be glass here: all of it is black from now on.
 pub(crate) fn go_blind() {
-    PANES.with(|p| p.borrow_mut().all.clear());
+    behind::give_up(true);
+    again();
 }
 
 unsafe fn keep_below(pane: HWND, window: HWND) {
     let _ = SetWindowPos(pane, Some(window), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+}
+
+/// The same, and shown or hidden in one go: shown first, it would be in front for a moment.
+unsafe fn put_below(pane: HWND, window: HWND, show: bool) {
+    let _ = SetWindowPos(pane, Some(window), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW });
 }
 
 /// `show` puts `window` at `place` (or leaves it there: None) with these shapes on it, as solid as
@@ -551,13 +568,16 @@ pub(crate) unsafe fn follow(window: HWND, shapes: &[Shape], alpha: f32, at: Opti
     let panes = |f: &mut dyn FnMut(&mut Panes) -> Result<()>| {
         PANES.with(|p| {
             if let Ok(mut p) = p.try_borrow_mut() {
-                let _ = f(&mut p);
+                if f(&mut p).is_err() && !behind::give_up(true) {
+                    let notch = window::NOTCH_HWND.with(|h| h.get());
+                    let _ = PostMessageW(Some(HWND(notch as *mut _)), behind::WM_BEHIND, WPARAM(0), LPARAM(0)); // draw it all again
+                }
             }
         })
     };
-    panes(&mut |p| p.ready(window, shapes, alpha, place));
+    panes(&mut |p| p.ready(window, shapes, alpha, place).and_then(|_| p.change(window, place)));
     show()?;
-    panes(&mut |p| p.show(window));
+    panes(&mut |p| p.show(window, place));
     Ok(())
 }
 
@@ -588,15 +608,21 @@ pub(crate) unsafe fn below(window: HWND) -> Option<HWND> {
 
 /// `window` is gone, and its pane with it.
 pub(crate) fn forget(window: HWND) {
-    PANES.with(|p| p.try_borrow_mut().ok().and_then(|mut p| p.all.remove(&(window.0 as isize))));
+    PANES.with(|p| p.try_borrow_mut().ok().and_then(|mut p| {
+        p.cuts.remove(&(window.0 as isize));
+        p.stills.all.retain(|s| s.over != window);
+        p.all.remove(&(window.0 as isize))
+    }));
 }
 
 /// ShowWindow, for one of our windows and what's behind it.
 pub(crate) unsafe fn show_window(window: HWND, how: SHOW_WINDOW_CMD) {
     let _ = ShowWindow(window, how);
     if let Some(pane) = below(window) {
-        let _ = ShowWindow(pane, if how == SW_HIDE { SW_HIDE } else { SW_SHOWNOACTIVATE });
-        keep_below(pane, window);
+        put_below(pane, window, how != SW_HIDE);
+        if how != SW_HIDE {
+            behind::stir(); // it isn't looked behind while it's hidden
+        }
     }
 }
 
@@ -605,8 +631,11 @@ pub(crate) unsafe fn show_window(window: HWND, how: SHOW_WINDOW_CMD) {
 pub(crate) fn patch(hex: u32) -> Option<f32> {
     let [r, g, b] = [16, 8, 0].map(|shift| (hex >> shift) & 0xFF);
     let (most, least) = (r.max(g).max(b), r.min(g).min(b));
-    if !on() || most - least > 10 {
+    if !on() && !theme::on() || most - least > 10 {
         return None;
+    }
+    if !on() {
+        return (1..=0xB8).contains(&most).then(|| most as f32 / 255.0); // over black it's the grey itself
     }
     match most {
         1..=0x4B => Some(most as f32 / 255.0 * 0.8),

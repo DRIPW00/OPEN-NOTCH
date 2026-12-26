@@ -1,6 +1,7 @@
 //! Everything clickable (or hoverable) on the open card. `input.rs` carries them out.
 
 use super::Page;
+use crate::settings::Part;
 
 /// Something clickable in the open card.
 #[derive(Clone, PartialEq)]
@@ -54,6 +55,9 @@ pub(crate) enum Action {
     ReplaceFlyouts,
     Lyrics,
     MusicFull,
+    GameMode,
+    /// Settings > General > Notifications: index into NOTES.
+    Notes(usize),
     /// Settings > General > Redesigned desktop, Start before other apps; About > Quit.
     Redesign,
     /// Settings > Bar: show or hide something in the top bar.
@@ -61,11 +65,15 @@ pub(crate) enum Action {
     /// Settings > Top bar, Dock: they hide until the pointer comes to their edge.
     BarHides,
     DockHides,
+    /// ...and a Start button in it.
+    DockStart,
     /// Settings > Extras: the weather and its city, currency rates, screen time.
     Weather,
     CityBox,
     Rates,
     ScreenTime,
+    /// Windows' own setting, for all of it.
+    Transparency,
     /// Settings > Shortcuts: one of them, by its place in shortcuts::SHORTCUTS.
     Shortcut(usize),
     /// Settings > Dock: a middle click closes.
@@ -84,6 +92,12 @@ pub(crate) enum Action {
     Fact,
     /// Music's waveform: the next style.
     EqStyle,
+    /// Notifications: open one, away with it, an app's others; away with all; let us read them.
+    NoteOpen(u32),
+    NoteGone(u32),
+    NoteStack(u32),
+    NotesClear,
+    NotesAllow,
     /// Clipboard page: copy a row again, forget it, forget them all.
     Clip(usize),
     ClipRemove(usize),
@@ -102,6 +116,8 @@ pub(crate) enum Action {
     /// Settings > AI: show one or stop; a tab each (0) or one for all (1).
     Ai(crate::ai::Who),
     AiTabs(usize),
+    /// Set one of them up, or sign in to it (connect.rs); while that goes on, give it up.
+    AiConnect(crate::ai::Who),
     /// Settings > Dock: resting on a window's picture shows the window.
     Peeks,
     /// Copy text off the screen, pick a colour there, the camera mirror.
@@ -146,10 +162,11 @@ pub(crate) enum Action {
     LyricsMore,
     /// Settings > Motion > Look: index into LOOKS.
     Look(usize),
-    /// Settings > Appearance: index into MATERIALS, ACCENTS.
+    /// Settings > Appearance: index into MATERIALS, SHAPES.
     Material(usize),
     Shape(usize),
-    Accent(usize),
+    /// Settings: a part of ours, on or off.
+    Part(Part),
     /// Settings > Motion > Animation speed option.
     Speed(usize),
     /// Settings > General > Paused music option (index into PAUSED_HIDE).
@@ -166,9 +183,30 @@ pub(crate) enum Action {
 }
 
 impl Action {
+    /// The part a button is, if it can be switched off.
+    pub(crate) fn part(&self) -> Option<Part> {
+        Some(match self {
+            Action::CalToggle => Part::Calendar,
+            Action::Fact => Part::Facts,
+            Action::Mixer => Part::Mixer,
+            Action::MicMute => Part::Mic,
+            Action::Awake => Part::Awake,
+            Action::Dark => Part::Dark,
+            Action::Lock => Part::Lock,
+            Action::ScreenOff => Part::ScreenOff,
+            Action::Screenshot => Part::Shot,
+            Action::ShowDesktop => Part::Desktop,
+            Action::GrabText => Part::GrabText,
+            Action::GrabColour => Part::GrabColour,
+            Action::Mirror => Part::Mirror,
+            Action::Layouts => Part::Layouts,
+            _ => return None,
+        })
+    }
+
     /// The gliding highlight stops here. Sliders, page arrows and lines of lyrics have their own.
     pub(crate) fn glides(&self) -> bool {
-        !matches!(self, Action::Privacy(_) | Action::Tab(_) | Action::PagePrev | Action::PageNext | Action::PageDot(_) | Action::Seek { .. } | Action::Volume { .. } | Action::Brightness { .. } | Action::AppVolume { .. } | Action::LyricSeek(_) | Action::ShelfItem(_) | Action::ShelfRemove(_) | Action::EqStyle | Action::Fact | Action::TimerSet(_) | Action::TimerPart(_) | Action::TimerToggle | Action::TimerMore | Action::TimerStop | Action::Toast | Action::ToastButton(_) | Action::ToastClose | Action::ToastField | Action::ToastSend | Action::TaskTick(_) | Action::TaskGone(_) | Action::TaskClear | Action::TaskBox)
+        !matches!(self, Action::Privacy(_) | Action::Tab(_) | Action::PagePrev | Action::PageNext | Action::PageDot(_) | Action::Seek { .. } | Action::Volume { .. } | Action::Brightness { .. } | Action::AppVolume { .. } | Action::LyricSeek(_) | Action::ShelfItem(_) | Action::ShelfRemove(_) | Action::EqStyle | Action::Fact | Action::TimerSet(_) | Action::TimerPart(_) | Action::TimerToggle | Action::TimerMore | Action::TimerStop | Action::Toast | Action::ToastButton(_) | Action::ToastClose | Action::ToastField | Action::ToastSend | Action::TaskTick(_) | Action::TaskGone(_) | Action::TaskClear | Action::TaskBox | Action::NoteOpen(_) | Action::NoteGone(_) | Action::NoteStack(_) | Action::NotesClear | Action::NotesAllow)
     }
 
     /// What a click does that went down on `pressed` and came up here: nothing if that was

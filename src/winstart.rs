@@ -5,8 +5,8 @@
 //!
 //! It's two windows that open together, Start's and the one with the search box, which has the
 //! keyboard. They're made clear beforehand, closed with Esc as they open, and given back when
-//! OpenNotch closes, by the copy on guard if it's killed, in a game, and whenever ours doesn't take
-//! over in time.
+//! OpenNotch closes, by the copy on guard if it's killed, in a game without game mode, and whenever
+//! ours doesn't take over in time.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::SeqCst};
 use std::thread::JoinHandle;
@@ -87,7 +87,7 @@ unsafe fn style(hwnd: HWND) -> WINDOW_EX_STYLE {
     WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32)
 }
 
-unsafe fn veil(hwnd: HWND) {
+pub(crate) unsafe fn veil(hwnd: HWND) {
     if !style(hwnd).contains(WS_EX_LAYERED) {
         if !answers(hwnd) {
             return;
@@ -105,7 +105,7 @@ unsafe fn veil_closed(hwnd: HWND) {
 }
 
 /// It can be seen again, also if its program is asleep; the rest is only tidying up.
-unsafe fn unveil(hwnd: HWND) {
+pub(crate) unsafe fn unveil(hwnd: HWND) {
     if style(hwnd).contains(WS_EX_LAYERED) {
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
         if answers(hwnd) {
@@ -139,7 +139,7 @@ impl Theirs {
         Theirs(std::thread::Builder::new().name("winstart".into()).spawn(|| unsafe { run() }).ok())
     }
 
-    /// Ours stands in for them now, or not: over a game Windows' own opens.
+    /// Ours stands in for them now, or not: over a game without game mode Windows' own opens.
     pub(crate) fn stand_in(&self, on: bool) {
         if WANT.swap(on, SeqCst) != on {
             // SAFETY: a plain message; a thread that hasn't begun yet looks by itself.

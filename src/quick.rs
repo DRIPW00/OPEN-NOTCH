@@ -14,21 +14,40 @@ const APP_ROW: f32 = 34.0;
 pub(crate) const MAX_APPS: usize = 5;
 const THEME: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 
-/// Windows' apps are in dark mode.
-pub(crate) fn dark_mode() -> bool {
-    let (mut light, mut size) = (1u32, 4u32);
+/// One of Windows' colour settings; those that aren't there are on.
+fn personal(name: PCWSTR) -> bool {
+    let (mut on, mut size) = (1u32, 4u32);
     // SAFETY: a DWORD read into a DWORD.
-    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, THEME, w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some((&raw mut light).cast()), Some(&mut size)) };
-    read.is_ok() && light == 0
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, THEME, name, RRF_RT_REG_DWORD, None, Some((&raw mut on).cast()), Some(&mut size)) };
+    read.is_err() || on != 0
 }
 
-/// Switch Windows (apps and taskbar) to dark or light, and tell the open windows.
+/// Windows' apps are in dark mode.
+pub(crate) fn dark_mode() -> bool {
+    !personal(w!("AppsUseLightTheme"))
+}
+
+/// Switch Windows (apps and taskbar) to dark or light.
 fn set_dark_mode(dark: bool) {
-    let light = !dark as u32;
+    set_personal(&[w!("AppsUseLightTheme"), w!("SystemUsesLightTheme")], !dark);
+}
+
+/// Settings > Personalisation > Colours > Transparency effects.
+pub(crate) fn transparency() -> bool {
+    personal(w!("EnableTransparency"))
+}
+
+pub(crate) fn set_transparency(on: bool) {
+    set_personal(&[w!("EnableTransparency")], on);
+}
+
+/// Change them, and tell the open windows.
+fn set_personal(names: &[PCWSTR], on: bool) {
+    let on = on as u32;
     // SAFETY: plain registry writes and a broadcast; the thread owns nothing.
     unsafe {
-        for name in [w!("AppsUseLightTheme"), w!("SystemUsesLightTheme")] {
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, THEME, name, REG_DWORD.0, Some((&raw const light).cast()), 4);
+        for name in names {
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, THEME, *name, REG_DWORD.0, Some((&raw const on).cast()), 4);
         }
     }
     std::thread::spawn(|| unsafe {
@@ -56,7 +75,7 @@ impl App {
     /// Extra height on Controls: the quick row (it gives way to an open device list) and the
     /// app list under it.
     pub(crate) fn quick_h(&self) -> f32 {
-        if !self.fancy() || self.picker.is_some() {
+        if !self.fancy() || self.picker.is_some() || self.quick_items().is_empty() {
             return 0.0;
         }
         // The page dots come as close under them as on the other pages.
@@ -66,7 +85,7 @@ impl App {
 
     /// All but one row give way to an open list, and on the narrow side card.
     fn quick_rows(&self) -> usize {
-        if self.app_rows().is_some() || self.layouts_open || self.prefs.edge.sideways() { 1 } else { 3 }
+        if self.app_rows().is_some() || self.layouts_open || self.prefs.edge.sideways() { 1 } else { self.quick_items().len().div_ceil(4) }
     }
 
     pub(crate) fn switch_mic(&mut self) {
@@ -120,14 +139,23 @@ impl App {
         self.redraw();
     }
 
-    /// The four toggles: (action, icon, label, on).
-    pub(crate) fn quick_items(&self) -> [(Action, Icon, &'static str, bool); 4] {
-        [
+    /// The buttons that are switched on, the toggles first: (action, icon, label, on).
+    pub(crate) fn quick_items(&self) -> Vec<(Action, Icon, &'static str, bool)> {
+        let all = [
             (Action::Mixer, Icon::Mixer, "Apps", self.mixer),
             (Action::MicMute, if self.sound.mic_muted { Icon::MicOff } else { Icon::Mic }, if self.sound.mic_muted { "Mic off" } else { "Mic on" }, self.sound.mic_muted),
             (Action::Awake, Icon::Cup, "Keep awake", self.awake),
             (Action::Dark, Icon::Moon, "Dark mode", self.dark),
-        ]
+            (Action::Lock, Icon::Lock, "Lock", false),
+            (Action::ScreenOff, Icon::Sun, "Screen off", false),
+            (Action::Screenshot, Icon::Camera, "Screenshot", false),
+            (Action::ShowDesktop, Icon::ArrowDown, "Desktop", false),
+            (Action::GrabText, Icon::Scan, "Copy text", false),
+            (Action::GrabColour, Icon::Dropper, "Pick colour", false),
+            (Action::Mirror, Icon::Face, "Mirror", false),
+            (Action::Layouts, Icon::Layout, "Layouts", self.layouts_open),
+        ];
+        all.into_iter().filter(|i| i.0.part().is_none_or(|p| self.prefs.has(p))).collect()
     }
 
     /// The quick row at `top` (design px), and the app list under it when it's open.
@@ -147,18 +175,11 @@ impl App {
         let side = self.prefs.edge.sideways();
         let gap = 8.0;
         let w = (w_box - 3.0 * gap) / 4.0;
-        let more = [
-            (Action::Lock, Icon::Lock, "Lock", false),
-            (Action::ScreenOff, Icon::Sun, "Screen off", false),
-            (Action::Screenshot, Icon::Camera, "Screenshot", false),
-            (Action::ShowDesktop, Icon::ArrowDown, "Desktop", false),
-            (Action::GrabText, Icon::Scan, "Copy text", false),
-            (Action::GrabColour, Icon::Dropper, "Pick colour", false),
-            (Action::Mirror, Icon::Face, "Mirror", false),
-            (Action::Layouts, Icon::Layout, "Layouts", self.layouts_open),
-        ];
         let first = top;
-        for (i, (action, icon, label, on)) in self.quick_items().into_iter().chain(more).skip(if self.layouts_open { 8 } else { 0 }).take(4 * self.quick_rows()).enumerate() {
+        let items = self.quick_items();
+        // With its list open only the row a button is in stays.
+        let from = if self.layouts_open { items.iter().position(|i| i.0 == Action::Layouts).unwrap_or(0) / 4 * 4 } else { 0 };
+        for (i, (action, icon, label, on)) in items.into_iter().skip(from).take(4 * self.quick_rows()).enumerate() {
             self.stagger(t, 3 + i);
             let top = first + (i / 4) as f32 * QUICK_H;
             let x = (i % 4) as f32 * (w + gap);

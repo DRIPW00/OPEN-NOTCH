@@ -24,13 +24,13 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=/IGNORE:4199"); // one that's no longer used at all
 }
 
-const LATE: [&str; 30] = [
+const LATE: [&str; 29] = [
     "advapi32.dll", "api-ms-win-core-winrt-l1-1-0.dll", "api-ms-win-shcore-stream-winrt-l1-1-0.dll",
-    "bcrypt.dll", "bluetoothapis.dll", "cfgmgr32.dll", "combase.dll", "coremessaging.dll",
-    "crypt32.dll", "d2d1.dll", "dwmapi.dll", "dwrite.dll", "dxgi.dll", "magnification.dll",
+    "bcrypt.dll", "bluetoothapis.dll", "cfgmgr32.dll", "combase.dll",
+    "crypt32.dll", "d2d1.dll", "dwmapi.dll", "dwrite.dll", "dxgi.dll",
     "mf.dll", "mfplat.dll", "mfreadwrite.dll", "mfsensorgroup.dll", "ole32.dll", "oleaut32.dll",
     "pdh.dll", "powrprof.dll", "propsys.dll", "shell32.dll", "shlwapi.dll", "version.dll",
-    "winhttp.dll", "winmm.dll", "winsqlite3.dll", "wlanapi.dll",
+    "winhttp.dll", "winmm.dll", "winsqlite3.dll", "wlanapi.dll", "wtsapi32.dll",
 ];
 
 /// Windows' newer heap, which gives back what's freed sooner. And setup never asks for

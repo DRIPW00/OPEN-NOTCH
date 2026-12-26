@@ -95,6 +95,10 @@ impl App {
         for s in &mut sessions {
             self.place_song(s);
         }
+        // Every few seconds it's looked whether anything was missed: mostly there's nothing to draw.
+        let now = Instant::now();
+        let same = self.media_seen && self.notice.is_none() && sessions.len() == self.sessions.len() && sessions.iter().zip(&self.sessions).all(|(a, b)| a.looks_like(b, now));
+        let shown = self.selected.clone();
         let live: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
         self.clocks.retain(|id, _| live.contains(&id.as_str()));
         self.whole.retain(|id, _| live.contains(&id.as_str()));
@@ -128,13 +132,15 @@ impl App {
         // New-song pop-up on the closed notch (not for the song already playing at launch, nor
         // in the top bar, where it would hang over the window below).
         let now = self.current().filter(|s| s.status == Status::Playing).map(|s| format!("{}\n{}\n{}", s.id, s.title, s.artist));
-        if announce(&mut self.last_song, now) && self.media_seen && !self.in_bar() {
+        if announce(&mut self.last_song, now) && self.media_seen && !self.in_bar() && self.prefs.has(Part::Song) {
             self.show_hud(Hud::Track);
         }
         self.media_seen = true;
         self.update_lyrics();
         self.update_ticker();
-        let _ = self.render();
+        if !same || self.selected != shown {
+            let _ = self.render();
+        }
     }
 
     /// The shown song's key for lyrics (None while lyrics are off or nothing is loaded).
@@ -148,6 +154,9 @@ impl App {
     /// A new song (or lyrics turned on/off): forget the old lines and ask for the new ones; ask
     /// again if the song turns out to have another length.
     pub(crate) unsafe fn update_lyrics(&mut self) {
+        if self.rests {
+            return; // `update_rest` comes back to it
+        }
         let song = self.lyrics_song();
         if song != self.lyrics_asked {
             self.lyrics = None;
@@ -278,7 +287,7 @@ impl App {
 
     /// Listen only while it helps: lyrics on, and Apple Music loaded and playing.
     pub(crate) fn update_ear(&self) {
-        self.ear.set_wanted(self.prefs.lyrics && self.sessions.iter().any(|s| s.id.contains("AppleMusic") && s.status == Status::Playing));
+        self.ear.set_wanted(!self.rests && self.prefs.lyrics && self.sessions.iter().any(|s| s.id.contains("AppleMusic") && s.status == Status::Playing));
     }
 
     /// The player Settings > Motion > Lyrics timing is for: the one showing.
@@ -341,7 +350,7 @@ impl App {
 
     /// Redraw on a timer while music plays: waveform when closed, progress bar when open.
     pub(crate) unsafe fn update_ticker(&mut self) {
-        let playing = self.current().is_some_and(|s| s.status == Status::Playing);
+        let playing = self.current().is_some_and(|s| s.status == Status::Playing) && !self.rests;
         self.unstick_clocks();
         // Paused music stays on the closed notch for Settings > Paused music's time, then the
         // clock comes back (the Music page stays, so it can be resumed).
@@ -374,16 +383,25 @@ impl App {
                 self.set_expanded(false); // music set first, so this doesn't loop back here
             }
         }
+        self.update_theme();
         if self.music_mix.target != mix {
             self.music_mix.set_target(mix, spring::ROW);
             self.start_animation();
         }
-        // ~30 fps while music plays: the waveform is visible closed and on every open page
+        // 32 fps while music plays: the waveform is visible closed and on the Music page
         // (the progress bar rides along).
         // ~64 fps while lyrics move on screen: Windows timers fire on a 15.6 ms grid, so 15 ms
-        // ticks evenly (33 ms alternates 31/47 ms and looks jagged). Not the screen-refresh
+        // ticks evenly, and so does 30 (33 ms alternates 31/47 ms and looks jagged). Not the screen-refresh
         // loop: on a 170 Hz screen that drew 170 frames a second for ~60% of a core.
-        let ms = if !playing { 0 } else if self.lyrics_live() { LYRICS_TICK_MS } else { 33 };
+        // An open page with nothing of the song on it would only be drawn the same again.
+        let still = self.hovered && !self.in_settings && match self.page_kind() {
+            Page::Music => false,
+            Page::Home => self.staged(),
+            _ => true,
+        };
+        // Nor has a closed notch without the waveform, unless there's a line being sung.
+        let still = still || !self.hovered && !self.prefs.has(Part::Wave) && !self.lyrics_live();
+        let ms = if !playing || still { 0 } else if self.lyrics_live() { LYRICS_TICK_MS } else { WAVE_TICK_MS };
         if ms != self.tick_ms {
             self.tick_ms = ms;
             if ms == 0 {

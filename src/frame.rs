@@ -4,7 +4,8 @@
 
 use super::*;
 use super::window::with_app;
-use std::cell::LazyCell;
+use std::cell::{Cell, LazyCell};
+use windows::core::Interface;
 
 /// Above this refresh rate every second refresh still looks smooth, if that's needed.
 const FAST_HZ: f32 = 120.0;
@@ -132,6 +133,27 @@ struct Kit {
 
 thread_local! {
     static KIT: RefCell<Option<Kit>> = const { RefCell::new(None) };
+    /// Which surface was last bound to what: a DC, the bitmap in it, and which part.
+    static BOUND: Cell<([isize; 3], [i32; 4])> = const { Cell::new(NOTHING) };
+}
+
+const NOTHING: ([isize; 3], [i32; 4]) = ([0; 3], [0; 4]);
+
+/// Draw on this part of `dc` next. Binding is what costs most in a small frame (0.2 to 0.5 ms), so
+/// it's only done if it isn't bound to just that already.
+pub(crate) unsafe fn bind(target: &ID2D1DCRenderTarget, dc: HDC, part: &RECT) -> Result<()> {
+    let now = ([target.as_raw() as isize, dc.0 as isize, GetCurrentObject(dc, OBJ_BITMAP).0 as isize], [part.left, part.top, part.right, part.bottom]);
+    if BOUND.get() != now {
+        BOUND.set(NOTHING);
+        target.BindDC(dc, part)?;
+        BOUND.set(now);
+    }
+    Ok(())
+}
+
+/// A bitmap was let go of, or something went wrong: another may get its number.
+pub(crate) fn unbind() {
+    BOUND.set(NOTHING);
 }
 
 fn kit() -> Kit {
@@ -152,6 +174,7 @@ pub(crate) fn drawing_kept() -> bool {
 /// All that's drawn with, none of it made yet; what there was is no longer kept here.
 pub(crate) fn drawing(scale: f32) -> (Made<ID2D1Factory>, Made<ID2D1DCRenderTarget>, Made<ID2D1SolidColorBrush>, Made<Gfx>) {
     KIT.with(|k| k.borrow_mut().take());
+    unbind();
     let gfx = move || unsafe { Gfx::new(&kit().factory, scale) }.expect("DirectWrite");
     (Made::new(Box::new(|| kit().factory)), Made::new(Box::new(|| kit().target)), Made::new(Box::new(|| kit().brush)), Made::new(Box::new(gfx)))
 }

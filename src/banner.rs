@@ -6,7 +6,9 @@
 //! switch), plays the sound, and puts it in its list. What it says is read from there (UI
 //! Automation), and its picture and what a click means from Windows' own records. A click on
 //! ours is one on Windows' button, so it does what it always does, whatever kind of app it is.
-//! Once Windows' has gone, we tell the app ourselves (`activate`).
+//! Many apps (Discord) only hear of a click that way, and Windows' goes after some 6 s. So while the
+//! pointer rests on ours, theirs lies under it for a blink now and then (`touch`): it stays as long
+//! as it's pointed at. Once it has gone all the same, we tell the app ourselves (`activate`).
 //!
 //! Nothing in Windows' settings changes and nothing is kept or sent. It's given back when this is
 //! switched off or OpenNotch closes, and by the copy on guard (dock.rs) if we crash.
@@ -27,6 +29,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT};
 use windows::Win32::UI::Notifications::{INotificationActivationCallback, NOTIFICATION_USER_INPUT_DATA};
 use windows::Win32::UI::Shell::{ApplicationActivationManager, IApplicationActivationManager, IShellItem2, SHCreateItemFromParsingName, AO_NONE};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -36,6 +39,8 @@ use crate::pics::{Pic, Pics};
 
 /// To the notch: what's popping up has changed.
 pub(crate) const WM_TOAST: u32 = WM_APP + 44;
+/// To the notch: the pointer is on it again, if it's still there (`touch`).
+pub(crate) const WM_TOUCHED: u32 = WM_APP + 53;
 /// To our thread: something was said; the window was shown or cloaked.
 const WM_SAID: u32 = WM_APP + 1;
 const WM_SEEN: u32 = WM_APP + 2;
@@ -100,6 +105,8 @@ pub(crate) struct Toast {
     /// Windows' number for it (one of ours if it isn't known).
     pub(crate) id: u32,
     pub(crate) app: String,
+    /// Its ID, if known.
+    pub(crate) app_id: String,
     pub(crate) title: String,
     pub(crate) text: String,
     pub(crate) pic: Option<Arc<Pic>>,
@@ -131,8 +138,10 @@ impl PartialEq for Toast {
 
 enum Say {
     Hide(bool),
-    /// A click on it (None), or on one of its buttons, with what was typed.
-    Press(u32, Option<usize>, String),
+    /// A click on it (None), or on one of its buttons, with what was typed; and whose it is.
+    Press(u32, Option<usize>, String, String),
+    /// The pointer rests on ours: it mustn't go.
+    Keep,
     /// The same for one from the list.
     Open(Box<Record>),
     /// Away with it; it stays in the list.
@@ -151,6 +160,16 @@ pub(crate) struct Banner {
 static HIDDEN: AtomicIsize = AtomicIsize::new(0);
 static WANT: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
+/// Theirs is under the pointer for a blink: it hasn't left ours.
+static TOUCHING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn touching() -> bool {
+    TOUCHING.load(SeqCst)
+}
+
+pub(crate) fn touched() {
+    TOUCHING.store(false, SeqCst);
+}
 
 impl Banner {
     /// `tell` gets WM_TOAST whenever something pops up, changes or goes.
@@ -190,11 +209,16 @@ impl Banner {
         self.up.lock().map(|u| u.clone()).unwrap_or_default()
     }
 
-    /// Do what a click on a notification (or on its button) does. `id` may be of an older one.
-    pub(crate) fn press(&self, id: u32, button: Option<usize>, typed: String) {
+    /// Do what a click on a notification (or on its button) does. It may be an older one.
+    pub(crate) fn press(&self, toast: &Toast, button: Option<usize>, typed: String) {
         // SAFETY: a plain call: the app may come to the front; the click was meant for it.
         let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-        self.say(Say::Press(id, button, typed));
+        self.say(Say::Press(toast.id, button, typed, toast.app_id.clone()));
+    }
+
+    /// Windows' own stays up some 10 s more.
+    pub(crate) fn keep(&self) {
+        self.say(Say::Keep);
     }
 
     /// Open what an older one is about. False: nobody knows.
@@ -281,6 +305,32 @@ unsafe fn hide(hwnd: HWND) {
     }
     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
     HIDDEN.store(hwnd.0 as isize, SeqCst);
+}
+
+/// Have Windows' own be pointed at: it lies under the pointer for a blink, to be felt but not seen,
+/// and the pointer moves a little, or Windows doesn't notice. A click in this moment is one on it, as
+/// it'd be on ours. Nothing else is told, and the window you're in stays in front.
+unsafe fn touch(hwnd: HWND, tell: HWND) {
+    let (mut r, mut p) = (RECT::default(), POINT::default());
+    if GetWindowRect(hwnd, &mut r).is_err() || GetCursorPos(&mut p).is_err() {
+        return;
+    }
+    let place = |x: i32, y: i32| drop(SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE));
+    TOUCHING.store(true, SeqCst);
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA);
+    place(p.x - (r.right - r.left) / 2, p.y - (r.bottom - r.top) / 2);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (style(hwnd) & !WS_EX_TRANSPARENT).0 as isize);
+    let jog = || for dx in [1, -1] {
+        let step = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() } } };
+        SendInput(&[step], std::mem::size_of::<INPUT>() as i32);
+        std::thread::sleep(Duration::from_millis(12));
+    };
+    jog();
+    jog();
+    hide(hwnd);
+    place(r.left, r.top);
+    jog(); // or Windows still takes the pointer to be on theirs, and tells the notch that it left
+    let _ = PostMessageW(Some(tell), WM_TOUCHED, WPARAM(0), LPARAM(0));
 }
 
 /// Windows' pop-ups can be seen again. Also for a crash.
@@ -403,11 +453,19 @@ unsafe fn run(said: Receiver<Say>, ours: &Mutex<Vec<Toast>>, tell: HWND) -> Resu
                             }
                         }
                         Say::Hide(false) => restore(),
-                        Say::Press(id, button, typed) => {
+                        Say::Press(id, button, typed, app) => {
                             if !reader.press(id, button, &typed) {
-                                if let Some(r) = records(Some(id)).and_then(|mut r| r.pop()) {
-                                    r.press(button, &typed);
+                                match records(Some(id)).and_then(|mut r| r.pop()) {
+                                    Some(r) => r.press(button, &typed),
+                                    // The app took it back meanwhile: it can still be opened.
+                                    None if button.is_none() && !app.is_empty() => open_app(&app),
+                                    None => {}
                                 }
+                            }
+                        }
+                        Say::Keep => {
+                            if let Some(hwnd) = window.filter(|_| WANT.load(SeqCst)) {
+                                touch(hwnd, tell);
                             }
                         }
                         Say::Open(r) => {
@@ -611,6 +669,7 @@ impl Reader {
         Toast {
             id: r.id,
             app: seen.map(|s| s.app.clone()).filter(|a| !a.is_empty()).unwrap_or(name),
+            app_id: r.app_id.clone(),
             title: said.title.clone(),
             text: said.text.clone(),
             pic,
@@ -667,7 +726,7 @@ impl Record {
         };
         let typed = self.said.reply.as_ref().filter(|_| !typed.is_empty()).map(|r| (r.0.as_str(), typed));
         if activate(&self.app_id, args, how, typed).is_err() {
-            crate::apps::start(&self.app_id); // at least the app
+            open_app(&self.app_id); // at least the app
         }
     }
 }
@@ -686,6 +745,21 @@ fn one_line(text: &str) -> String {
 
 // ---- Telling the app
 
+/// An app that can't be told what was clicked: its window comes to the front, or it starts.
+unsafe fn open_app(id: &str) {
+    match crate::dock::open_windows().into_iter().find(|w| w.app.eq_ignore_ascii_case(id)) {
+        Some(w) => crate::dock_view::switch_to(HWND(w.hwnd as *mut _)),
+        None => crate::apps::start(id),
+    }
+}
+
+/// Who a package's manifest says is to be told of clicks on that `app`'s notifications.
+fn in_manifest(text: &str, app: &str) -> Option<GUID> {
+    let about = text.split("<Application ").skip(1).find(|a| a.split('>').next().is_some_and(|tag| tag.contains(&format!("Id=\"{app}\""))))?;
+    let class = about.split_once("ToastActivatorCLSID=\"")?.1.split_once('"')?.0;
+    crate::missing::guid(&format!("{{{}}}", class.trim_matches(['{', '}'])))
+}
+
 /// What a click on a notification means to its app: Windows would start or call it like this.
 unsafe fn activate(app: &str, args: &str, how: How, typed: Option<(&str, &str)>) -> Result<()> {
     match how {
@@ -702,7 +776,14 @@ unsafe fn activate(app: &str, args: &str, how: How, typed: Option<(&str, &str)>)
     let item = SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(format!("shell:AppsFolder\\{app}")), None).ok();
     // System.AppUserModel.ToastActivatorCLSID, or where apps without a shortcut say it.
     let key = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 26 };
-    let class = item.and_then(|i| i.GetCLSID(&key).ok()).or_else(|| crate::missing::guid(&registered(app, w!("CustomActivator"))?));
+    let class = item.as_ref().and_then(|i| i.GetCLSID(&key).ok()).or_else(|| crate::missing::guid(&registered(app, w!("CustomActivator"))?));
+    let class = class.or_else(|| {
+        // System.AppUserModel.PackageInstallPath.
+        let folder = item?.GetString(&PROPERTYKEY { pid: 15, ..key }).ok()?;
+        let text = std::fs::read_to_string(format!("{}\\AppxManifest.xml", folder.to_string().ok()?));
+        CoTaskMemFree(Some(folder.0.cast()));
+        in_manifest(&text.ok()?, app.split_once('!')?.1)
+    });
     if let Some(class) = class.filter(|c| *c != GUID::zeroed()) {
         return call(&class, &id, args, typed);
     }
@@ -711,7 +792,7 @@ unsafe fn activate(app: &str, args: &str, how: How, typed: Option<(&str, &str)>)
         let _ = CoAllowSetForegroundWindow(&starter, None);
         return starter.ActivateApplication(&id, &HSTRING::from(args), AO_NONE).map(|_| ());
     }
-    crate::apps::start(app);
+    open_app(app);
     Ok(())
 }
 

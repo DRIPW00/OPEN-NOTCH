@@ -22,6 +22,7 @@ pub(crate) struct Sheet {
     dc: std::cell::Cell<HDC>,
     /// None while it rests.
     bitmap: std::cell::Cell<HBITMAP>,
+    bits: std::cell::Cell<*mut u32>,
     pub(crate) size: (i32, i32),
     /// The black shapes on it, for what's behind them (glass.rs).
     shapes: RefCell<Vec<glass::Shape>>,
@@ -32,6 +33,7 @@ impl Drop for Sheet {
         // SAFETY: our own window and bitmap, not used again.
         unsafe {
             glass::forget(self.hwnd);
+            frame::unbind();
             let _ = DestroyWindow(self.hwnd);
             let _ = DeleteDC(self.dc.get());
             let _ = DeleteObject(self.bitmap.get().into());
@@ -46,7 +48,7 @@ impl Sheet {
         let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: instance, lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() };
         RegisterClassW(&wc); // again: fails harmlessly
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | style, class, w!("OpenNotch"), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None)?;
-        Ok(Sheet { hwnd, dc: CreateCompatibleDC(None).into(), bitmap: Default::default(), size: (0, 0), shapes: RefCell::default() })
+        Ok(Sheet { hwnd, dc: CreateCompatibleDC(None).into(), bitmap: Default::default(), bits: std::ptr::null_mut::<u32>().into(), size: (0, 0), shapes: RefCell::default() })
     }
 
     /// Make room for this many pixels.
@@ -64,6 +66,7 @@ impl Sheet {
         if !bitmap.is_invalid() {
             let _ = DeleteDC(self.dc.replace(CreateCompatibleDC(None))); // first: it holds the bitmap
             let _ = DeleteObject(bitmap.into());
+            frame::unbind();
         }
     }
 
@@ -75,7 +78,9 @@ impl Sheet {
         let mut bits = std::ptr::null_mut();
         let bitmap = CreateDIBSection(Some(self.dc.get()), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
         SelectObject(self.dc.get(), bitmap.into());
+        self.bits.set(bits.cast());
         let old = self.bitmap.replace(bitmap);
+        frame::unbind();
         if !old.is_invalid() {
             let _ = DeleteObject(old.into());
         }
@@ -93,7 +98,7 @@ impl Sheet {
         if self.bitmap.get().is_invalid() {
             self.make(self.size)?;
         }
-        target.BindDC(self.dc.get(), part)?;
+        frame::bind(target, self.dc.get(), part)?;
         let t: ID2D1RenderTarget = target.clone().into();
         t.BeginDraw();
         t.SetTransform(&Matrix3x2 { M31: -part.left as f32, M32: -part.top as f32, ..Matrix3x2::identity() });
@@ -101,7 +106,17 @@ impl Sheet {
         glass::take();
         draw(&t);
         self.shapes.replace(glass::take());
-        t.EndDraw(None, None)
+        t.EndDraw(None, None).inspect_err(|_| frame::unbind())?;
+        if shadow::on() && part.right - part.left == self.size.0 && part.bottom - part.top == self.size.1 {
+            let _ = GdiFlush();
+            // SAFETY: the bitmap that was just drawn on, this large.
+            let pixels = std::slice::from_raw_parts_mut(self.bits.get(), self.size.0 as usize * self.size.1 as usize);
+            let soft = shadow::soft(GetDpiForWindow(self.hwnd) as f32 / 96.0, 1.0);
+            for shape in self.shapes.borrow().iter().filter(|s| s.casts) {
+                shadow::cast(pixels, self.size.0 as usize, &shape.cut.outline, shape.cut.up, &soft, glass::on());
+            }
+        }
+        Ok(())
     }
 
     /// Put its pixels on the screen, moved to `at`, as solid as `alpha`.
@@ -187,38 +202,37 @@ impl Glide {
     }
 }
 
-/// Something at the screen's edge that hides until the pointer comes to that edge.
+/// Something at the screen's edge that hides until the pointer comes to that edge. It comes and goes as
+/// the notch opens and closes: where the pointer is decides, not what it's told of (`poll_edges`).
 pub(crate) struct Hiding {
     /// How far away it is, 0 to 100.
     at: Spring,
-    /// Seconds at the edge, or away from it.
-    near: Option<f32>,
-    idle: Option<f32>,
+    /// Since when the pointer has been where it would come out, or go.
+    since: Option<Instant>,
 }
-
-/// The pointer rests at the edge this long before what hides there comes out...
-const EDGE_S: f32 = 0.12;
-/// ...and this long elsewhere before it goes again.
-const IDLE_S: f32 = 0.5;
 
 impl Hiding {
     pub(crate) fn new() -> Hiding {
-        Hiding { at: Spring::new(0.0), near: None, idle: None }
+        Hiding { at: Spring::new(0.0), since: None }
     }
 
     /// On its way in from the edge, for the first time.
     pub(crate) fn coming() -> Hiding {
         let mut at = Spring::new(100.0);
         at.set_target(0.0, spring::APPEAR);
-        Hiding { at, near: None, idle: None }
+        Hiding { at, since: None }
     }
 
     /// Come in from the edge, or go there now.
     pub(crate) fn slide(&mut self, on: bool) {
-        (self.near, self.idle) = (None, None);
+        self.since = None;
         if on && !self.hidden() {
             self.at = Spring::new(100.0);
         }
+        self.turn(on);
+    }
+
+    fn turn(&mut self, on: bool) {
         self.at.set_target(if on { 0.0 } else { 100.0 }, if on { spring::APPEAR } else { spring::VANISH });
     }
 
@@ -237,38 +251,28 @@ impl Hiding {
         self.at.target > 0.0
     }
 
-    /// The pointer is at the edge, or left it.
-    pub(crate) fn at_edge(&mut self, there: bool) {
-        self.near = if there { self.near.or(Some(0.0)) } else { None };
-    }
-
-    /// `keep`: it's in use, or doesn't hide at all.
-    pub(crate) fn follow(&mut self, keep: bool) {
-        if keep {
-            (self.idle, self.near) = (None, None);
-            if self.at.target != 0.0 {
-                self.at.set_target(0.0, spring::APPEAR);
-            }
-        } else if !self.hidden() {
-            self.idle = self.idle.or(Some(0.0));
+    /// `there`: the pointer is at its edge or, once it's out, anywhere on it. It comes out after `delay`
+    /// of that, and goes when the pointer has been elsewhere for as long as it takes the notch to
+    /// close. `keep`: it's in use, or doesn't hide. True if it starts to move.
+    pub(crate) fn point(&mut self, there: bool, keep: bool, delay: Duration, now: Instant) -> bool {
+        let hidden = self.hidden();
+        if (there || keep) != hidden {
+            self.since = None;
+            return false;
         }
+        let rested = now.saturating_duration_since(*self.since.get_or_insert(now));
+        let due = keep || rested >= if hidden { delay } else { Duration::from_millis(LEAVE_MS as u64) };
+        if due {
+            self.since = None;
+            self.turn(hidden);
+        }
+        due
     }
 
-    /// True while it moves or waits.
+    /// True while it moves.
     pub(crate) fn step(&mut self, dt: f32) -> bool {
-        let moving = !self.at.is_settled() || self.near.is_some() || self.idle.is_some();
+        let moving = !self.at.is_settled();
         self.at.step(dt);
-        self.near = self.near.map(|t| t + dt);
-        self.idle = self.idle.map(|t| t + dt);
-        if self.near.is_some_and(|t| t >= EDGE_S) {
-            self.near = None;
-            self.at.set_target(0.0, spring::APPEAR);
-            self.idle = Some(-0.6); // time to get from the edge to something in it
-        }
-        if self.idle.is_some_and(|t| t >= IDLE_S) {
-            self.idle = None;
-            self.at.set_target(100.0, spring::VANISH);
-        }
         moving
     }
 }
@@ -502,6 +506,15 @@ impl Pour {
         }
     }
 
+    /// Opened again before it had closed: it turns round where it is.
+    pub(crate) fn back(&mut self) {
+        if self.going.take().is_some() {
+            self.across.set_target(100.0, look::POUR_W);
+            self.down.set_target(100.0, look::POUR_H);
+            self.again();
+        }
+    }
+
     pub(crate) fn closing(&self) -> bool {
         self.going.is_some()
     }
@@ -645,9 +658,8 @@ impl App {
             return;
         }
         let Ok(path) = body.path(&self.factory) else { return };
-        self.ink(0x000000, glass::tint(true));
-        t.FillGeometry(&path, brush, None);
-        glass::drawn(t, &path.clone().into(), body.cut(), [r.left, r.top, r.right, r.bottom, body.top, body.bottom, body.up.unwrap_or(0.0)], 1.0);
+        self.fill_shape(t, brush, &path.clone().into(), &r);
+        glass::drawn(t, body.cut(), [r.left, r.top, r.right, r.bottom, body.top, body.bottom, body.up.unwrap_or(0.0)], true);
         let place = |y: f32| body.up.map_or(y, |h| h - y);
         let (near, far) = (place(r.top), place(r.bottom));
         let out = (-body.top).max(0.0) + 2.0;
@@ -719,8 +731,7 @@ impl App {
         }
         let path = if whole { pill(&self.factory, r, r.bottom) } else { island(&self.factory, self.dpi_scale, x, depth, MIN_CORNER, ends, up) };
         if let Ok(path) = path {
-            self.ink(0x000000, glass::tint(false));
-            t.FillGeometry(&path, brush, None);
+            self.fill_shape(t, brush, &path.clone().into(), &r);
             let outline = if whole {
                 let (tall, flat) = up.map_or((r.top, r.bottom), |h| (h - r.bottom, h - r.top));
                 shadow::Outline { cx: (r.left + r.right) / 2.0, w: r.right - r.left, h: flat, r: (flat - tall) / 2.0, shoulder: 0.0, top: Some(tall) }
@@ -731,7 +742,7 @@ impl App {
                 let round = |v: f32| (v * self.dpi_scale).min(depth / 2.0);
                 shadow::Outline { cx: (l + r) / 2.0, w: r - l, h: depth, r: round(MIN_CORNER), shoulder: round(SHOULDER), top: None }
             };
-            glass::drawn(t, &path.clone().into(), glass::Cut { outline, up }, [r.left, r.right, r.top, r.bottom, ends.0 as u8 as f32, ends.1 as u8 as f32, 1.0 + 2.0 * whole as u8 as f32], 1.0);
+            glass::drawn(t, glass::Cut { outline, up }, [r.left, r.right, r.top, r.bottom, ends.0 as u8 as f32, ends.1 as u8 as f32, 1.0 + 2.0 * whole as u8 as f32], false);
         }
     }
 

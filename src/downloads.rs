@@ -1,6 +1,6 @@
 //! "Downloaded" pop-up: watches the Downloads folder and tells the notch when a finished file
 //! appears there. Browsers write to a temporary name (.crdownload, .part…) and rename it at
-//! the end, so a new or renamed-to name that isn't one of those is a finished download.
+//! the end, so a new name that isn't one of those, or that was one, is a finished download.
 //!
 //! One thread, blocked in ReadDirectoryChangesW: no polling, nothing runs while idle.
 
@@ -29,6 +29,23 @@ pub(crate) fn finished(name: &str) -> bool {
         && !PARTIAL.iter().any(|ext| low.ends_with(ext))
 }
 
+/// Is `name` new, by what Windows says happened? A file under another name only if it was still
+/// coming in under the `old` one: "film.mkv.part", or "film.mkv.!qB" becoming "film.mkv".
+fn arrived(action: FILE_ACTION, name: &str, old: &mut String) -> bool {
+    match action {
+        FILE_ACTION_RENAMED_OLD_NAME => {
+            *old = name.to_string();
+            false
+        }
+        FILE_ACTION_RENAMED_NEW_NAME => {
+            let old = std::mem::take(old);
+            finished(name) && (!finished(&old) || old.starts_with(name))
+        }
+        FILE_ACTION_ADDED => finished(name),
+        _ => false,
+    }
+}
+
 /// Start watching (call once).
 pub fn watch(notify: HWND) {
     let notify = notify.0 as isize;
@@ -51,6 +68,7 @@ unsafe fn run(notify: isize) {
     };
     // DWORD-aligned, as ReadDirectoryChangesW needs.
     let mut buf = vec![0u32; 4096];
+    let mut old = String::new();
     loop {
         let mut got = 0u32;
         let ok = ReadDirectoryChangesW(handle, buf.as_mut_ptr() as *mut _, (buf.len() * 4) as u32, false, FILE_NOTIFY_CHANGE_FILE_NAME, Some(&mut got), None, None);
@@ -65,7 +83,7 @@ unsafe fn run(notify: isize) {
         loop {
             let info = &*((buf.as_ptr() as *const u8).add(at) as *const FILE_NOTIFY_INFORMATION);
             let name = String::from_utf16_lossy(std::slice::from_raw_parts(info.FileName.as_ptr(), info.FileNameLength as usize / 2));
-            if matches!(info.Action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME) && finished(&name) {
+            if arrived(info.Action, &name, &mut old) {
                 names.push(name);
             }
             if info.NextEntryOffset == 0 {

@@ -1,6 +1,6 @@
 # OpenNotch
 
-A MacBook-style notch for Windows 10 and 11. It sits at the top centre of your screen and
+A MacBook-style notch for Windows 11. It sits at the top centre of your screen and
 shows what's playing, your devices and your system at a glance. It's light too: when nothing
 moves it draws nothing, so it uses almost no CPU while idle, and what isn't in use isn't kept in memory.
 
@@ -12,7 +12,7 @@ moves it draws nothing, so it uses almost no CPU while idle, and what isn't in u
    puts them in the Recycle Bin. Your settings are kept.
 
 In Task Manager you'll see OpenNotch more than once. One gives the taskbar back should the other ever crash;
-others do a single job, such as the glass, and are gone when it's done.
+others do a single job, such as looking up your apps, and are gone when it's done.
 
 Prefer not to install? `release/OpenNotch.exe` in this repository is the same program and runs from
 any folder.
@@ -66,12 +66,15 @@ its left or right edge); the pages go round in a loop, and it opens on the page 
   stay, or search. Windows+V opens it, and Enter then puts the chosen one where you were typing.
 - **To-do**: type a task and press Enter; add a time if it has one, like "call mum tomorrow 5pm". It then pops up in
   the notch at that time, with Done and Later (ten minutes). Click a task to tick it off.
-- **System**: CPU, RAM, GPU and disk usage; and screen time, if you turn it on: how long you use each app.
-- **Timer**: click the minutes to start it, or click the time and type your own, to the second (130 is 1:30); the wheel
-  over the minutes or seconds changes them too. The closed notch counts down beside the clock or the song, and
-  says when time's up, with a sound.
+- **Notifications**: what's waiting, an app's together. Click one to open it, take it away with its cross, or clear them all.
+  A red dot on the tab says that something new came. A new one also shows for a few seconds in the closed notch: point at it to
+  read all of it and open it.
+- **System**: CPU, RAM, GPU and disk usage, for each of your drives and partitions; and screen time, if you turn it on: how long each app is open while you're there.
+- **Timer**: click the minutes to start it, or set hours, minutes and seconds: scroll each one, or click it and type
+  (two digits go on to the next). The closed notch counts down beside
+  the clock or the song, and says when time's up, with a sound.
 - **Codex, GitHub Copilot and Google Antigravity**: how much of their limits you've used, once you turn them on in
-  Settings > AI. Each on a tab of its own, or all on one with Claude.
+  Settings > AI. Each on a tab of its own, or all on one with Claude. A button there sets each of them up.
 - **Claude**: your Claude plan, and how much of your session (5-hour) and weekly limits you've
   used, and when each resets. A white tick on each ring shows how much of the window has passed,
   and the line under it says whether you're on pace, how full it'll be at reset if you're running
@@ -88,15 +91,19 @@ its left or right edge); the pages go round in a loop, and it opens on the page 
 - **General**: launch at startup; Start before other apps, which starts it ahead of the usual
   startup apps; Redesigned desktop, which swaps Windows' taskbar, Start and search for
   OpenNotch's own (see below); Always show, which keeps the notch full size even over
-  full-screen and maximised apps; Replace Windows pop-ups, which shows the volume and your
-  notifications in the notch instead of Windows' own pop-ups; Full size with music, which
+  full-screen and maximised apps; Full size with music, which
   keeps the notch full size over maximised apps while music plays (turn it off to let it shrink
   to the thin bar there too); Synced lyrics (off until you
   turn it on); and Position, which puts the notch on the top, bottom, left or
   right edge of the screen (also in the tray icon's menu). On the left and right the closed
   notch is a tall pill and every page has a narrow, tall layout.
-- **Appearance**: Look (New, or Classic for the original interface); Material (Black, Mica, Acrylic or Liquid
-  glass); Shape (a notch joined to the screen's edge, or a floating pill); and Accent colour (the music's, Windows' or the page's).
+- **Appearance**: Look (New, or Classic for the original interface); Material (Black or Acrylic, with a slider for how
+  much shows through); Windows' own transparency effects; Shape (a notch joined to the screen's edge, or a floating pill); Music colours, which puts
+  everything in the cover's colours; and Soft shadows.
+- **Pop-ups**: which of them you want: notifications (as one quiet line in the notch, or large at once), volume, new song,
+  brightness, Caps Lock, charger and battery, sound devices, downloads and AI limits.
+- **On the notch** and **Controls**: a switch for each thing on the closed notch, for the calendar and facts on Home, and
+  for each button on the Controls page.
 - **Opening** and **Music** (together as Motion in Classic): Lyrics timing for each player and for single songs,
   animation speed, how long the pointer rests on the notch before it opens (0.15 to
   1.5 seconds), and whether it opens on hover, click or both.
@@ -104,8 +111,9 @@ its left or right edge); the pages go round in a loop, and it opens on the page 
 - **Extras**: the weather on Home and your city, currency rates in search, and screen time. All off until you turn them on.
 - **Shortcuts**: Windows+Alt+Space opens the notch (arrow keys, Enter, Esc), +T adds a task, +C copies text from the
   screen, +P picks a colour, +M switches the microphone; Windows+V opens the Clipboard page. Switch off any you don't want.
-- **Top bar** and **Dock** (with Redesigned desktop on): hide either until the pointer comes to its
-  edge; whether a middle click in the dock closes an app; and what the top bar holds. The app in front, Start, search, tray
+- **Top bar** and **Dock and Start** (with Redesigned desktop on): switch the bar, the dock, or Start and search off by
+  themselves; hide either until the pointer comes to its
+  edge; whether the dock has a Start button; whether a middle click in the dock closes an app; and what the top bar holds. The app in front, Start, search, tray
   icons, notifications, keyboard language, battery, date and time, and the power menu.
 
 **Redesigned desktop**: two black pieces in the top corners are the bar, and your taskbar's apps
@@ -117,9 +125,9 @@ done with it: its own tasks, run as administrator, open file location, pin, unin
 the search alone. Every other Windows shortcut works as before, but for those in Settings > Shortcuts. Turn it off or quit and everything is
 Windows' own again.
 
-**Full-screen apps** (games, videos, F11): the notch hides completely, but shows its slider for a
-moment when you change the volume (not in games), and comes back when you
-leave full screen. **Maximised apps**: it shrinks to a thin bar that opens like the notch does (while music plays it stays full size, unless you turn off Full size with music).
+**Full-screen apps** (games, videos, F11): the notch hides completely and, with Game mode on (Settings >
+General), OpenNotch pauses until you leave full screen or call it: with the Windows key, a shortcut, or the
+volume keys over a video. **Maximised apps**: it shrinks to a thin bar that opens like the notch does (while music plays it stays full size, unless you turn off Full size with music).
 
 ## Privacy
 
@@ -136,6 +144,10 @@ leave full screen. **Maximised apps**: it shrinks to a thin bar that opens like 
 - Codex and GitHub Copilot (off until you turn them on in Settings > AI): the sign-in each keeps on this PC is used to ask
   its own service (chatgpt.com, api.github.com) for your limits every few minutes, and for nothing else. It isn't changed,
   copied or sent anywhere else. For Copilot, OpenNotch asks through GitHub's gh tool if that's what you signed in with.
+- Set up and Sign in for these (only when you click them): Windows' own installer, winget, gets the tool from its maker
+  (Claude Code, Codex, GitHub's gh, Google's agy) and checks it, and the maker's terms apply. That tool then opens the maker's
+  page in your browser. OpenNotch never sees your password. The tool stays on this PC until you remove it in Windows'
+  Settings > Apps > Installed apps.
 - Google Antigravity (off until you turn it on there): OpenNotch runs Google's own agy tool a few times an hour and
   reads what it says about your limits. It never sees that sign-in.
 - Weather (off until you turn it on): open-meteo.com is asked for the city you typed, and then every 30 minutes for the
@@ -147,12 +159,12 @@ leave full screen. **Maximised apps**: it shrinks to a thin bar that opens like 
 - Updates: only when you click Check for updates, OpenNotch asks GitHub which version is the latest
   and, if you then choose to update, downloads it from there. Setup downloads an earlier version
   only if you pick one.
-- Notifications are read from Windows' own list and records to show them in the notch and behind the
-  top bar's bell, and never saved or sent. Turn off Replace Windows pop-ups and take the bell out, and
+- Notifications are read from Windows' own list and records to show them in the notch, on their tab and behind the
+  top bar's bell, and never saved or sent. Turn off Notifications (Settings > Pop-ups) and take the bell out and the
+  tab off (Settings > Pages), and
   nothing is read.
-- With Acrylic or Liquid glass, OpenNotch looks at the part of the screen right behind it to blur and
-  bend it. The picture stays in memory, is replaced by the next, and is never saved or sent. With
-  Black or Mica it doesn't look.
+- With Acrylic, Windows itself blurs what's right behind OpenNotch. OpenNotch gets no picture of it,
+  only the place where Windows shows it.
 - Setup looks for old copies of OpenNotch in Downloads, Desktop and Documents, and only on your PC. Nothing is
   removed unless you choose Delete, and then it goes to the Recycle Bin.
 - Your settings, your city and the last page you were on are in `%APPDATA%\OpenNotch\settings.ini`. Beside the

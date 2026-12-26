@@ -14,7 +14,8 @@ thread_local! {
 /// Put the notch back at the very top of the always-on-top windows, without moving,
 /// resizing or activating it.
 pub(crate) unsafe fn stay_on_top(hwnd: HWND) {
-    if HOLD.with(|h| h.get()) {
+    // While the look changes each window lies under a still of it, and has to stay there.
+    if HOLD.with(|h| h.get()) || glass::holding() {
         return;
     }
     let _ = SetWindowPos(
@@ -26,10 +27,10 @@ pub(crate) unsafe fn stay_on_top(hwnd: HWND) {
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
     );
-    // The shadow sits directly below the notch, then our top bar and the dock.
+    // The shadow sits directly below the notch, then our top bar and the dock, each over its strip.
     let mut above = glass::below(hwnd).unwrap_or(hwnd);
-    let [bar, dock, strip] = desk::WINDOWS.with(|w| w.get());
-    for below in [SHADOW_HWND.with(|h| h.get()), bar, dock, strip] {
+    let [bar, under, dock, strip] = desk::WINDOWS.with(|w| w.get());
+    for below in [SHADOW_HWND.with(|h| h.get()), bar, under, dock, strip] {
         if below == 0 {
             continue;
         }
@@ -47,20 +48,33 @@ pub(crate) unsafe fn stay_on_top(hwnd: HWND) {
     }
 }
 
+/// Windows' own screenshot tools: while a part of the screen is chosen they're over all of it, and
+/// what's of ours has to stay below, wherever the version they are says it belongs.
+const SNIPS: [&str; 3] = ["\\snippingtool.exe", "\\screenclippinghost.exe", "\\screensketch.exe"];
+
+unsafe fn snips(window: HWND) -> bool {
+    let mut pid = 0;
+    GetWindowThreadProcessId(window, Some(&mut pid));
+    privacy::process_path(pid).is_some_and(|p| {
+        let p = p.to_lowercase();
+        SNIPS.iter().any(|s| p.ends_with(s))
+    })
+}
+
 /// Something that's meant to lie over everything is in use, like NVIDIA's overlay: always on top,
-/// not on the taskbar, and as large as the screen (give or take a pixel).
+/// not on the taskbar, and as large as the screen (give or take a pixel). Or Windows+Shift+S.
 pub(crate) unsafe fn overlay() -> Option<HWND> {
     let front = GetForegroundWindow();
     let style = WINDOW_EX_STYLE(GetWindowLongPtrW(front, GWL_EXSTYLE) as u32);
     let mut pid = 0;
     GetWindowThreadProcessId(front, Some(&mut pid));
-    if front.is_invalid() || pid == std::process::id() || !style.contains(WS_EX_TOPMOST | WS_EX_TOOLWINDOW) {
+    if front.is_invalid() || pid == std::process::id() || !style.contains(WS_EX_TOPMOST) {
         return None;
     }
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     let mut r = RECT::default();
     let known = GetMonitorInfoW(MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() && GetWindowRect(front, &mut r).is_ok();
-    (known && spans(r, info.rcMonitor)).then_some(front)
+    (known && spans(r, info.rcMonitor) && (style.contains(WS_EX_TOOLWINDOW) || snips(front))).then_some(front)
 }
 
 /// Does it cover all of the screen, but for a line at its edges?
@@ -203,6 +217,7 @@ pub(crate) fn run() -> Result<()> {
         std::panic::set_hook(Box::new(|_| {
             dock::emergency();
             banner::restore();
+            osd::restore();
             winstart::restore();
         }));
 
@@ -289,6 +304,7 @@ pub(crate) fn run() -> Result<()> {
         if with_app(|app| app.desk.is_none()).unwrap_or(false) {
             winstart::restore();
         }
+        osd::restore_any(); // and so is the volume pop-up
         // Volume and Caps Lock keys, on a hook thread of its own (keys.rs).
         keys::start(hwnd);
         watchdog::start(hwnd); // reports the window stalling (watchdog.rs)
@@ -298,11 +314,13 @@ pub(crate) fn run() -> Result<()> {
             app.update_banner();
             app.update_weather();
             app.update_ai();
+            app.update_usage();
         });
 
         run_message_loop();
 
         helper::end_all(); // or a thread of ours might wait for an answer
+        with_app(|app| app.glass_works());
         APP.with(|a| a.borrow_mut().take()); // drop resources before exit
         glass::end();
         dock::end_guard();
@@ -418,8 +436,31 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 LRESULT(0)
             }
 
+            WM_TIMER if wparam.0 == EDGE_TIMER => {
+                with_app(|app| app.poll_edges());
+                LRESULT(0)
+            }
+
             WM_TIMER if wparam.0 == BAR_POLL_TIMER => {
                 with_app(|app| app.poll_bar());
+                LRESULT(0)
+            }
+
+            WM_MOUSELEAVE if banner::touching() => {
+                with_app(|app| app.tracking = false); // it's under our own doing, for a blink
+                LRESULT(0)
+            }
+            // Did it leave meanwhile? Then we're told so now.
+            banner::WM_TOUCHED => {
+                banner::touched();
+                with_app(|app| {
+                    app.tracking = false;
+                    app.track_leave();
+                });
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == toast::KEEP_TIMER => {
+                with_app(|app| app.keep_pop());
                 LRESULT(0)
             }
 
@@ -498,7 +539,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let _ = ScreenToClient(hwnd, &mut point);
                 let handled = with_app(|app| {
                     let (x, y) = app.content_point((point.x as f32, point.y as f32));
-                    (msg == WM_MOUSEWHEEL && app.wheel_slider(x, y, delta)) || app.wheel_shelf(x, y, delta) || (msg == WM_MOUSEWHEEL && (app.wheel_clips(x, y, delta) || app.wheel_cal(x, y, delta) || app.wheel_todo(x, y, delta) || app.wheel_timer(x, y, delta)))
+                    (msg == WM_MOUSEWHEEL && app.wheel_slider(x, y, delta)) || app.wheel_shelf(x, y, delta) || (msg == WM_MOUSEWHEEL && (app.wheel_clips(x, y, delta) || app.wheel_cal(x, y, delta) || app.wheel_todo(x, y, delta) || app.wheel_notes(x, y, delta) || app.wheel_timer(x, y, delta)))
                 })
                 .unwrap_or(false);
                 if !handled {
@@ -576,6 +617,11 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 LRESULT(0)
             }
 
+            WM_HOTKEY => {
+                with_app(|app| app.on_shortcut(0));
+                LRESULT(0)
+            }
+
             keys::WM_CAPS_KEY => {
                 with_app(|app| app.caps_changed());
                 LRESULT(0)
@@ -605,6 +651,9 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     }
                     if app.hovered && app.app_rows() != rows {
                         app.set_expanded(true); // the app list grew or shrank
+                    }
+                    if lparam.0 == 1 {
+                        app.osd_told(true);
                     }
                     if lparam.0 == 1 && app.dragging.is_none() {
                         app.show_hud(Hud::Volume);
@@ -697,10 +746,31 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             behind::WM_BEHIND => {
                 if wparam.0 == 0 {
                     glass::go_blind();
-                    with_app(|app| app.follow_looks());
                 } else {
-                    glass::refresh(HWND(wparam.0 as *mut _));
+                    glass::again();
                 }
+                with_app(|app| app.follow_looks());
+                LRESULT(0)
+            }
+
+            // Windows' window manager has started again.
+            WM_DWMCOMPOSITIONCHANGED => {
+                let _ = PostMessageW(Some(hwnd), behind::WM_BEHIND, WPARAM(1), LPARAM(0));
+                LRESULT(0)
+            }
+
+            osd::WM_OSD => {
+                with_app(|app| app.on_osd(wparam.0 as u32));
+                LRESULT(0)
+            }
+
+            WM_TIMER if wparam.0 == osd::OSD_TIMER => {
+                with_app(|app| app.judge_osd());
+                LRESULT(0)
+            }
+
+            WM_TIMER if wparam.0 == look::GLASS_TIMER => {
+                with_app(|app| app.glass_works());
                 LRESULT(0)
             }
 
@@ -717,7 +787,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
             claude::WM_CLAUDE_UPDATE => {
                 with_app(|app| {
-                    let signed_in = claude::present() && app.prefs.ai.contains(&ai::Who::Claude);
+                    let signed_in = claude::present() && app.prefs.ai_wanted().contains(&ai::Who::Claude);
                     if signed_in != app.claude_present {
                         let before = app.page_kind();
                         app.claude_present = signed_in;
@@ -725,7 +795,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     }
                     let was_shown = app.claude_shown();
                     app.claude_usage = app.claude.get();
-                    if claude::should_warn(&app.claude_usage, &mut app.claude_warned) {
+                    if claude::should_warn(&app.claude_usage, &mut app.claude_warned) && app.prefs.has(Part::Limits) {
                         app.show_hud(Hud::Claude);
                     }
                     if app.claude_shown() != was_shown {
@@ -760,10 +830,24 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 LRESULT(0)
             }
 
+            notes_view::WM_NOTES => {
+                with_app(|app| app.on_notes());
+                LRESULT(0)
+            }
+
+            connect::WM_CONNECT => {
+                with_app(|app| app.on_connect(wparam.0, lparam.0 == 1));
+                LRESULT(0)
+            }
+
             stats::WM_STATS_UPDATE => {
                 with_app(|app| {
+                    let drives = app.drives().len();
                     app.sys = app.stats.get();
                     if app.hovered && app.page_kind() == Page::System {
+                        if app.drives().len() != drives {
+                            app.set_expanded(true); // one came or went
+                        }
                         app.redraw();
                     }
                 });
@@ -831,6 +915,11 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 with_app(|app| app.todo_tick());
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == toast::REST_TIMER => {
+                let _ = KillTimer(Some(hwnd), toast::REST_TIMER);
+                with_app(|app| app.open_pop());
+                LRESULT(0)
+            }
             WM_TIMER if wparam.0 == toast::POP_TIMER => {
                 with_app(|app| app.next_pop());
                 LRESULT(0)
@@ -889,6 +978,11 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
 
             WM_POWERBROADCAST => {
+                match wparam.0 as u32 {
+                    PBT_APMSUSPEND => with_app(|app| app.usage_shut(true)),
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => with_app(|app| app.usage_shut(false)),
+                    _ => None,
+                };
                 if let Some(level) = brightness::parse(wparam, lparam) {
                     with_app(|app| app.on_brightness(level));
                 } else if wparam.0 == PBT_APMPOWERSTATUSCHANGE {
@@ -910,11 +1004,24 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 LRESULT(0)
             }
 
+            WM_TIMER if wparam.0 == usage::USAGE_TIMER => {
+                with_app(|app| app.usage_beat());
+                LRESULT(0)
+            }
+
+            WM_WTSSESSION_CHANGE => {
+                match wparam.0 as u32 {
+                    WTS_SESSION_LOCK | WTS_SESSION_LOGOFF | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => with_app(|app| app.usage_shut(true)),
+                    WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => with_app(|app| app.usage_shut(false)),
+                    _ => None,
+                };
+                LRESULT(0)
+            }
+
             WM_TIMER if wparam.0 == TOPMOST_TIMER => {
                 stay_on_top(hwnd);
                 with_app(|app| {
                     app.check_covered(); // backup for the window-event hooks
-                    app.usage_tick();
                     app.mirror_tick();
                 });
                 LRESULT(0)
@@ -924,7 +1031,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 with_app(|app| {
                     app.update_ticker(); // lyrics on screen or not: 15 or 33 ms
                     if !app.animating {
-                        let _ = app.render();
+                        let _ = app.tick_music();
                     }
                 });
                 LRESULT(0)

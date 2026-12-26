@@ -9,7 +9,7 @@ use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryExA, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
 /// In these, 0 says that it failed; in the others anything but 0 does.
-const ZERO_FAILS: [&str; 7] = ["bluetoothapis.dll", "crypt32.dll", "magnification.dll", "powrprof.dll", "version.dll", "winhttp.dll", "winmm.dll"];
+const ZERO_FAILS: [&str; 6] = ["bluetoothapis.dll", "crypt32.dll", "powrprof.dll", "version.dll", "winhttp.dll", "winmm.dll"];
 
 /// The start of Windows' DelayLoadInfo.
 #[repr(C)]

@@ -12,9 +12,14 @@ impl App {
         match self.settings_tab {
             TAB_GENERAL => SETTINGS_CONTENT + (self.general_rows().len() + 2) as f32 * SETTINGS_ROW + extra(2.0) + 8.0,
             TAB_MOTION => SETTINGS_CONTENT + 6.0 * SETTINGS_ROW + extra(5.0) + 8.0,
-            TAB_PAGES => SETTINGS_TOP + (self.prefs.order.len() + 1) as f32 * SETTINGS_ROW + 8.0,
+            TAB_PAGES => SETTINGS_TOP + (self.card_pages().len() + 1) as f32 * SETTINGS_ROW + 8.0,
             _ => SETTINGS_CONTENT + if self.prefs.edge.sideways() { 184.0 } else { 104.0 },
         }
+    }
+
+    /// The pages it lists, in your order: those only the new look has aren't among them.
+    pub(crate) fn card_pages(&self) -> Vec<Page> {
+        self.prefs.order.iter().copied().filter(|p| !matches!(p, Page::Timer | Page::Todo | Page::Notes)).collect()
     }
 
     /// General tab rows: (switch action, label, note, on).
@@ -23,6 +28,7 @@ impl App {
             (Action::Startup, "Launch at startup", "Start with Windows", self.startup),
             (Action::StartFirst, "Start before other apps", "Ahead of everything else that starts with Windows", self.first),
             (Action::AlwaysShow, "Always show", "Stay full size over full-screen and maximised apps", self.prefs.always_show),
+            (Action::GameMode, "Game mode", "Pauses while a game or video is full screen", self.prefs.game_mode),
             (Action::ReplaceFlyouts, "Replace Windows pop-ups", if self.fancy() { "Volume and notifications show in the notch instead" } else { "The notch's slider instead of Windows' volume pop-up" }, self.prefs.replace_flyouts),
             (Action::MusicFull, "Full size with music", "Stay full size over maximised apps while music plays", self.prefs.music_full),
             (Action::Lyrics, "Synced lyrics", "Looks up the playing song on lrclib.net", self.prefs.lyrics),
@@ -221,9 +227,9 @@ impl App {
 
         // Rows: Home (always on, always first), then your order. Each row is drawn at its
         // animated position; the grabbed row last, lifted above the others.
-        let rows: Vec<Page> = std::iter::once(Page::Home).chain(self.prefs.order.iter().copied()).collect();
+        let rows: Vec<Page> = std::iter::once(Page::Home).chain(self.card_pages()).collect();
         let switch_x = w_box - 48.0;
-        let grabbed_page = self.reorder.and_then(|i| self.prefs.order.get(i).copied());
+        let grabbed_page = self.reorder.and_then(|i| self.card_pages().get(i).copied());
         let mut draw_order: Vec<usize> = (0..rows.len()).collect();
         draw_order.sort_by_key(|&i| Some(rows[i]) == grabbed_page);
         for i in draw_order {
@@ -266,7 +272,6 @@ impl App {
                 Page::Shelf => "Shows when it holds files",
                 Page::Claude => "Shows when Claude Code is signed in",
                 Page::Clipboard => "Shows once you copy something",
-                Page::Timer | Page::Todo | Page::Codex | Page::Copilot | Page::Antigravity => "Only in the new look",
                 _ => "",
             };
             let name_w = self.gfx.measure(name, &self.gfx.fonts.pill) / s;

@@ -1,172 +1,441 @@
-//! What's behind each of our windows, softened, for the glass (glass.rs). Windows' magnifier takes
-//! the pictures, in a program of its own (eye.rs): it can leave windows out, so ours aren't in
-//! them. A thread here asks for one after the other, as each waits for the screen: 30 a second
-//! while something moves back there, down to 3 while nothing does, none of a window that's hidden.
-//! The pictures stay in memory, only the last of each. While nobody wants any, neither the thread
-//! nor the helper is there.
+//! What's behind our windows, for the glass (glass.rs): a live picture of the desktop and the
+//! windows over it, which Windows' own window manager keeps in our panes. It blurs and tones it
+//! there too, on the graphics card, so none of it is in our memory and we needn't draw it again.
+//!
+//! It's what Windows' Task View is made with. There's no header for it: all is asked for by name
+//! or number, and if any of it isn't there or fails, there's black instead of glass (`blind`).
+//! Found by trying, 26 Dec 2026:
+//! - A picture has to be told what to show once before its pane's first commit, or it stays empty.
+//! - What's painted behind it is live. What's moved, opened or closed there shows only once it's
+//!   told again: 1.5 ms, all but 0.1 of it waiting, so a thread of its own does that (`watch`).
+//! - It keeps the size it was made with, whatever it's told; it can be moved.
+//! - Every window is in it that isn't named, also those over the pane, and those made clear, like
+//!   Windows' taskbar under our dock, as if they weren't. The desktop never is, and lies under it
+//!   as a picture of its own.
+//! - Windows' documented ways (CreateHostBackdropBrush, DWMWA_SYSTEMBACKDROP_TYPE) are black or
+//!   plain grey for windows that never come to the front, whatever Transparency effects says.
 
 use super::*;
-use eye::{CANT, HEAD, NEW, WAIT};
-use std::io::{PipeReader, PipeWriter, Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use windows::core::{implement, interface, s, IUnknown, IUnknown_Vtbl, Interface, BOOL, GUID, HRESULT, PCSTR};
+use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{Compositor, ContainerVisual, SpriteVisual, Visual};
 
-/// Posted to the notch: WPARAM = the window with a new picture behind it; 0: there can't be any.
+/// Posted to the notch. WPARAM 0: there can't be any glass; 1: all of it has to be made again.
 pub(crate) const WM_BEHIND: u32 = WM_APP + 23;
 
-/// Between pictures, ms: while it changes, and the longest while it doesn't.
-const QUICK: f32 = 33.0;
-const SLOW: f32 = 320.0;
-/// It works this small a part of the time at most: on a slow PC, or behind a large window, there
-/// are fewer.
-const SHARE: f32 = 1.0 / 14.0;
-/// While its window moves or grows, though.
-const RUSH: Duration = Duration::from_millis(14);
-/// Nobody has wanted pictures for this long: the helper goes.
-const LINGER: Duration = Duration::from_secs(2);
-/// One that holds more than it needs any more is replaced, once the next has had this long to get
-/// ready.
-const WARM: Duration = Duration::from_secs(1);
-/// A helper that ends sooner than this after it was started didn't work...
-const SHORT: Duration = Duration::from_secs(30);
-/// ...and after so many of those in a row there's no more glass.
-const TRIES: u32 = 4;
+/// While windows move, and for a while after, ms; and in between, for what nobody told us of.
+const QUICK: u32 = 15;
+const AFTER: Duration = Duration::from_millis(500);
+const SLOW: u32 = 320;
+/// In game mode, with nothing of ours to be seen, it only waits to be stirred.
+const ASLEEP: u32 = 60_000;
 
-/// How a material sees what's behind it.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct Look {
-    /// One point of the picture for so many pixels each way...
-    pub(crate) fold: usize,
-    /// ...then each is the middle of so many on every side of it, twice over.
-    pub(crate) blur: usize,
-    /// Colours this much stronger.
-    pub(crate) vivid: f32,
-    /// Bright places held back, so white words can be read over them.
-    pub(crate) calm: f32,
+/// The blur, px; a picture goes this much further than what it's for, as the blur reaches there.
+const BLUR: f32 = 21.0;
+const AROUND: i32 = 64;
+/// This much further if its window is on the move.
+const AHEAD: i32 = 200;
+/// Bright places are held back, so white words can be read over them: `v / (1 + v)`. Then colours
+/// this much stronger.
+const VIVID: f32 = 2.27;
+const LIGHT: [f32; 3] = [0.21, 0.72, 0.07];
+
+// ---- Windows' calls
+
+/// Windows' compositor in the form that takes such a picture; the public one doesn't. The first three
+/// are those of every such object.
+#[interface("22118adf-23f1-4801-bcfa-66cbf48cc51b")]
+unsafe trait IBridge: IUnknown {
+    unsafe fn ids(&self) -> HRESULT;
+    unsafe fn class(&self) -> HRESULT;
+    unsafe fn trust(&self) -> HRESULT;
+    unsafe fn compositor(&self, device: *mut c_void, told: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT;
 }
 
-/// A picture of part of the screen.
-pub(crate) struct Picture {
-    /// Its place on the screen.
-    pub(crate) at: (i32, i32),
-    fold: f32,
-    size: (usize, usize),
-    /// `pack`ed.
-    points: Vec<[u8; 4]>,
+/// It says when there's something to commit. We know.
+#[interface("9bb59fc9-3326-4c32-bf06-d6b415ac2bc5")]
+unsafe trait ITold: IUnknown {
+    unsafe fn dirty(&self) -> HRESULT;
+    unsafe fn deferred(&self, on: u8) -> HRESULT;
 }
 
-/// Red, green and blue, to 1, in ten bits each: finer than the screen, and a third of the room.
-pub(crate) fn pack(c: [f32; 3]) -> [u8; 4] {
-    let [r, g, b] = c.map(|v| (v * 1023.0 + 0.5) as u32);
-    (r | g << 10 | b << 20).to_le_bytes()
-}
+#[implement(ITold)]
+struct Told;
 
-fn one(p: [u8; 4], c: usize) -> f32 {
-    (u32::from_le_bytes(p) >> (10 * c) & 1023) as f32 * (1.0 / 1023.0)
-}
-
-/// A row somewhere between two of one picture's, and those two, unpacked.
-#[derive(Default)]
-pub(crate) struct Line {
-    now: Vec<[f32; 3]>,
-    near: [(Option<usize>, Vec<[f32; 3]>); 2],
-}
-
-impl Picture {
-    /// `area` pixels large.
-    pub(crate) fn new(at: (i32, i32), area: (usize, usize), fold: usize, points: Vec<[u8; 4]>) -> Picture {
-        Picture { at, fold: fold as f32, size: (area.0.div_ceil(fold), area.1.div_ceil(fold)), points }
+impl ITold_Impl for Told_Impl {
+    unsafe fn dirty(&self) -> HRESULT {
+        S_OK
     }
-
-    /// Between which of `n` points a place is, and how far from the first to the next.
-    fn between(&self, v: f32, n: usize) -> (usize, f32) {
-        let v = (v / self.fold - 0.5).clamp(0.0, (n - 1) as f32);
-        let i = (v as usize).min(n.saturating_sub(2));
-        (i, v - i as f32)
+    unsafe fn deferred(&self, _: u8) -> HRESULT {
+        S_OK
     }
+}
 
-    /// The points across it at a height on the screen, for `along`.
-    pub(crate) fn row(&self, y: f32, line: &mut Line) {
-        let (j, k) = self.between(y - self.at.1 as f32, self.size.1);
-        if line.near[0].0 != Some(j) {
-            line.near.swap(0, 1); // on the way down, the lower one is the upper one next
+#[repr(C)]
+struct Attribute {
+    what: u32,
+    data: *mut c_void,
+    size: u32,
+}
+/// WCA_EXCLUDED_FROM_LIVEPREVIEW: without it a window gets no picture.
+const NOT_IN_PREVIEWS: u32 = 13;
+/// DWM_TNP_ENABLE3D
+const DEEP: u32 = 0x400_0000;
+
+#[derive(Clone, Copy)]
+struct Calls {
+    many: unsafe extern "system" fn(HWND, *mut c_void, *mut *mut c_void, *mut isize) -> HRESULT,
+    /// A Windows before 11 has no last argument here, and doesn't mind it.
+    tell: unsafe extern "system" fn(isize, *const HWND, u32, *const HWND, u32, *const RECT, *const SIZE, u32) -> HRESULT,
+    one: unsafe extern "system" fn(HWND, HWND, u32, *const DWM_THUMBNAIL_PROPERTIES, *mut c_void, *mut *mut c_void, *mut isize) -> HRESULT,
+    mark: unsafe extern "system" fn(HWND, *mut Attribute) -> BOOL,
+}
+
+/// # Safety
+/// `F` has to be what Windows has there.
+unsafe fn as_it_is<F: Copy>(call: unsafe extern "system" fn() -> isize) -> F {
+    const { assert!(std::mem::size_of::<F>() == std::mem::size_of::<usize>()) };
+    std::mem::transmute_copy(&call)
+}
+
+fn calls() -> Option<Calls> {
+    static CALLS: OnceLock<Option<Calls>> = OnceLock::new();
+    *CALLS.get_or_init(|| {
+        if sysinfo::windows_build().0 < sysinfo::WINDOWS_11 {
+            return None;
         }
-        for (near, j) in line.near.iter_mut().zip([j, (j + 1).min(self.size.1 - 1)]) {
-            if near.0 != Some(j) {
-                near.0 = Some(j);
-                near.1.clear();
-                near.1.extend(self.points[j * self.size.0..][..self.size.0].iter().map(|p| [one(*p, 0), one(*p, 1), one(*p, 2)]));
-            }
+        // SAFETY: each is what Windows has under that name or number since Windows 11.
+        unsafe {
+            let dll = |name| LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok();
+            let (dwm, user) = (dll(w!("dwmapi.dll"))?, dll(w!("user32.dll"))?);
+            let number = |n: usize| GetProcAddress(dwm, PCSTR(n as *const u8));
+            Some(Calls {
+                many: as_it_is(number(163)?),
+                tell: as_it_is(number(164)?),
+                one: as_it_is(number(147)?),
+                mark: as_it_is(GetProcAddress(user, s!("SetWindowCompositionAttribute"))?),
+            })
         }
-        line.now.clear();
-        line.now.extend(line.near[0].1.iter().zip(&line.near[1].1).map(|(a, b)| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]));
-    }
-
-    /// The colour at `x` on the screen, on a row.
-    pub(crate) fn along(&self, line: &Line, x: f32) -> [f32; 3] {
-        let line = &line.now;
-        let (i, k) = self.between(x - self.at.0 as f32, line.len());
-        let (a, b) = (line[i], line[(i + 1).min(line.len() - 1)]);
-        [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]
-    }
-
-    /// How much red (0), green or blue there is at a place on the screen; past its edges, as much
-    /// as at the edge.
-    pub(crate) fn part(&self, c: usize, x: f32, y: f32) -> f32 {
-        let ((i, fx), (j, fy)) = (self.between(x - self.at.0 as f32, self.size.0), self.between(y - self.at.1 as f32, self.size.1));
-        let (right, down) = ((self.size.0 > 1) as usize, if self.size.1 > 1 { self.size.0 } else { 0 });
-        let a = j * self.size.0 + i;
-        let (p, q, r, s) = (one(self.points[a], c), one(self.points[a + right], c), one(self.points[a + down], c), one(self.points[a + down + right], c));
-        let (top, low) = (p + (q - p) * fx, r + (s - r) * fx);
-        top + (low - top) * fy
-    }
+    })
 }
 
-/// A window that wants to know.
-#[derive(Clone, Copy, PartialEq)]
-struct Want {
-    window: isize,
-    /// Its pane: what's of ours from here down is part of the picture.
-    pane: isize,
-    area: RECT,
-    look: Look,
-}
-
-/// And whether the thread is there.
-static WANTS: Mutex<(Vec<Want>, bool)> = Mutex::new((Vec::new(), false));
-static PICTURES: Mutex<Vec<(isize, Arc<Picture>)>> = Mutex::new(Vec::new());
-static THREAD: AtomicU32 = AtomicU32::new(0);
-static ENDING: AtomicBool = AtomicBool::new(false);
-/// There has been a picture: if there's none now, it may be the lock screen.
-static PROVEN: AtomicBool = AtomicBool::new(false);
-/// Windows doesn't let us: the glass shows the wallpaper instead.
+/// Windows doesn't let us: everything is black instead.
 static BLIND: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn blind() -> bool {
     BLIND.load(Relaxed)
 }
 
-/// From now on, pictures of `area` for `window`, whose pane is `pane`.
-pub(crate) fn want(window: HWND, pane: HWND, area: RECT, look: Look) {
-    let new = Want { window: window.0 as isize, pane: pane.0 as isize, area, look };
-    let start = {
-        let Ok(mut wants) = WANTS.lock() else { return };
-        match wants.0.iter_mut().find(|w| w.window == new.window) {
-            Some(old) if *old == new => return,
-            Some(old) => *old = new,
-            None => wants.0.push(new),
+/// It can't be shown here (or can be tried again). True if that was known.
+pub(crate) fn give_up(blind: bool) -> bool {
+    BLIND.swap(blind, Relaxed) == blind
+}
+
+// ---- A pane's picture
+
+/// What all panes are made with.
+pub(crate) struct Maker {
+    pub(crate) c: Compositor,
+    device: IDCompositionDesktopDevice,
+    _told: ITold,
+}
+
+impl Maker {
+    pub(crate) unsafe fn new() -> Result<Maker> {
+        calls().ok_or(E_NOTIMPL)?;
+        let bridge = windows::core::factory::<Compositor, IBridge>()?;
+        let (told, mut raw) = (ITold::from(Told), std::ptr::null_mut());
+        bridge.compositor(std::ptr::null_mut(), told.as_raw(), &IDCompositionDesktopDevice::IID, &mut raw).ok()?;
+        let device = IDCompositionDesktopDevice::from_raw(raw);
+        Ok(Maker { c: device.cast()?, device, _told: told })
+    }
+
+    /// Nothing changes on the screen before this.
+    pub(crate) unsafe fn commit(&self) -> Result<()> {
+        self.device.Commit()
+    }
+
+    /// Hold bright places back, make colours stronger, blur.
+    unsafe fn frost(&self) -> Result<IDCompositionGaussianBlurEffect> {
+        let of = self.device.cast::<IDCompositionDevice3>()?;
+        let table: Vec<f32> = (0..=16).map(|i| calm(i as f32 / 16.0)).collect();
+        let held = of.CreateTableTransferEffect()?;
+        held.SetRedTable(&table)?;
+        held.SetGreenTable(&table)?;
+        held.SetBlueTable(&table)?;
+        let vivid = of.CreateColorMatrixEffect()?;
+        for (from, row) in stronger().iter().enumerate() {
+            for (to, v) in row.iter().enumerate() {
+                vivid.SetMatrixElement2(from as i32, to as i32, *v)?;
+            }
         }
-        !std::mem::replace(&mut wants.1, true)
-    };
-    if start {
-        let notch = window::NOTCH_HWND.with(|h| h.get());
-        if std::thread::Builder::new().name("behind".into()).spawn(move || unsafe { watch(notch) }).is_err() {
-            WANTS.lock().map(|mut w| w.1 = false).unwrap_or_default();
+        vivid.SetMatrixElement2(3, 3, 1.0)?;
+        vivid.SetClampOutput(true)?;
+        vivid.SetInput(0, &held, 0)?;
+        let blur = of.CreateGaussianBlurEffect()?;
+        blur.SetStandardDeviation2(BLUR)?;
+        blur.SetBorderMode(windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD)?; // no dark rim at the screen's edge
+        blur.SetInput(0, &vivid, 0)?;
+        Ok(blur)
+    }
+}
+
+fn calm(v: f32) -> f32 {
+    v / (1.0 + v)
+}
+
+/// What of red, green and blue (rows) goes into each of them.
+fn stronger() -> [[f32; 3]; 3] {
+    std::array::from_fn(|from| std::array::from_fn(|to| LIGHT[from] * (1.0 - VIVID) + if from == to { VIVID } else { 0.0 }))
+}
+
+/// A live picture of part of the screen: the windows, and the desktop under them.
+struct Layers {
+    all: IDCompositionVisual2,
+    windows: isize,
+    desktop: isize,
+    /// Which part.
+    of: RECT,
+}
+
+impl Drop for Layers {
+    fn drop(&mut self) {
+        for picture in [self.windows, self.desktop] {
+            if picture != 0 {
+                // SAFETY: made with this, not used again.
+                let _ = unsafe { DwmUnregisterThumbnail(picture) };
+            }
         }
     }
-    stir();
 }
+
+impl Layers {
+    unsafe fn new(maker: &Maker, pane: HWND, window: HWND, of: RECT) -> Result<Layers> {
+        let calls = calls().ok_or(E_NOTIMPL)?;
+        let (mut raw, mut windows) = (std::ptr::null_mut(), 0);
+        (calls.many)(pane, maker.device.as_raw(), &mut raw, &mut windows).ok()?;
+        let front = IUnknown::from_raw(raw).cast::<IDCompositionVisual2>()?;
+        let mut new = Layers { all: maker.device.CreateVisual()?.cast()?, windows, desktop: 0, of };
+        tell(&calls, windows, &over(&stack(), pane, window), of).ok()?;
+        new.all.AddVisual(&front, true, None)?;
+        // Without Explorer there's no desktop.
+        let (shell, mut raw) = (GetShellWindow(), std::ptr::null_mut());
+        if !shell.is_invalid() && (calls.one)(pane, shell, 2, &desktop_part(shell, of), maker.device.as_raw(), &mut raw, &mut new.desktop).is_ok() {
+            new.all.AddVisual(&IUnknown::from_raw(raw).cast::<IDCompositionVisual2>()?, false, &front)?;
+        }
+        new.all.SetEffect(&maker.frost()?)?;
+        Ok(new)
+    }
+}
+
+/// A pane's picture, with black over it.
+pub(crate) struct View {
+    pane: HWND,
+    /// All of it: cut to shape, and as solid as the window over it.
+    pub(crate) root: ContainerVisual,
+    pub(crate) dark: SpriteVisual,
+    layers: Layers,
+    /// Where the pane was last.
+    was: RECT,
+    _target: DesktopWindowTarget,
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        if let Ok(mut all) = SEEN.lock() {
+            all.0.retain(|s| s.pane != self.pane.0 as isize);
+        }
+    }
+}
+
+impl View {
+    /// For `pane`, right behind our `window`, which is at `place`.
+    pub(crate) unsafe fn new(maker: &Maker, pane: HWND, window: HWND, place: RECT) -> Result<View> {
+        let mut yes = BOOL(1);
+        let _ = (calls().ok_or(E_NOTIMPL)?.mark)(pane, &mut Attribute { what: NOT_IN_PREVIEWS, data: (&raw mut yes).cast(), size: 4 });
+        let layers = Layers::new(maker, pane, window, part(place, screen_of(place), AROUND))?;
+        let target = maker.c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(pane, false)?;
+        let (root, dark) = (maker.c.CreateContainerVisual()?, maker.c.CreateSpriteVisual()?);
+        dark.SetBrush(&maker.c.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: 0, G: 0, B: 0 })?)?;
+        let all = root.Children()?;
+        all.InsertAtTop(&layers.all.cast::<Visual>()?)?;
+        all.InsertAtTop(&dark)?;
+        target.SetRoot(&root)?;
+        let view = View { pane, root, dark, layers, was: place, _target: target };
+        view.watched(window);
+        view.aim(place)?;
+        Ok(view)
+    }
+
+    unsafe fn watched(&self, window: HWND) {
+        NOTCH.store(window::NOTCH_HWND.with(|h| h.get()), Relaxed);
+        let start = {
+            let Ok(mut all) = SEEN.lock() else { return };
+            let new = Seen { pane: self.pane.0 as isize, window: window.0 as isize, picture: self.layers.windows, of: self.layers.of };
+            match all.0.iter_mut().find(|s| s.pane == new.pane) {
+                Some(old) => *old = new,
+                None => all.0.push(new),
+            }
+            !std::mem::replace(&mut all.1, true)
+        };
+        // SAFETY: nothing but messages and Windows' own calls.
+        if start && std::thread::Builder::new().name("behind".into()).spawn(|| unsafe { watch() }).is_err() {
+            SEEN.lock().map(|mut s| s.1 = false).unwrap_or_default();
+        }
+        stir();
+    }
+
+    unsafe fn aim(&self, place: RECT) -> Result<()> {
+        self.layers.all.SetOffsetX2((self.layers.of.left - place.left) as f32)?;
+        self.layers.all.SetOffsetY2((self.layers.of.top - place.top) as f32)
+    }
+
+    /// The pane goes to `place`.
+    pub(crate) unsafe fn follow(&mut self, maker: &Maker, window: HWND, place: RECT) -> Result<()> {
+        let screen = screen_of(place);
+        let need = part(place, screen, AROUND);
+        if !holds(self.layers.of, need) {
+            let moves = size(place) == size(self.was) && place != self.was;
+            let new = next(self.layers.of, need, screen, moves);
+            if size(new) == size(self.layers.of) {
+                tell(&calls().ok_or(E_NOTIMPL)?, self.layers.windows, &over(&stack(), self.pane, window), new).ok()?;
+                if self.layers.desktop != 0 {
+                    let _ = DwmUpdateThumbnailProperties(self.layers.desktop, &desktop_part(GetShellWindow(), new));
+                }
+                self.layers.of = new;
+            } else {
+                let layers = Layers::new(maker, self.pane, window, new)?;
+                let all = self.root.Children()?;
+                all.InsertAtBottom(&layers.all.cast::<Visual>()?)?;
+                all.Remove(&self.layers.all.cast::<Visual>()?)?;
+                self.layers = layers;
+            }
+            self.watched(window);
+        }
+        self.was = place;
+        self.aim(place)
+    }
+}
+
+fn size(r: RECT) -> (i32, i32) {
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// Which part of the `screen` to show once `now` doesn't hold all there's `need` for: as large a one
+/// if that will do, as making another takes longer. For a window that `moves`, more than it needs
+/// now, or each step would take another.
+fn next(now: RECT, need: RECT, screen: RECT, moves: bool) -> RECT {
+    let more = if moves { AHEAD } else { 0 };
+    let side = |now: i32, a: i32, b: i32, from: i32, to: i32| {
+        let n = if b - a <= now && (!moves || now >= (b - a + more).min(to - from)) { now } else { b - a + 2 * more }.min(to - from);
+        let a = (a - (n - (b - a)) / 2).clamp(from, to - n);
+        (a, a + n)
+    };
+    let (w, h) = size(now);
+    let (x, y) = (side(w, need.left, need.right, screen.left, screen.right), side(h, need.top, need.bottom, screen.top, screen.bottom));
+    RECT { left: x.0, top: y.0, right: x.1, bottom: y.1 }
+}
+
+/// The screen a window is on, or all of them if it's on two.
+unsafe fn screen_of(place: RECT) -> RECT {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let known = GetMonitorInfoW(MonitorFromRect(&place, MONITOR_DEFAULTTONEAREST), &mut info).as_bool();
+    if known && holds(info.rcMonitor, place) {
+        return info.rcMonitor;
+    }
+    let [x, y, w, h] = [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(|m| GetSystemMetrics(m));
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+fn holds(all: RECT, one: RECT) -> bool {
+    all.left <= one.left && all.top <= one.top && all.right >= one.right && all.bottom >= one.bottom
+}
+
+/// `place` and `more` on every side of it, as far as there's a screen; never nothing.
+fn part(place: RECT, screen: RECT, more: i32) -> RECT {
+    let side = |a: i32, b: i32, from: i32, to: i32| {
+        let a = (a - more).clamp(from, to - 1);
+        (a, (b + more).clamp(a + 1, to))
+    };
+    let (x, y) = (side(place.left, place.right, screen.left, screen.right), side(place.top, place.bottom, screen.top, screen.bottom));
+    RECT { left: x.0, top: y.0, right: x.1, bottom: y.1 }
+}
+
+/// That part of the desktop's window.
+unsafe fn desktop_part(shell: HWND, of: RECT) -> DWM_THUMBNAIL_PROPERTIES {
+    let mut d = RECT::default();
+    let _ = GetWindowRect(shell, &mut d);
+    DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY | DEEP,
+        rcDestination: RECT { left: 0, top: 0, right: of.right - of.left, bottom: of.bottom - of.top },
+        rcSource: RECT { left: of.left - d.left, top: of.top - d.top, right: of.right - d.left, bottom: of.bottom - d.top },
+        opacity: 255,
+        fVisible: true.into(),
+        fSourceClientAreaOnly: false.into(),
+    }
+}
+
+unsafe fn tell(calls: &Calls, picture: isize, without: &[HWND], of: RECT) -> HRESULT {
+    let size = SIZE { cx: of.right - of.left, cy: of.bottom - of.top };
+    (calls.tell)(picture, std::ptr::null(), 0, without.as_ptr(), without.len() as u32, &of, &size, 1)
+}
+
+// ---- What moves back there
+
+/// A window that's shown, where, and whether it has been made too clear to see.
+type Placed = (isize, (i32, i32, i32, i32), bool);
+
+/// All of them, the topmost first.
+unsafe fn stack() -> Vec<Placed> {
+    extern "system" fn each(hwnd: HWND, out: LPARAM) -> BOOL {
+        // SAFETY: `out` is the list below, there for the whole call.
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                let (mut alpha, mut how) = (255, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+                let layered = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32).contains(WS_EX_LAYERED);
+                let clear = layered && GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut how)).is_ok() && how.contains(LWA_ALPHA) && alpha < 8;
+                (*(out.0 as *mut Vec<Placed>)).push((hwnd.0 as isize, (r.left, r.top, r.right, r.bottom), clear));
+            }
+        }
+        true.into()
+    }
+    let mut all: Vec<Placed> = Vec::new();
+    let _ = EnumWindows(Some(each), LPARAM(&raw mut all as isize));
+    all
+}
+
+/// What may not be in the picture behind `window`: itself, its pane, all that's over them, and what
+/// nobody can see.
+fn over(stack: &[Placed], pane: HWND, window: HWND) -> Vec<HWND> {
+    let (pane, window) = (pane.0 as isize, window.0 as isize);
+    let last = stack.iter().rposition(|w| w.0 == pane || w.0 == window).map_or(0, |i| i + 1);
+    let more = stack.iter().enumerate().filter(|(i, w)| (*i < last || w.2) && w.0 != pane && w.0 != window).map(|(_, w)| w.0);
+    [pane, window].into_iter().chain(more).map(|w| HWND(w as *mut _)).collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Seen {
+    pane: isize,
+    window: isize,
+    picture: isize,
+    of: RECT,
+}
+
+/// The pictures there are, and whether the thread is.
+static SEEN: Mutex<(Vec<Seen>, bool)> = Mutex::new((Vec::new(), false));
+static THREAD: AtomicU32 = AtomicU32::new(0);
+/// Who hears that all has to be made again.
+static NOTCH: AtomicIsize = AtomicIsize::new(0);
 
 /// Something moved: look now.
 pub(crate) fn stir() {
@@ -177,257 +446,49 @@ pub(crate) fn stir() {
     }
 }
 
-/// We're closing. The helper would notice by itself; this way it's gone at once.
-pub(crate) fn end() {
-    ENDING.store(true, Relaxed);
-    stir();
-}
-
-pub(crate) fn forget(window: HWND) {
-    let key = window.0 as isize;
-    if let Ok(mut wants) = WANTS.lock() {
-        wants.0.retain(|w| w.window != key);
-    }
-    if let Ok(mut pictures) = PICTURES.lock() {
-        pictures.retain(|p| p.0 != key);
-    }
-}
-
-pub(crate) fn picture(window: HWND) -> Option<Arc<Picture>> {
-    PICTURES.lock().ok()?.iter().find(|p| p.0 == window.0 as isize).map(|p| p.1.clone())
-}
-
-// ---- The helper
-
-/// One look, as the helper is asked for it.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct Ask {
-    pub(crate) pane: isize,
-    pub(crate) area: RECT,
-    pub(crate) look: Look,
-    /// The number of the picture there is, or 0: if it's the same again, it isn't sent.
-    pub(crate) last: u64,
-}
-
-impl Ask {
-    pub(crate) const BYTES: usize = 11 * 4;
-
-    pub(crate) fn size(&self) -> (usize, usize) {
-        ((self.area.right - self.area.left) as usize, (self.area.bottom - self.area.top) as usize)
-    }
-
-    fn bytes(&self) -> [u8; Self::BYTES] {
-        let (a, l) = (self.area, self.look);
-        // A window's number fits in 32 bits, by Windows' promise.
-        let all = [self.pane as i32, a.left, a.top, a.right, a.bottom, l.fold as i32, l.blur as i32, l.vivid.to_bits() as i32, l.calm.to_bits() as i32, self.last as i32, (self.last >> 32) as i32];
-        let mut to = [0; Self::BYTES];
-        to.as_chunks_mut::<4>().0.iter_mut().zip(all).for_each(|(t, v)| *t = v.to_le_bytes());
-        to
-    }
-
-    /// None: that's no question of ours.
-    pub(crate) fn read(from: &[u8; Self::BYTES]) -> Option<Ask> {
-        let v: Vec<i32> = from.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)).collect();
-        let area = RECT { left: v[1], top: v[2], right: v[3], bottom: v[4] };
-        let (w, h) = (area.right.checked_sub(area.left)?, area.bottom.checked_sub(area.top)?);
-        let fine = (1..=1 << 15).contains(&w) && (1..=1 << 15).contains(&h) && (1..=64).contains(&v[5]) && (0..=64).contains(&v[6]);
-        fine.then(|| Ask {
-            pane: v[0] as isize,
-            area,
-            look: Look { fold: v[5] as usize, blur: v[6] as usize, vivid: f32::from_bits(v[7] as u32), calm: f32::from_bits(v[8] as u32) },
-            last: v[9] as u32 as u64 | (v[10] as u32 as u64) << 32,
-        })
-    }
-}
-
-struct Answer {
-    /// One of eye.rs's.
-    kind: u8,
-    /// It holds more than it needs.
-    worn: bool,
-    /// How long the picture took, µs, its number and its points.
-    took: u32,
-    mark: u64,
-    points: Vec<[u8; 4]>,
-}
-
-/// Our end of a helper. It ends with this.
-struct Helper {
-    process: crate::helper::Process,
-    to: PipeWriter,
-    from: PipeReader,
-    since: Instant,
-}
-
-impl Helper {
-    fn start() -> std::io::Result<Helper> {
-        let (process, to, from) = crate::helper::copy_of_us(&format!("{} {}", eye::LOOK, std::process::id())).ok_or(std::io::ErrorKind::BrokenPipe)?;
-        Ok(Helper { process, to, from, since: Instant::now() })
-    }
-
-    fn look(&mut self, ask: &Ask) -> std::io::Result<Answer> {
-        self.to.write_all(&ask.bytes())?;
-        self.answer(ask)
-    }
-
-    fn answer(&mut self, ask: &Ask) -> std::io::Result<Answer> {
-        let mut head = [0; HEAD];
-        self.from.read_exact(&mut head)?;
-        let part = |i: usize| u32::from_le_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
-        let mut points = Vec::new();
-        if head[0] == NEW {
-            let ((w, h), fold) = (ask.size(), ask.look.fold);
-            points = vec![[0; 4]; w.div_ceil(fold) * h.div_ceil(fold)];
-            self.from.read_exact(points.as_flattened_mut())?;
-        }
-        Ok(Answer { kind: head[0], worn: head[1] != 0, took: part(4), mark: part(8) as u64 | (part(12) as u64) << 32, points })
-    }
-}
-
-impl Drop for Helper {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-    }
-}
-
-/// How long to wait before the next helper, when this many in a row didn't work. None: give up.
-fn next_try(failed: u32) -> Option<Duration> {
-    (failed < TRIES).then(|| Duration::from_secs(failed.saturating_sub(1) as u64 * 2))
-}
-
-// ---- The thread
-
-/// What the thread knows of a window that wants pictures.
-struct Watched {
-    want: Want,
-    last: u64,
-    next: Instant,
-    gap: f32,
-}
-
-unsafe fn watch(notch: isize) {
-    let tell = |what: isize| {
-        let _ = PostMessageW(Some(HWND(notch as *mut _)), WM_BEHIND, WPARAM(what as usize), LPARAM(0));
-    };
+/// Tell Windows again whenever a window behind the glass isn't where it was.
+unsafe fn watch() {
     let mut msg = MSG::default();
     let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); // so messages can be posted to it
     THREAD.store(GetCurrentThreadId(), Relaxed);
-    let mut all: Vec<Watched> = Vec::new();
-    let (mut helper, mut next): (Option<Helper>, Option<(Helper, Ask)>) = (None, None);
-    let (mut failed, mut again, mut used, mut renew) = (0, Instant::now(), Instant::now(), Instant::now());
-    let mut fine = true;
-    while fine && !ENDING.load(Relaxed) {
-        let now = Instant::now();
-        let wants = {
-            let Ok(mut wants) = WANTS.lock() else { break };
-            if wants.0.is_empty() && used.elapsed() > LINGER {
-                // Under the lock: whoever wants something from now on starts another.
-                wants.1 = false;
+    let Some(calls) = calls() else { return };
+    let (mut last, mut quick, shell) = ((Vec::new(), Vec::new()), Instant::now() + AFTER, GetShellWindow());
+    let mut again = false;
+    loop {
+        let seen = {
+            let Ok(mut all) = SEEN.lock() else { return };
+            if all.0.is_empty() {
+                // Under the lock: whoever makes one from now on starts another thread.
+                all.1 = false;
                 THREAD.store(0, Relaxed);
                 return;
             }
-            wants.0.clone()
+            all.0.clone()
         };
-        all.retain(|w| wants.iter().any(|n| n.window == w.want.window));
-        for want in wants {
-            if let Some(w) = all.iter_mut().find(|w| w.want.window == want.window) {
-                if w.want != want {
-                    (w.want, w.gap, w.next, w.last) = (want, QUICK, now.min(w.next), 0);
+        let shown: Vec<Seen> = seen.into_iter().filter(|s| IsWindowVisible(HWND(s.pane as *mut _)).as_bool()).collect();
+        if !shown.is_empty() {
+            let now = (stack(), shown);
+            if now != last {
+                for s in &now.1 {
+                    let _ = tell(&calls, s.picture, &over(&now.0, HWND(s.pane as *mut _), HWND(s.window as *mut _)), s.of);
                 }
-            } else {
-                all.push(Watched { want, last: 0, next: now, gap: QUICK });
+                (last, quick) = (now, Instant::now() + AFTER);
+            }
+            // Another Explorer has another desktop.
+            let there = GetShellWindow();
+            if !again && !there.is_invalid() && there != shell {
+                again = true;
+                let _ = PostMessageW(Some(HWND(NOTCH.load(Relaxed) as *mut _)), WM_BEHIND, WPARAM(1), LPARAM(0));
             }
         }
-        let shown = |w: &Watched| IsWindowVisible(HWND(w.want.window as *mut _)).as_bool();
-        if all.iter().any(shown) {
-            used = now;
-        } else if used.elapsed() > LINGER {
-            (helper, next) = (None, None); // a full-screen game, say
-        }
-        if next.as_ref().is_some_and(|n| n.0.since.elapsed() > WARM) {
-            if let Some((mut new, asked)) = next.take() {
-                if new.answer(&asked).is_ok() {
-                    helper = Some(new);
-                } else {
-                    renew = now + SHORT;
-                }
-            }
-        }
-        for w in all.iter_mut().filter(|w| w.next <= now) {
-            if !shown(w) {
-                w.next = now + Duration::from_millis(SLOW as u64);
-                continue;
-            }
-            if helper.is_none() {
-                if now < again {
-                    w.next = again;
-                    continue;
-                }
-                helper = Helper::start().ok();
-            }
-            let area = w.want.area;
-            let ask = Ask { pane: w.want.pane, area, look: w.want.look, last: w.last };
-            let Some(Answer { kind, worn, took, mark, points }) = helper.as_mut().and_then(|h| h.look(&ask).ok()) else {
-                // It's gone. The pictures there are stay until there's another.
-                failed = if helper.take().is_some_and(|h| h.since.elapsed() > SHORT) { 1 } else { failed + 1 };
-                next = None;
-                match next_try(failed) {
-                    Some(wait) => (again, w.next) = (now + wait, now + wait),
-                    None => fine = false,
-                }
-                break;
-            };
-            if kind == CANT {
-                fine = PROVEN.load(Relaxed); // if it never worked, it won't
-                w.next = now + Duration::from_millis(SLOW as u64);
-                continue;
-            }
-            PROVEN.store(true, Relaxed);
-            if worn && next.is_none() && now >= renew {
-                next = Helper::start().and_then(|mut h| h.to.write_all(&ask.bytes()).map(|_| (h, ask))).ok();
-            }
-            if kind == WAIT {
-                w.next = now + RUSH; // the picture there is will do until then
-                continue;
-            }
-            let new = kind == NEW;
-            if new {
-                w.last = mark;
-                let picture = Arc::new(Picture::new((area.left, area.top), ask.size(), ask.look.fold, points));
-                // Not if it was forgotten meanwhile: it would stay for good.
-                let wants = WANTS.lock();
-                if wants.is_ok_and(|n| {
-                    let wanted = n.0.iter().any(|n| n.window == w.want.window && n.look == w.want.look);
-                    if let (true, Ok(mut pictures)) = (wanted, PICTURES.lock()) {
-                        pictures.retain(|p| p.0 != w.want.window);
-                        pictures.push((w.want.window, picture));
-                    }
-                    wanted
-                }) {
-                    tell(w.want.window);
-                }
-            }
-            w.gap = if new { QUICK.max(took as f32 / 1000.0 / SHARE) } else { (w.gap * 1.4).min(SLOW) };
-            w.next = now + Duration::from_millis(w.gap as u64);
-        }
-        let soonest = all.iter().map(|w| w.next.saturating_duration_since(Instant::now())).min().unwrap_or(LINGER);
-        MsgWaitForMultipleObjectsEx(None, soonest.as_millis() as u32 + 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        let mut stirred = false;
+        let wait = if last.1.is_empty() && games::resting() { ASLEEP } else if Instant::now() < quick { QUICK } else { SLOW };
+        MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-            stirred |= msg.message == WM_BEHIND;
+            if msg.message == WM_BEHIND {
+                quick = Instant::now() + AFTER;
+            }
             DispatchMessageW(&msg);
         }
-        if stirred {
-            let soon = Instant::now().max(now + RUSH);
-            for w in &mut all {
-                w.next = w.next.min(soon);
-            }
-            std::thread::sleep(soon.saturating_duration_since(Instant::now()));
-        }
-    }
-    if !fine {
-        BLIND.store(true, Relaxed);
-        tell(0);
     }
 }
 

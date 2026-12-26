@@ -2,9 +2,11 @@
 //! every icon it has shown (NotifyIconSettings in the registry: the app, the icon's number and a
 //! picture of it) and says whether one is in the tray right now.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use windows::core::{w, Interface, GUID, HSTRING, PCWSTR, PWSTR};
+use windows::core::{w, Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
@@ -194,16 +196,158 @@ pub(crate) unsafe fn find(said: &[TrayIcon], pics: &Pics) -> Vec<TrayIcon> {
     out
 }
 
-/// Click an icon we only know from the records, in Windows' own tray: its "hidden icons" box is
-/// opened for it, as only Windows knows how that app wants to be told.
-pub(crate) fn click(tip: String, right: bool) {
-    let _ = std::thread::Builder::new().name("tray click".into()).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let _ = click_in_windows(&tip, right);
-    });
+/// The box with Windows' hidden icons.
+const BOX: PCWSTR = w!("TopLevelWindowForOverflowXamlIsland");
+/// An app has this long to open something, else the menu has the keyboard back. A second click
+/// doesn't wait for it.
+const OPENS: Duration = Duration::from_millis(1200);
+/// One that's slower than that may still come to the front this long.
+const SLOW: Duration = Duration::from_secs(5);
+/// The box goes by itself once another window is in front; it can be seen again after that.
+const GOES: Duration = Duration::from_secs(2);
+/// Clicks on their way: Windows' box has the keyboard for a moment, which is no reason for our
+/// menu to close.
+static CLICKS: AtomicU32 = AtomicU32::new(0);
+static ONE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn busy() -> bool {
+    CLICKS.load(SeqCst) > 0
 }
 
-unsafe fn click_in_windows(tip: &str, right: bool) -> windows::core::Result<()> {
+/// Click an icon we only know from the records, in Windows' own tray: its "hidden icons" box is
+/// opened for it, out of sight, as only Windows knows how that app wants to be told. `menu` is
+/// ours, which the click was in; `notch` hears when it's over.
+pub(crate) fn click(icon: &TrayIcon, right: bool, menu: HWND, notch: HWND) {
+    let (tip, app, menu, notch) = (icon.tip.clone(), icon.window().0 as isize, menu.0 as isize, notch.0 as isize);
+    CLICKS.fetch_add(1, SeqCst);
+    let mut at = POINT::default();
+    // SAFETY: fills the point it's given.
+    let _ = unsafe { GetCursorPos(&mut at) };
+    let done = move || {
+        CLICKS.fetch_sub(1, SeqCst);
+        // SAFETY: a plain message; a window that's gone just fails.
+        let _ = unsafe { PostMessageW(Some(HWND(notch as *mut _)), crate::WM_CHECK_COVER, WPARAM(0), LPARAM(0)) };
+    };
+    let work = move || unsafe {
+        let one = ONE.lock();
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut pid = 0;
+        GetWindowThreadProcessId(HWND(app as *mut _), Some(&mut pid));
+        let before = shown_by(pid);
+        let clicked = click_in_windows(&tip, right, pid, at).is_ok();
+        let since = Instant::now();
+        // Nothing opened: the keyboard isn't left with something that can't be seen.
+        while CLICKS.load(SeqCst) == 1 && theirs(GetForegroundWindow()) {
+            if !clicked || since.elapsed() > OPENS {
+                crate::keys::nudge();
+                let _ = SetForegroundWindow(HWND(menu as *mut _));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        done();
+        let since = Instant::now();
+        let there = || the_box().is_some_and(|b| IsWindowVisible(b).as_bool());
+        while CLICKS.load(SeqCst) == 0 && since.elapsed() < GOES && there() {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if CLICKS.load(SeqCst) == 0 && !there() {
+            restore();
+        }
+        // Windows doesn't let a slow one come to the front any more. Nothing else has happened since
+        // the click, so its window is what that was for.
+        while !right && CLICKS.load(SeqCst) == 0 && since.elapsed() < SLOW && GetForegroundWindow().0 as isize == menu {
+            if let Some(new) = shown_by(pid).into_iter().find(|w| !before.contains(w)) {
+                let _ = SetForegroundWindow(HWND(new as *mut _));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(one);
+        // With the menu of an app that runs as administrator, Windows leaves the box where it is until
+        // that's closed. It isn't to be seen before it has gone.
+        while CLICKS.load(SeqCst) == 0 && there() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if CLICKS.load(SeqCst) == 0 {
+            restore();
+        }
+    };
+    if std::thread::Builder::new().name("tray click".into()).spawn(work).is_err() {
+        CLICKS.fetch_sub(1, SeqCst);
+    }
+}
+
+/// The windows of that program you can see and type in.
+unsafe fn shown_by(pid: u32) -> Vec<isize> {
+    let real = |h: HWND| IsWindowVisible(h).as_bool() && !style(h).contains(WS_EX_NOACTIVATE) && {
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r).is_ok() && r.right - r.left > 1 && r.bottom - r.top > 1
+    };
+    windows().into_iter().filter(|w| pid != 0 && w.0 == pid && real(w.1)).map(|w| w.1 .0 as isize).collect()
+}
+
+unsafe fn the_box() -> Option<HWND> {
+    FindWindowW(BOX, PCWSTR::null()).ok().filter(|b| !b.is_invalid())
+}
+
+/// The box, or the taskbar it's from: no app you could be in. The box can still be in front once
+/// it's gone.
+pub(crate) unsafe fn theirs(front: HWND) -> bool {
+    !front.is_invalid() && (the_box() == Some(front) || crate::dock::taskbar() == Some(front))
+}
+
+unsafe fn style(hwnd: HWND) -> WINDOW_EX_STYLE {
+    WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32)
+}
+
+unsafe fn veil() {
+    if let Some(b) = the_box().filter(|b| !style(*b).contains(WS_EX_LAYERED)) {
+        SetWindowLongPtrW(b, GWL_EXSTYLE, (style(b) | WS_EX_LAYERED).0 as isize);
+        let _ = SetLayeredWindowAttributes(b, COLORREF(0), 0, LWA_ALPHA);
+    }
+}
+
+/// The box can be seen again. Also for a crash, and for the copy on guard.
+pub(crate) fn restore() {
+    // SAFETY: plain calls; a window that's gone just fails.
+    unsafe {
+        if let Some(b) = the_box().filter(|b| style(*b).contains(WS_EX_LAYERED)) {
+            let _ = SetLayeredWindowAttributes(b, COLORREF(0), 255, LWA_ALPHA);
+            SetWindowLongPtrW(b, GWL_EXSTYLE, (style(b) & !WS_EX_LAYERED).0 as isize);
+        }
+    }
+}
+
+/// How far to move the box for its `icon` to be `at` the pointer; None if it isn't in the box.
+fn way(icon: RECT, the_box: RECT, at: POINT) -> Option<(i32, i32)> {
+    let (x, y) = ((icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2);
+    let inside = (the_box.left..the_box.right).contains(&x) && (the_box.top..the_box.bottom).contains(&y);
+    inside.then_some((at.x - x, at.y - y))
+}
+
+/// Many apps open their menu where Windows says their icon is, which would be at the bottom of the
+/// screen: have the box, out of sight, lie so that it's under the pointer.
+unsafe fn bring(icon: &IUIAutomationElement, at: POINT) {
+    let Some(b) = the_box().filter(|b| IsWindowVisible(*b).as_bool()) else { return };
+    let place = || icon.CurrentBoundingRectangle().unwrap_or_default();
+    let since = Instant::now();
+    let until = |done: &dyn Fn(RECT) -> bool| {
+        while !done(place()) && since.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    };
+    // It's nowhere until the box has begun to slide in.
+    until(&|p| p != RECT::default());
+    let mut r = RECT::default();
+    let _ = GetWindowRect(b, &mut r);
+    let Some((x, y)) = way(place(), r, at) else { return };
+    let _ = SetWindowPos(b, None, r.left + x, r.top + y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    // It still slides up, but not sideways.
+    until(&|p| (p.left + p.right) / 2 == at.x);
+}
+
+unsafe fn click_in_windows(tip: &str, right: bool, app: u32, at: POINT) -> windows::core::Result<()> {
     let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
     let bar = uia.ElementFromHandle(crate::dock::taskbar().ok_or(E_FAIL)?)?;
     let same = |a: &str| a.split_whitespace().eq(tip.split_whitespace());
@@ -212,10 +356,11 @@ unsafe fn click_in_windows(tip: &str, right: bool) -> windows::core::Result<()> 
         let found = root.FindAll(TreeScope_Descendants, &all).ok()?;
         (0..found.Length().ok()?).filter_map(|i| found.GetElement(i).ok()).find(|e| e.CurrentClassName().is_ok_and(|c| c.to_string().contains("SystemTray")) && e.CurrentName().is_ok_and(|n| same(&n.to_string())))
     };
-    let mut icon = icon_in(&bar);
+    let in_box = || the_box().filter(|b| IsWindowVisible(*b).as_bool()).and_then(|b| uia.ElementFromHandle(b).ok()).and_then(|b| icon_in(&b));
+    let mut icon = icon_in(&bar).or_else(in_box);
     if icon.is_none() {
-        // The arrow is the one tray button that opens something.
-        let open = || -> windows::core::Result<()> {
+        // The arrow is the one tray button that opens something. It closes what's open, too.
+        let turn = || -> windows::core::Result<()> {
             let found = bar.FindAll(TreeScope_Descendants, &all)?;
             for i in 0..found.Length()? {
                 let e = found.GetElement(i)?;
@@ -225,17 +370,26 @@ unsafe fn click_in_windows(tip: &str, right: bool) -> windows::core::Result<()> 
             }
             Err(E_FAIL.into())
         };
-        open()?;
-        for _ in 0..12 {
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            if let Some(found) = FindWindowW(&HSTRING::from("TopLevelWindowForOverflowXamlIsland"), PCWSTR::null()).ok().and_then(|w| uia.ElementFromHandle(w).ok()).and_then(|b| icon_in(&b)) {
-                icon = Some(found);
+        for _ in 0..2 {
+            veil();
+            if !the_box().is_some_and(|b| IsWindowVisible(b).as_bool()) {
+                turn()?;
+            }
+            let since = Instant::now();
+            while icon.is_none() && since.elapsed() < Duration::from_millis(900) {
+                veil(); // the first time it's only made now
+                icon = in_box();
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            if icon.is_some() {
                 break;
             }
         }
     }
     let icon = icon.ok_or(E_FAIL)?;
+    let _ = AllowSetForegroundWindow(app);
     if right {
+        bring(&icon, at);
         icon.cast::<IUIAutomationElement3>()?.ShowContextMenu()
     } else {
         icon.GetCurrentPattern(UIA_InvokePatternId)?.cast::<IUIAutomationInvokePattern>()?.Invoke()

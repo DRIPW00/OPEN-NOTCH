@@ -104,26 +104,27 @@ impl App {
         }
         // Room for the timer beside the clock or the song.
         let idle = self.hud.is_none() && h > BAR.1 && !self.prefs.edge.sideways() && !self.claude_shown();
-        let w = if idle && self.fancy() && self.timer.on() { w + timer::CHIP_W } else { w };
+        let w = if idle && self.fancy() && self.prefs.has(Part::Chip) { w + self.timer.chip_w() } else { w };
         // In the top bar everything closed is the bar's own height, so nothing hangs below it.
         (w, if self.in_bar() { h.min(desk::BAR_H) } else { h })
     }
 
     /// Is the notch sitting in our own top bar?
     pub(crate) fn in_bar(&self) -> bool {
-        self.desk.is_some() && self.prefs.edge == Edge::Top && !self.prefs.bar_hides
+        self.desk.is_some() && self.prefs.edge == Edge::Top && !self.prefs.no_bar()
     }
 
     /// Settings opens from the top bar: the notch needs no gear. Classic keeps its own.
     pub(crate) fn gear_in_bar(&self) -> bool {
-        self.fancy() && self.desk.is_some()
+        self.fancy() && self.desk.is_some() && self.prefs.has(Part::Bar)
     }
 
-    /// How much of its shadow the notch shows: none in the new look, and in Classic none while
-    /// it's no taller than the top bar, or it'd fall on the windows below.
+    /// How much of its shadow the notch shows: in the new look only the open card has one, and in
+    /// Classic there's none while it's no taller than the top bar, or it'd fall on the windows
+    /// below.
     pub(crate) fn halo(&self) -> f32 {
         if self.fancy() {
-            return 0.0;
+            return if self.prefs.has(Part::Shadow) { self.openness().clamp(0.0, 1.0) } else { 0.0 };
         }
         self.off_bar() * if self.in_bar() { below_bar(self.height.value) } else { 1.0 }
     }
@@ -173,6 +174,7 @@ impl App {
                 Page::Clipboard => self.clip_page_h(),
                 Page::Timer => timer::SIDE_TIMER_H,
                 Page::Todo => self.todo_h() + head::PAD + 32.0,
+                Page::Notes => self.notes_h() + head::PAD + 32.0,
             };
             return (self.side_card_w(), h);
         }
@@ -188,7 +190,7 @@ impl App {
             Page::System => SYSTEM_H,
             Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity => CLAUDE_H,
             Page::Clipboard => self.clip_page_h(),
-            Page::Timer | Page::Todo => HOME_H, // the new look's only
+            Page::Timer | Page::Todo | Page::Notes => HOME_H, // the new look's only
         };
         (CARD_W, h)
     }
@@ -204,7 +206,7 @@ impl App {
                 Page::Shelf => !self.shelf.is_empty(),
                 Page::Claude => self.claude_present,
                 Page::Clipboard => !self.clips.is_empty() || !self.pins.is_empty(),
-                Page::Timer | Page::Todo => self.fancy(),
+                Page::Timer | Page::Todo | Page::Notes => self.fancy(),
                 Page::Codex | Page::Copilot | Page::Antigravity => false, // beside Claude
                 _ => true,
             };
@@ -246,7 +248,9 @@ impl App {
     /// The System page samples CPU/GPU only while it's on screen.
     pub(crate) unsafe fn update_stats_wanted(&mut self) {
         self.in_use();
+        self.update_ticker(); // another page may have nothing on it that moves
         self.stats.set_wanted(self.hovered && self.page_kind() == Page::System);
+        self.update_notes();
         self.claude.set_fast(self.claude_focus || (self.hovered && self.page_kind() == Page::Claude));
         self.ai.set_fast(self.hovered && (matches!(self.page_kind(), Page::Codex | Page::Copilot | Page::Antigravity) || self.page_kind() == Page::Claude && self.ai_together()));
     }

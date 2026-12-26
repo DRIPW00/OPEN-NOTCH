@@ -5,6 +5,8 @@
 //! interface draws exactly as it always did.
 
 use super::*;
+
+pub(crate) const GLASS_TIMER: usize = 27;
 use spring::SpringConfig;
 use std::hash::{Hash, Hasher};
 
@@ -221,22 +223,13 @@ pub(crate) fn even_dt(dt: f32, hz: f32) -> f32 {
     if (dt * hz - n).abs() < 0.25 { n / hz } else { dt }
 }
 
-/// The number ending in `digit` that's closest to `was`.
-fn nearest(was: f32, digit: f32) -> f32 {
-    digit + ((was - digit) / 10.0).round() * 10.0
-}
-
-/// The accent picked in Windows' Settings, light enough to see on black.
-pub(crate) fn windows_accent() -> [f32; 3] {
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-    let (mut abgr, mut size) = (0xFFD4_7800u32, 4u32); // Windows' usual blue
-    // SAFETY: a DWORD read into a DWORD.
-    let _ = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\DWM"), w!("AccentColor"), RRF_RT_REG_DWORD, None, Some((&raw mut abgr).cast()), Some(&mut size)) };
-    readable([0, 8, 16].map(|shift| ((abgr >> shift) & 0xFF) as f32 / 255.0))
+/// Of the numbers that are `digit` on a ring of `n`, the closest to `was`.
+fn nearest(was: f32, digit: f32, n: f32) -> f32 {
+    digit + ((was - digit) / n).round() * n
 }
 
 /// The same hue, its strongest channel at least this bright.
-fn readable(c: [f32; 3]) -> [f32; 3] {
+pub(crate) fn readable(c: [f32; 3]) -> [f32; 3] {
     let most = c[0].max(c[1]).max(c[2]);
     if most < 0.02 { [0.82; 3] } else { c.map(|v| v * (0.82 / most).max(1.0)) }
 }
@@ -287,8 +280,13 @@ impl App {
 
     /// A digit rolling to the next by the shorter way: from 9 on to 0, and back.
     pub(crate) fn fx_digit(&self, id: u64, digit: f32) -> f32 {
-        let was = self.fx.borrow().values.get(&id).map_or(digit, |(s, _)| s.target / SCALE * 10.0);
-        self.fx_val(id, nearest(was, digit) / 10.0, digit / 10.0) * 10.0
+        self.fx_ring(id, digit, 10.0)
+    }
+
+    /// The same for a ring of `n` numbers: from the last on to 0, and back.
+    pub(crate) fn fx_ring(&self, id: u64, number: f32, n: f32) -> f32 {
+        let was = self.fx.borrow().values.get(&id).map_or(number, |(s, _)| s.target / SCALE * 10.0);
+        self.fx_val(id, nearest(was, number, n) / 10.0, number / 10.0) * 10.0
     }
 
     /// A ring filling as its page comes in. After that it just shows the value: readings that
@@ -488,12 +486,8 @@ impl App {
 
     /// The card's colour: the album's while music is loaded, else the page's own.
     pub(crate) fn accent(&self) -> [f32; 3] {
-        let from = if self.fancy() { self.prefs.accent } else { settings::ACCENT_MUSIC };
-        if from == settings::ACCENT_WINDOWS {
-            return self.windows_accent;
-        }
-        if let Some(s) = self.current().filter(|s| from == settings::ACCENT_MUSIC && s.status != Status::Stopped) {
-            return s.art.as_ref().map_or([0.95, 0.65, 0.25], |a| if self.fancy() { a.average } else { a.accent });
+        if let Some(s) = self.current().filter(|s| self.prefs.has(Part::Colours) && s.status != Status::Stopped) {
+            return s.art.as_ref().map_or([0.95, 0.65, 0.25], |a| if self.fancy() { a.bright } else { a.accent });
         }
         let hex: u32 = if self.in_settings {
             0x8E8E93
@@ -511,15 +505,52 @@ impl App {
                 Page::Clipboard => 0x30B0C7,
                 Page::Timer => timer::COLOUR,
                 Page::Todo => todo::COLOUR,
+                Page::Notes => DAY_RED,
             }
         };
         [((hex >> 16) & 0xFF) as f32 / 255.0, ((hex >> 8) & 0xFF) as f32 / 255.0, (hex & 0xFF) as f32 / 255.0]
     }
 
-    /// The material and Windows' accent, as set now; draw everything in them.
+    /// Acrylic is made with calls Windows gives no promise about (behind.rs). So on each version of
+    /// Windows it's on trial first: if we ended in the middle of that, we start in black. Choosing
+    /// it again is another try.
+    pub(crate) unsafe fn try_glass(&mut self) {
+        let (build, more) = sysinfo::windows_build();
+        let now = format!("{build}.{more}");
+        if !glass::on() || self.prefs.glass == now {
+            return;
+        }
+        let trying = format!("?{now}");
+        if self.prefs.glass == trying {
+            return glass::go_blind();
+        }
+        self.prefs.glass = trying;
+        self.prefs.save();
+        SetTimer(Some(self.hwnd), GLASS_TIMER, 4000, None);
+    }
+
+    /// It has been there for a while, or we're ending as we should: it works here.
+    pub(crate) unsafe fn glass_works(&mut self) {
+        let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
+        if let Some(now) = self.prefs.glass.strip_prefix('?').filter(|_| glass::on()) {
+            self.prefs.glass = now.to_string();
+            self.prefs.save();
+        }
+    }
+
+    /// Before another look is chosen: what's on the screen stays until the new one is ready.
+    pub(crate) unsafe fn hold_look(&mut self, changes: bool) {
+        if changes && !self.fullscreen {
+            glass::hold_still();
+            self.start_animation();
+        }
+    }
+
+    /// The material, as set now; draw everything in it.
     pub(crate) unsafe fn follow_looks(&mut self) {
+        glass::set_clear(self.prefs.clear);
+        self.follow_shadows();
         glass::choose(if self.fancy() { self.prefs.material } else { 0 });
-        self.windows_accent = windows_accent();
         self.redraw();
         self.redraw_desk();
         self.prefs_changed();

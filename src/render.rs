@@ -9,11 +9,13 @@ impl App {
             return Ok(()); // hidden behind a full-screen app, nothing to draw into
         }
         rest::drew();
+        (self.painted, self.under) = (None, None);
         self.keep_size();
+        self.by_hand = self.wave_rests() && self.fancy() && self.prefs.eq == 0;
         self.bring_art();
         self.render_shadow();
-        let rect_px = RECT { left: 0, top: 0, right: self.px_w, bottom: self.px_h };
-        self.target.BindDC(self.mem_dc, &rect_px)?;
+        let rect_px = RECT { left: 0, top: 0, right: self.px_w, bottom: self.rows() };
+        frame::bind(&self.target, self.mem_dc, &rect_px)?;
 
         let notch = self.notch_geometry()?;
         let t: ID2D1RenderTarget = self.target.clone().into();
@@ -21,40 +23,17 @@ impl App {
 
         t.BeginDraw();
         t.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-        self.brush.SetColor(&rgb(0x000000, 1.0));
-        self.brush.SetOpacity(glass::tint(false));
-        let (canvas_w, canvas_h) = (self.px_w as f32, self.px_h as f32);
         let (along, depth, gap) = self.shape_now();
-        let mid = self.prefs.edge.along_depth(canvas_w, canvas_h).0 / 2.0;
-        if gap > 0.0 {
-            // Between a pill and the screen's edge: too faint to see, but the pointer finds it.
-            t.SetTransform(&self.prefs.edge.shape_transform(canvas_w, canvas_h));
-            self.brush.SetOpacity(1.0 / 255.0);
-            t.FillRectangle(&rect(mid - along / 2.0, 0.0, mid + along / 2.0, gap + depth / 2.0), &brush);
-            self.brush.SetOpacity(glass::tint(false));
-        }
-        t.SetTransform(&self.shape_at());
-        t.FillGeometry(&notch, &brush, None);
+        let mid = self.prefs.edge.along_depth(self.px_w as f32, self.px_h as f32).0 / 2.0;
+        self.draw_back(&t, &brush, &notch);
         glass::take();
         let outline = shadow::Outline { cx: mid, w: along, h: depth, r: self.corner_radius(), shoulder: (self.shoulder() * self.dpi_scale).min(depth / 2.0), top: self.pill().then_some(0.0) };
-        glass::drawn(&t, &notch.clone().into(), glass::Cut { outline, up: None }, [self.width.value, self.height.value, self.dpi_scale, self.prefs.edge as u8 as f32, depth, gap, mid], 1.0);
+        glass::drawn(&t, glass::Cut { outline, up: None }, [self.width.value, self.height.value, self.dpi_scale, self.prefs.edge as u8 as f32, depth, gap, mid], false);
         let behind = glass::take();
 
         // Content, clipped to the notch's own shape so it's revealed as the notch grows, and
         // nothing shows past its round corners or curves while it morphs.
-        let mask: ID2D1Geometry = notch.clone().into();
-        let layer = D2D1_LAYER_PARAMETERS {
-            contentBounds: self.shape_bounds(),
-            geometricMask: std::mem::ManuallyDrop::new(Some(mask)),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: self.shape_at(),
-            opacity: 1.0,
-            opacityBrush: std::mem::ManuallyDrop::new(None),
-            layerOptions: D2D1_LAYER_OPTIONS_NONE,
-        };
-        t.SetTransform(&Matrix3x2::identity());
-        t.PushLayer(&layer, None::<&ID2D1Layer>);
-        drop(std::mem::ManuallyDrop::into_inner(layer.geometricMask));
+        self.push_shape(&t, &notch);
         let open = self.openness().clamp(0.0, 1.0);
         // The closed content fades out as the notch shrinks to the thin bar.
         let shown = self.off_bar();
@@ -78,6 +57,8 @@ impl App {
         if open_alpha > 0.0 {
             self.draw_pages(&t, &brush, open_alpha);
         }
+        let off: Vec<Part> = self.prefs.off.iter().copied().filter(|p| !self.prefs.has(*p)).collect();
+        self.hits.retain(|(_, a)| a.part().is_none_or(|p| !off.contains(&p)));
         if let Some(k) = self.hero() {
             self.draw_hero(&t, &brush, k);
         }
@@ -97,6 +78,7 @@ impl App {
         }
 
         if let Err(error) = t.EndDraw(None, None) {
+            frame::unbind();
             // Rare, but if the drawing surface is lost, rebuild it and draw next frame.
             if error.code() == D2DERR_RECREATE_TARGET {
                 self.drop_drawing();
@@ -106,6 +88,11 @@ impl App {
 
         self.aim_glide();
         self.fx_wake();
+        self.painted = Some((self.px_w, self.px_h, self.line_up()));
+        if self.by_hand {
+            self.under = Some(waveform::Under::of(self.bits, self.px_w, self.wave_part()));
+            self.put_bars();
+        }
 
         // Hand the finished bitmap to Windows.
         let size = SIZE { cx: self.px_w, cy: self.px_h };
@@ -119,6 +106,138 @@ impl App {
         glass::follow(self.hwnd, &behind, 1.0, None, (self.px_w, self.px_h), || {
             UpdateLayeredWindow(self.hwnd, None, None, Some(&size), Some(self.mem_dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA)
         })
+    }
+
+    /// The notch's shape without anything in it.
+    unsafe fn draw_back(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, notch: &ID2D1PathGeometry) {
+        let (canvas_w, canvas_h) = (self.px_w as f32, self.px_h as f32);
+        let (along, depth, gap) = self.shape_now();
+        let mid = self.prefs.edge.along_depth(canvas_w, canvas_h).0 / 2.0;
+        if gap > 0.0 {
+            // Between a pill and the screen's edge: too faint to see, but the pointer finds it.
+            t.SetTransform(&self.prefs.edge.shape_transform(canvas_w, canvas_h));
+            self.ink(0x000000, 1.0 / 255.0);
+            t.FillRectangle(&rect(mid - along / 2.0, 0.0, mid + along / 2.0, gap + depth / 2.0), brush);
+        }
+        t.SetTransform(&self.shape_at());
+        self.fill_shape(t, brush, &notch.clone().into(), &rect(mid - along / 2.0, 0.0, mid + along / 2.0, depth));
+    }
+
+    /// What's drawn from here to PopLayer is cut to it.
+    unsafe fn push_shape(&self, t: &ID2D1RenderTarget, notch: &ID2D1PathGeometry) {
+        let layer = D2D1_LAYER_PARAMETERS {
+            contentBounds: self.shape_bounds(),
+            geometricMask: std::mem::ManuallyDrop::new(Some(notch.clone().into())),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: self.shape_at(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        t.SetTransform(&Matrix3x2::identity());
+        t.PushLayer(&layer, None::<&ID2D1Layer>);
+        drop(std::mem::ManuallyDrop::into_inner(layer.geometricMask));
+    }
+
+    /// The music timer fired. On the closed notch only the waveform has moved, as a rule: then
+    /// that's all that is drawn, and handed to Windows.
+    pub(crate) unsafe fn tick_music(&mut self) -> Result<()> {
+        if self.wave_alone() {
+            self.keep_size(); // it may have waited for lyrics long enough
+            if !self.animating {
+                return self.render_wave();
+            }
+        }
+        self.render()
+    }
+
+    /// Is the closed notch at rest with a song on it, just as it was drawn last? Whatever else
+    /// changes draws all of it (`redraw`); the line being sung goes by the song's position.
+    pub(crate) fn wave_alone(&self) -> bool {
+        !self.animating && self.wave_rests() && self.line_up().is_some_and(|line| self.painted == Some((self.px_w, self.px_h, Some(line))))
+    }
+
+    /// The closed notch is at rest with a song on it: its waveform is where it stays.
+    fn wave_rests(&self) -> bool {
+        let rests = |s: &Spring, at: f32| s.is_settled() && s.value == at;
+        !self.fullscreen && !self.hovered && !self.dropping && self.quitting.is_none() && self.prefs.has(Part::Wave)
+            && !self.prefs.edge.sideways()
+            && self.width.is_settled() && self.height.is_settled()
+            && self.hud.is_none() && rests(&self.hud_mix, 0.0) && rests(&self.music_mix, 1.0) && rests(&self.song_in, 100.0)
+            && rests(&self.bubble, 0.0) && self.drop_mix.value <= 0.0
+            && self.openness() <= 0.0 && self.off_bar() >= 1.0 && self.hero().is_none() && !self.claude_shown()
+    }
+
+    /// The line on the closed notch, once it's in its place. (0: none; None: it still moves.)
+    fn line_up(&self) -> Option<u64> {
+        match self.lyric_now().filter(|_| self.fancy()) {
+            None => Some(0),
+            Some((up_for, _)) if up_for < 0.32 => None,
+            Some((_, words)) => Some(look::fx_id(words) | 1),
+        }
+    }
+
+    /// The part of the canvas it's on, with room for soft edges, in whole pixels.
+    fn wave_part(&self) -> RECT {
+        let (right, cy, wide, tall) = self.closed_wave();
+        let (right, cy) = (right + self.view.M31, cy + self.view.M32);
+        RECT { left: ((right - wide) as i32 - 2).max(0), top: ((cy - tall / 2.0) as i32 - 2).max(0), right: (right as i32 + 4).min(self.px_w), bottom: ((cy + tall / 2.0) as i32 + 4).min(self.px_h) }
+    }
+
+    unsafe fn render_wave(&mut self) -> Result<()> {
+        if self.under.is_some() {
+            // Only the bars are worked out, without Direct2D.
+            let part = self.wave_part();
+            return if self.put_bars() { self.hand_over(&part) } else { Ok(()) };
+        }
+        let part = self.wave_part();
+        rest::drew();
+        // On the same surface and by the same numbers as all of it: moved to a surface of its own, some
+        // colours would come out one step off.
+        frame::bind(&self.target, self.mem_dc, &RECT { left: 0, top: 0, right: self.px_w, bottom: self.drawn.2 })?;
+        let notch = self.notch_geometry()?;
+        let t: ID2D1RenderTarget = self.target.clone().into();
+        let brush: ID2D1Brush = self.brush.clone().into();
+        t.BeginDraw();
+        t.SetTransform(&Matrix3x2::identity());
+        t.PushAxisAlignedClip(&rect(part.left as f32, part.top as f32, part.right as f32, part.bottom as f32), D2D1_ANTIALIAS_MODE_ALIASED);
+        t.Clear(Some(&D2D1_COLOR_F::default()));
+        self.draw_back(&t, &brush, &notch);
+        self.push_shape(&t, &notch);
+        t.SetTransform(&self.view);
+        self.draw_closed_wave(&t, &brush, 1.0);
+        t.PopLayer();
+        t.SetTransform(&Matrix3x2::identity());
+        t.PopAxisAlignedClip();
+        if let Err(error) = t.EndDraw(None, None) {
+            frame::unbind();
+            self.painted = None; // all of it next time, which also makes a new surface if need be
+            return Err(error);
+        }
+        self.fx_wake();
+        self.hand_over(&part)
+    }
+
+    /// Give Windows this part of the canvas.
+    pub(crate) unsafe fn hand_over(&self, part: &RECT) -> Result<()> {
+        let size = SIZE { cx: self.px_w, cy: self.px_h };
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let how = UPDATELAYEREDWINDOWINFO { cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32, psize: &size, hdcSrc: self.mem_dc, pptSrc: &POINT::default(), pblend: &blend, dwFlags: ULW_ALPHA, prcDirty: part, ..Default::default() };
+        UpdateLayeredWindowIndirect(self.hwnd, &how).ok()
+    }
+
+    /// How many rows of the canvas to draw on: at the top edge those further down than the shape is,
+    /// and was, are empty and stay so.
+    fn rows(&mut self) -> i32 {
+        /// In steps, or Direct2D would make room anew in every frame of an animation.
+        const STEP: i32 = 64;
+        let (_, depth, gap) = self.shape_now();
+        let (w, h) = (self.px_w, self.px_h);
+        let all = self.prefs.edge != Edge::Top || self.bubble.value > 0.0 || (self.drawn.0, self.drawn.1) != (w, h);
+        let now = if all { h } else { (((gap + depth) as i32 + 3 + STEP) / STEP * STEP).min(h) };
+        let rows = now.max(self.drawn.2.min(h));
+        self.drawn = (w, h, now);
+        rows
     }
 
     /// Let go of all that's drawn with, and of what was handed to it. The next drawing makes it anew.

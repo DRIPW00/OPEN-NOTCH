@@ -80,6 +80,8 @@ enum Say {
     /// The weather there from now on; None: no more.
     At(Option<Place>),
     Find(String),
+    /// Game mode: ask nothing until it's over.
+    Rest(bool),
 }
 
 pub(crate) struct Online {
@@ -127,8 +129,10 @@ impl Online {
                 let _ = unsafe { PostMessageW(Some(HWND(tell as *mut _)), WM_WEATHER, WPARAM(0), LPARAM(0)) };
             };
             let (mut place, mut failed, mut next): (Option<Place>, usize, Instant) = (None, 0, Instant::now());
+            let mut rests = false;
             loop {
                 let word = match place {
+                    _ if rests => said.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     None => said.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     Some(_) => said.recv_timeout(next.saturating_duration_since(Instant::now())),
                 };
@@ -140,6 +144,10 @@ impl Online {
                         }
                         (place, failed, next) = (to, 0, Instant::now());
                         set(&|s| s.sky = Sky::Asking);
+                        continue;
+                    }
+                    Ok(Say::Rest(on)) => {
+                        rests = on;
                         continue;
                     }
                     Ok(Say::Find(name)) => {
@@ -176,6 +184,10 @@ impl Online {
 
     pub(crate) fn at(&self, place: Option<Place>) {
         let _ = self.say.send(Say::At(place));
+    }
+
+    pub(crate) fn rest(&self, on: bool) {
+        let _ = self.say.send(Say::Rest(on));
     }
 
     pub(crate) fn find(&self, name: &str) {

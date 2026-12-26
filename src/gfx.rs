@@ -3,8 +3,7 @@
 use std::cell::RefCell;
 use std::collections::hash_map::{Entry, HashMap};
 
-use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
-use windows::core::BOOL;
+use windows::core::{w, Interface, Result};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -13,7 +12,13 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 pub fn rgb(hex: u32, alpha: f32) -> D2D1_COLOR_F {
     if let Some(faint) = crate::glass::patch(hex) {
-        return D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha * faint };
+        let [r, g, b] = crate::theme::tinted();
+        return D2D1_COLOR_F { r, g, b, a: alpha * faint };
+    }
+    if crate::theme::on() {
+        if let Some([r, g, b]) = crate::theme::instead(hex) {
+            return D2D1_COLOR_F { r, g, b, a: alpha };
+        }
     }
     D2D1_COLOR_F {
         r: ((hex >> 16) & 0xFF) as f32 / 255.0,
@@ -272,8 +277,7 @@ pub struct Gfx {
 impl Gfx {
     pub unsafe fn new(factory: &ID2D1Factory, scale: f32) -> Result<Gfx> {
         let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-        let family = pick_family(&dwrite);
-        let fonts = make_fonts(&dwrite, &family, scale)?;
+        let fonts = make_fonts(&dwrite, scale)?;
         let mut icons = Vec::new();
         for (icon, filled, d) in ICONS {
             icons.push((icon, filled, svg_path(factory, d, filled)?));
@@ -489,26 +493,10 @@ pub unsafe fn rounded_image(target: &ID2D1RenderTarget, image: &ID2D1Bitmap, x: 
     target.FillRoundedRectangle(&r, &brush);
 }
 
-unsafe fn pick_family(dwrite: &IDWriteFactory) -> HSTRING {
-    let mut collection = None;
-    if dwrite.GetSystemFontCollection(&mut collection, false).is_ok() {
-        if let Some(collection) = collection {
-            // Windows 11's UI font, else Windows 10's.
-            for name in [w!("Segoe UI Variable Text"), w!("Segoe UI")] {
-                let (mut index, mut exists) = (0u32, BOOL(0));
-                if collection.FindFamilyName(name, &mut index, &mut exists).is_ok() && exists.as_bool() {
-                    return HSTRING::from_wide(name.as_wide());
-                }
-            }
-        }
-    }
-    HSTRING::from("Segoe UI")
-}
-
-unsafe fn make_fonts(dwrite: &IDWriteFactory, family: &HSTRING, s: f32) -> Result<Fonts> {
+unsafe fn make_fonts(dwrite: &IDWriteFactory, s: f32) -> Result<Fonts> {
     let make = |size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Result<IDWriteTextFormat> {
         let format = dwrite.CreateTextFormat(
-            PCWSTR(family.as_ptr()),
+            w!("Segoe UI Variable Text"),
             None,
             weight,
             DWRITE_FONT_STYLE_NORMAL,
@@ -658,9 +646,8 @@ impl crate::App {
         if size != (self.px_w, self.px_h) && self.fit_surface(size).is_ok() && crate::glass::on() {
             self.redraw(); // the glass goes by where things are on the window
         }
-        if !crate::glass::keeps_outlines() {
-            self.drop_drawing();
-        }
+        crate::theme::rest();
+        self.drop_drawing();
     }
 }
 

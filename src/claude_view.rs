@@ -3,7 +3,7 @@
 
 use super::*;
 use ai::Who;
-use std::time::{SystemTime, UNIX_EPOCH};
+use connect::Step;
 
 /// On the page with all of them: a box, and on the narrow side card a line for each limit in it.
 const AI_BOX: f32 = 68.0;
@@ -29,15 +29,13 @@ impl Shown {
     fn message(&self, who: Who) -> Option<&'static str> {
         match (self.state, who) {
             (claude::State::NoLogin, Who::Claude) => Some("Claude Code's sign-in has expired"),
-            (claude::State::NoLogin, Who::Codex) => Some("Codex isn't signed in, or no longer"),
-            (claude::State::NoLogin, Who::Copilot) => Some("GitHub isn't signed in, or no longer"),
-            (claude::State::NoLogin, Who::Antigravity) => Some("Antigravity's agy tool isn't signed in, or no longer"),
             (claude::State::Error, Who::Claude) => Some("Couldn't reach Claude"),
             (claude::State::Error, Who::Codex) => Some("Couldn't reach ChatGPT"),
             (claude::State::Error, Who::Copilot) => Some("Couldn't reach GitHub"),
             (claude::State::Error, Who::Antigravity) => Some("Couldn't reach Google"),
             (claude::State::NoLimits, _) => Some("No usage limits on this plan"),
             (claude::State::Loading, _) if self.limits.iter().all(|l| l.1.is_none()) => Some("Loading…"),
+            (claude::State::Busy, _) => Some("Busy right now. This tries again by itself"),
             _ => None,
         }
     }
@@ -54,24 +52,40 @@ fn fullest(mut limits: Vec<Ring>, room: usize) -> Vec<Ring> {
     limits
 }
 
-/// How to sign in again; `short`: in few words.
-fn sign_in(who: Who, short: bool) -> &'static str {
-    match (who, short) {
-        (Who::Claude, true) => "Run claude in a terminal",
-        (Who::Claude, _) => "Run claude in a terminal and sign in. The Claude app's own sign-in is separate.",
-        (Who::Codex, true) => "Run codex in a terminal",
-        (Who::Codex, _) => "Run codex in a terminal and sign in with ChatGPT.",
-        (Who::Copilot, true) => "Run gh auth login",
-        (Who::Copilot, _) => "Run gh auth login in a terminal, or sign in to Copilot in an editor.",
-        (Who::Antigravity, true) => "Get agy, then run agy login",
-        (Who::Antigravity, _) => "Install Google's agy tool, then run agy login in a terminal.",
+/// What there's to do for one that can't be asked: a click, and what it does.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Offer {
+    pub(crate) title: String,
+    /// All of it, and in few words.
+    pub(crate) note: String,
+    short: String,
+    pub(crate) button: &'static str,
+}
+
+/// `there`: its maker's tool is on this PC.
+fn offer(who: Who, there: bool, step: Option<Step>) -> Offer {
+    let name = who.about().0;
+    let maker = match who {
+        Who::Claude => "Anthropic",
+        Who::Codex => "OpenAI",
+        Who::Copilot => "GitHub",
+        Who::Antigravity => "Google",
+    };
+    let say = |title: String, note: String, short: String, button| Offer { title, note, short, button };
+    match step {
+        Some(Step::Getting) => say(format!("Getting {maker}'s tool…"), "This can take a few minutes".into(), "A few minutes".into(), "Cancel"),
+        Some(Step::Browser(None)) => say("Finish in your browser".into(), "Sign in there. This goes on by itself".into(), "Its page has opened".into(), "Cancel"),
+        Some(Step::Browser(Some(code))) => say(format!("Paste {code} in your browser"), "The code is copied already".into(), "It's copied".into(), "Cancel"),
+        Some(Step::Failed(why)) => say(format!("{name} isn't set up"), why.into(), why.into(), "Try again"),
+        None if there => say(format!("Not signed in to {name}"), format!("Opens {maker}'s page in your browser"), "In your browser".into(), "Sign in"),
+        None => say(format!("{name} isn't set up yet"), format!("Installs {maker}'s tool. Its terms apply"), format!("Gets {maker}'s tool"), "Set up"),
     }
 }
 
 impl App {
     /// The Claude app is focused and there are numbers to show.
     pub(crate) fn claude_shown(&self) -> bool {
-        self.claude_focus && (self.claude_usage.session.is_some() || self.claude_usage.weekly.is_some())
+        self.claude_focus && self.prefs.has(Part::ClaudeBar) && (self.claude_usage.session.is_some() || self.claude_usage.weekly.is_some())
     }
 
     /// Closed while the Claude app is focused: "Claude" … [dots] 5h 42% ◔  7d 12% ◔
@@ -154,7 +168,7 @@ impl App {
         let mut u = self.shown(who);
         u.limits = fullest(u.limits, if self.prefs.edge.sideways() { 2 } else { 4 });
         let (name, colour, sign) = who.about();
-        let (now, offset) = (SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64), claude::local_offset());
+        let now = when::unix_now();
 
         // Title: orange asterisk, "Claude", the plan in an orange tag; "3 min ago" on the right.
         self.brush.SetOpacity(alpha);
@@ -183,6 +197,15 @@ impl App {
         self.brush.SetColor(&rgb(0x6E6E73, 1.0));
         self.gfx.text(t, &claude::ago_text(now, u.updated), &fonts.time_right, rect(at(w_box - 160.0), y(8.0), at(w_box - 6.0), y(28.0)), brush);
 
+        // Not set up, or no longer signed in: what to do about it, in the middle.
+        if let Some(offer) = self.ai_offer(who) {
+            let place = |top: f32, tall: f32| rect(at(0.0), y(top), at(w_box), y(top + tall));
+            self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+            self.gfx.text(t, &offer.title, &fonts.label_center, place(68.0, 20.0), brush);
+            self.brush.SetColor(&rgb(0x98989F, 1.0));
+            self.gfx.text(t, if self.prefs.edge.sideways() { &offer.short } else { &offer.note }, &fonts.small_center, place(89.0, 18.0), brush);
+            return vec![self.draw_offer(t, brush, rect(at(w_box / 2.0 - 56.0), y(118.0), at(w_box / 2.0 + 56.0), y(148.0)), who, offer.button, alpha)];
+        }
         let message = u.message(who);
         // With no numbers yet, just the message in the middle.
         if u.limits.iter().all(|l| l.1.is_none()) {
@@ -190,7 +213,8 @@ impl App {
             self.gfx.text(t, message.unwrap_or("No usage yet"), &fonts.label_center, rect(at(0.0), y(78.0), at(w_box), y(98.0)), brush);
             if u.state == claude::State::NoLogin {
                 self.brush.SetColor(&rgb(0x6E6E73, 1.0));
-                let how = sign_in(who, self.prefs.edge.sideways());
+                // Classic's page, as it was.
+                let how = if self.prefs.edge.sideways() { "Run claude in a terminal" } else { "Run claude in a terminal and sign in. The Claude app's own sign-in is separate." };
                 self.gfx.text(t, how, &fonts.small_center, rect(at(0.0), y(100.0), at(w_box), y(118.0)), brush);
             }
             return Vec::new();
@@ -230,16 +254,16 @@ impl App {
             self.gfx.text(t, label, &fonts.label_center, rect(at(x - col_w / 2.0), y(132.0), at(x + col_w / 2.0), y(146.0)), brush);
             let row = |top: f32| rect(at(x - col_w / 2.0 + 4.0), y(top), at(x + col_w / 2.0 - 4.0), y(top + 15.0));
             self.brush.SetColor(&rgb(0x98989F, 1.0));
-            let detail = message.map_or_else(|| window.map_or(String::new(), |(_, reset)| claude::resets_text(now, reset, offset)), str::to_string);
+            let detail = message.map_or_else(|| window.map_or(String::new(), |(_, reset)| claude::resets_text(now, reset, claude::local_offset(reset, None))), str::to_string);
             self.gfx.text(t, &detail, &fonts.small_center, row(146.0), brush);
             let (hue, words) = match pace.map(|p| p.1).filter(|_| message.is_none()) {
                 Some(claude::Pace::Plenty) => (0x30D158, "Plenty left".to_string()),
                 Some(claude::Pace::Steady) => (0x98989F, "On pace".to_string()),
                 Some(claude::Pace::Ahead(p)) => {
                     let reset = window.map_or(0, |w| w.1);
-                    (colour, format!("~{}% by {}", (p * 100.0).round() as u32, claude::clock_text(now, reset, offset)))
+                    (colour, format!("~{}% by {}", (p * 100.0).round() as u32, claude::clock_text(now, reset, claude::local_offset(reset, None))))
                 }
-                Some(claude::Pace::RunsOut(out)) => (0xFF453A, format!("Runs out ~{}", claude::clock_text(now, out, offset))),
+                Some(claude::Pace::RunsOut(out)) => (0xFF453A, format!("Runs out ~{}", claude::clock_text(now, out, claude::local_offset(out, None)))),
                 None => (0, String::new()),
             };
             self.brush.SetColor(&rgb(hue, 1.0));
@@ -257,17 +281,19 @@ impl App {
         let down = if side { head::PAD } else { 0.0 };
         let at = |x: f32| ox + x * s;
         let fonts = &self.gfx.fonts;
-        let (now, offset) = (SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64), claude::local_offset());
+        let now = when::unix_now();
         let set = |hex: u32, a: f32| {
             self.brush.SetColor(&rgb(hex, 1.0));
             self.brush.SetOpacity(a * alpha);
         };
         let mut top = down;
+        let mut hits = Vec::new();
         for (i, who) in self.ai_shown().into_iter().enumerate() {
             let y = |v: f32| (top + v) * s;
             let u = &self.shown(who);
+            let offer = self.ai_offer(who);
             let (name, colour, sign) = who.about();
-            let tall = ai_box(side, u.limits.len());
+            let tall = ai_box(side, if offer.is_some() { 1 } else { u.limits.len() });
             self.stagger(t, i);
             let r = rect(at(0.0), y(0.0), at(w_box), y(tall));
             set(0xFFFFFF, 0.06 + 0.03 * self.over(("ai", who), &r));
@@ -284,13 +310,27 @@ impl App {
             if !side {
                 self.gfx.text(t, &about, &fonts.time, rect(at(46.0), y(mid + 1.0), at(176.0), y(mid + 17.0)), brush);
             }
+            if let Some(offer) = offer {
+                let button = if side { rect(at(w_box - 72.0), y(7.0), at(w_box - 8.0), y(29.0)) } else { rect(at(w_box - 100.0), y(mid - 15.0), at(w_box - 14.0), y(mid + 15.0)) };
+                let end = w_box - if side { 8.0 } else { 108.0 };
+                if side {
+                    self.gfx.text(t, if matches!(connect::step(who), Some(Step::Browser(Some(_)))) { &offer.title } else { &offer.short }, &fonts.time, rect(at(14.0), y(34.0), at(end), y(52.0)), brush);
+                } else {
+                    self.gfx.text(t, &offer.note, &fonts.time, rect(at(180.0), y(mid), at(end), y(mid + 16.0)), brush);
+                    set(0xFFFFFF, 1.0);
+                    self.gfx.text(t, &offer.title, &fonts.pill, rect(at(180.0), y(mid - 17.0), at(end), y(mid)), brush);
+                }
+                hits.push(self.draw_offer(t, brush, button, who, offer.button, alpha));
+                top += tall + head::GAP;
+                continue;
+            }
             let message = u.message(who);
             // Beside each other their names need the room; at the side they're lines.
             let limits = if side { u.limits.clone() } else { fullest(u.limits.clone(), 2) };
             let known: Vec<_> = limits.iter().filter_map(|l| Some((&l.0, l.1?, l.2))).collect();
             if known.is_empty() {
                 let place = if side { rect(at(14.0), y(28.0), at(w_box - 8.0), y(46.0)) } else { rect(at(180.0), y(mid - 9.0), at(w_box - 16.0), y(mid + 9.0)) };
-                self.gfx.text(t, if u.state == claude::State::NoLogin { sign_in(who, side) } else { message.unwrap_or("No usage yet") }, &fonts.time, place, brush);
+                self.gfx.text(t, message.unwrap_or("No usage yet"), &fonts.time, place, brush);
                 top += tall + head::GAP;
                 continue;
             }
@@ -302,8 +342,8 @@ impl App {
                 // Only what's worth a warning takes the place of the time it starts over.
                 let (hue, words) = match (message, claude::pace(used, reset, len, now)) {
                     (Some(message), _) => (0x98989F, message.to_string()),
-                    (_, Some((_, claude::Pace::RunsOut(out)))) => (0xFF453A, format!("Runs out ~{}", claude::clock_text(now, out, offset))),
-                    _ if reset > 0 => (0x98989F, format!("Resets {}", claude::clock_text(now, reset, offset))),
+                    (_, Some((_, claude::Pace::RunsOut(out)))) => (0xFF453A, format!("Runs out ~{}", claude::clock_text(now, out, claude::local_offset(out, None)))),
+                    _ if reset > 0 => (0x98989F, format!("Resets {}", claude::clock_text(now, reset, claude::local_offset(reset, None)))),
                     _ => (0x98989F, String::new()),
                 };
                 if side {
@@ -333,7 +373,51 @@ impl App {
             }
             top += tall + head::GAP;
         }
-        Vec::new()
+        hits
+    }
+
+    unsafe fn draw_offer(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, r: D2D_RECT_F, who: Who, label: &str, alpha: f32) -> (D2D_RECT_F, Action) {
+        let action = Action::AiConnect(who);
+        let round = (r.bottom - r.top) / 2.0;
+        self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+        self.brush.SetOpacity((0.14 + 0.1 * self.hot(&action)) * alpha);
+        t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: round, radiusY: round }, brush);
+        self.brush.SetOpacity(alpha);
+        self.gfx.text(t, label, &self.gfx.fonts.ring_value, r, brush);
+        (r, action)
+    }
+
+    /// What there's to do before it can be asked; None: nothing. Classic has no such buttons.
+    pub(crate) fn ai_offer(&self, who: Who) -> Option<Offer> {
+        let step = connect::step(who);
+        let out = if who == Who::Claude { !self.claude_present || self.claude_usage.state == claude::State::NoLogin } else { self.ai.get(who).state == claude::State::NoLogin };
+        (self.fancy() && (out || step.is_some())).then(|| offer(who, ai::has_tool(who), step))
+    }
+
+    /// It got further, or it's done.
+    pub(crate) unsafe fn on_connect(&mut self, i: usize, done: bool) {
+        let Some(who) = ai::ALL.get(i).map(|a| a.0) else { return };
+        if let Some(Step::Browser(Some(code))) = connect::step(who) {
+            // GitHub's tool opens nothing by itself unless someone is at a terminal.
+            clip::copy_text(self.hwnd, &code);
+            apps::show("https://github.com/login/device");
+        }
+        if done {
+            if who == Who::Claude {
+                self.claude.again();
+                self.claude_usage = self.claude.get();
+                self.update_ai(); // its page is there now
+            } else {
+                self.ai.again(who);
+            }
+            let (name, colour, sign) = who.about();
+            self.show_note(sign, colour, format!("Signed in to {name}"), "Signed in");
+        }
+        self.prefs_changed();
+        if self.hovered {
+            self.set_expanded(true);
+        }
+        self.redraw();
     }
 
     /// Those switched on that there's something to say about, in the order they're listed.
@@ -363,7 +447,7 @@ impl App {
     /// How tall the page with all of them is.
     pub(crate) fn ai_h(&self) -> f32 {
         let side = self.prefs.edge.sideways();
-        self.ai_shown().into_iter().map(|w| ai_box(side, self.shown(w).limits.len()) + head::GAP).sum::<f32>() - head::GAP
+        self.ai_shown().into_iter().map(|w| ai_box(side, if self.ai_offer(w).is_some() { 1 } else { self.shown(w).limits.len() }) + head::GAP).sum::<f32>() - head::GAP
     }
 
     fn shown(&self, who: Who) -> Shown {
@@ -389,11 +473,11 @@ impl App {
 
     pub(crate) unsafe fn update_ai(&mut self) {
         let before = self.page_kind();
-        let on = self.prefs.ai.contains(&Who::Claude);
+        let on = self.prefs.ai_wanted().contains(&Who::Claude);
         self.claude.set_on(on);
         self.claude_present = on && claude::present();
         self.claude_focus &= on;
-        let who: &[Who] = if self.fancy() { &self.prefs.ai } else { &[] };
+        let who: &[Who] = if self.fancy() { self.prefs.ai_wanted() } else { &[] };
         self.ai.want(who, self.hwnd);
         self.after_shelf_change(before); // pages came or went
         self.update_stats_wanted();
@@ -404,7 +488,7 @@ impl App {
         for who in self.prefs.ai.clone().into_iter().filter(|w| *w != Who::Claude) {
             let (name, colour, sign) = who.about();
             for l in self.ai.get(who).limits.into_iter().filter(|l| l.used >= 0.9) {
-                if self.fullscreen {
+                if self.fullscreen || !self.prefs.has(Part::Limits) {
                     continue; // nobody would see it: next time
                 }
                 // The same one can be said to end a little sooner or later each time.
@@ -416,6 +500,7 @@ impl App {
                 }
             }
         }
+        self.prefs_changed(); // one may have to be set up first
         if self.hovered && matches!(self.page_kind(), Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity) {
             self.set_expanded(true); // there may be more or fewer of them
             self.redraw();

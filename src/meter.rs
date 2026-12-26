@@ -66,7 +66,9 @@ impl Meter {
             return;
         }
         self.last = Instant::now();
-        if !self.tried {
+        let parts = self.spectrum.read();
+        // Without hearing the sound itself: Windows' own meter, which takes 0.2 ms to ask.
+        if parts.is_none() && !self.tried {
             self.tried = true;
             // SAFETY: plain COM calls on the UI thread, which has COM set up (run()).
             self.info = unsafe {
@@ -76,7 +78,7 @@ impl Meter {
                     .ok()
             };
         }
-        let raw = self.info.as_ref().and_then(|m| unsafe { m.GetPeakValue().ok() }).unwrap_or(0.0);
+        let raw = parts.map(|p| p.1).or_else(|| unsafe { self.info.as_ref()?.GetPeakValue().ok() }).unwrap_or(0.0);
         if raw > 0.0005 {
             self.heard = Instant::now();
         }
@@ -84,9 +86,8 @@ impl Meter {
         self.levels.rotate_right(1);
         self.levels[0] = level;
         self.top = top;
-        let parts = self.spectrum.read();
         self.parts = parts.is_some();
-        for (bar, to) in self.bars.iter_mut().zip(parts.unwrap_or_default()) {
+        for (bar, to) in self.bars.iter_mut().zip(parts.unwrap_or_default().0) {
             *bar = drop_bar(*bar, to, dt.min(0.1));
         }
     }

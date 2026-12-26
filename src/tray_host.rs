@@ -14,6 +14,7 @@
 //! It runs on a thread of its own: a busy notch must never hold up another app's icon.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -23,6 +24,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::SHDefExtractIconW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -34,6 +36,9 @@ use crate::pics::{Pic, Pics};
 
 /// How often to check that we're still in front of the taskbar.
 const FRONT_MS: u32 = 1000;
+/// Said with the message that something changed: it's only about icons, which show in the tray's
+/// menu. Some apps change theirs every second.
+pub(crate) const ICONS: usize = 1;
 /// ... and while a taskbar that has just started doesn't have all of its own yet.
 const SOON_MS: u32 = 100;
 /// Our window's timers: stay in front; ask every app for its icon; look for the missing ones.
@@ -45,6 +50,12 @@ const SHARPEN: usize = 4;
 const SHARPEN_MS: u32 = 40;
 /// Time for the apps to answer before looking for the missing ones.
 const ANSWER_MS: u32 = 2500;
+/// Apps are asked once we've been in front of the taskbar this long. As the bar takes its place we
+/// step aside a few times (`aside`), and what an app says just then goes past us.
+const QUIET_MS: u64 = 500;
+/// So often it's waited for that, and so often they're asked again if it came to that after all.
+const WAITS: u8 = 6;
+const AGAIN: u8 = 2;
 /// As long as Windows itself waits for the taskbar.
 const PASS_ON_MS: u32 = 4000;
 
@@ -118,6 +129,13 @@ impl Note {
     }
 }
 
+/// An app's words for "add this icon" as "change it".
+fn as_change(add: &[u8]) -> Option<Vec<u8>> {
+    let mut change = add.to_vec();
+    change.get_mut(4..8)?.copy_from_slice(&MODIFY.to_le_bytes());
+    Some(change)
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct TrayIcon {
     hwnd: u32,
@@ -142,7 +160,7 @@ impl TrayIcon {
         if guid.is_some() { self.guid == guid } else { self.hwnd == hwnd && self.id == id }
     }
 
-    fn window(&self) -> HWND {
+    pub(crate) fn window(&self) -> HWND {
         HWND(self.hwnd as i32 as isize as *mut _)
     }
 }
@@ -220,8 +238,46 @@ struct Host {
     tell: (isize, u32),
 }
 
+/// How far we are with asking every app for its icon.
+#[derive(Clone, Copy, Default)]
+struct Asking {
+    waits: u8,
+    again: u8,
+    /// When they were asked, in Windows' ms; 0: they weren't, or all is said.
+    at: u64,
+}
+
+impl Asking {
+    /// Is it time to ask? `past`: when icons may last have gone past us.
+    fn ready(&mut self, now: u64, past: u64) -> bool {
+        let ready = now.saturating_sub(past) >= QUIET_MS || self.waits >= WAITS;
+        (self.waits, self.at) = if ready { (0, now) } else { (self.waits + 1, 0) };
+        ready
+    }
+
+    /// They've had time to answer. Did some of that go past us, and do we ask again?
+    fn missed(&mut self, past: u64) -> bool {
+        let at = std::mem::take(&mut self.at);
+        let missed = at != 0 && past >= at && self.again < AGAIN;
+        self.again = if missed { self.again + 1 } else { 0 };
+        missed
+    }
+}
+
+/// When icons may last have gone past us, to the taskbar itself.
+static PAST_US: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     static HOST: std::cell::RefCell<Option<Host>> = const { std::cell::RefCell::new(None) };
+    static ASKING: std::cell::Cell<Asking> = const { std::cell::Cell::new(Asking { waits: 0, again: 0, at: 0 }) };
+}
+
+/// Do something with how far the asking is.
+fn asking(f: impl FnOnce(&mut Asking) -> bool) -> bool {
+    let mut a = ASKING.get();
+    let said = f(&mut a);
+    ASKING.set(a);
+    said
 }
 
 pub(crate) struct TrayHost {
@@ -365,10 +421,12 @@ impl TrayHost {
         answer
     }
 
-    /// Pass a click on to the icon's app, which may open its window or menu.
-    pub(crate) unsafe fn click(&self, icon: &TrayIcon, right: bool, double: bool) {
+    /// Pass a click on to the icon's app, which may open its window or menu. `menu`: where it was
+    /// clicked. True if that loses the keyboard to Windows' tray.
+    pub(crate) unsafe fn click(&self, icon: &TrayIcon, right: bool, double: bool, menu: HWND, notch: HWND) -> bool {
         if icon.recorded || icon.callback == 0 {
-            return missing::click(icon.tip.clone(), right);
+            missing::click(icon, right, menu, notch);
+            return true;
         }
         let mut pid = 0;
         GetWindowThreadProcessId(icon.window(), Some(&mut pid));
@@ -378,6 +436,7 @@ impl TrayHost {
         for (a, b) in click_messages(icon.version, icon.id, right, double, (p.x, p.y)) {
             let _ = PostMessageW(Some(icon.window()), icon.callback, WPARAM(a as usize), LPARAM(b as i32 as isize));
         }
+        false
     }
 }
 
@@ -437,6 +496,7 @@ unsafe fn stay_in_front(hwnd: HWND) -> bool {
     let complete = be_like(hwnd, taskbar());
     if FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).is_ok_and(|first| first != hwnd) {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        PAST_US.store(GetTickCount64(), SeqCst);
     }
     complete
 }
@@ -476,16 +536,20 @@ unsafe fn add_missing() {
     if let Ok(mut icons) = icons.lock() {
         add_found(&mut icons, found);
     }
-    let _ = PostMessageW(Some(HWND(tell.0 as *mut _)), tell.1, WPARAM(0), LPARAM(0));
+    let _ = PostMessageW(Some(HWND(tell.0 as *mut _)), tell.1, WPARAM(ICONS), LPARAM(0));
 }
 
 unsafe fn pass_on(msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let mut answer = 0usize;
     if let Some(bar) = taskbar() {
-        // What opens may come to the front: the sender let "the taskbar" do that, which was us.
-        let mut pid = 0;
-        GetWindowThreadProcessId(bar, Some(&mut pid));
-        let _ = AllowSetForegroundWindow(pid);
+        // What opens may come to the front: the sender let "the taskbar" do that, which was us. Not
+        // for WM_COPYDATA, which opens nothing: only one program has that right at a time, and an
+        // app you've just clicked (`click`) asks where its icon is before it uses it for its menu.
+        if msg != WM_COPYDATA {
+            let mut pid = 0;
+            GetWindowThreadProcessId(bar, Some(&mut pid));
+            let _ = AllowSetForegroundWindow(pid);
+        }
         // Nobody waits for an answer. Not so for WM_COPYDATA, also if it's from this very thread, which
         // counts as no message at all: that's missing.rs asking where an icon is.
         if msg != WM_COPYDATA && !InSendMessage().as_bool() {
@@ -508,7 +572,13 @@ extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 } else {
                     None
                 };
-                let answer = pass_on(msg, wparam, lparam);
+                let mut answer = pass_on(msg, wparam, lparam);
+                // We ask apps to put their icons back, but the taskbar still has them and refuses.
+                // Told so, many don't go on to say how they want to be clicked.
+                if let Some(mut again) = note.as_ref().filter(|n| n.what == ADD && answer.0 == 0).and_then(|_| as_change(std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize))) {
+                    let data = COPYDATASTRUCT { lpData: again.as_mut_ptr().cast(), ..*data };
+                    answer = pass_on(msg, wparam, LPARAM(&data as *const _ as isize));
+                }
                 if let Some(note) = note {
                     HOST.with(|h| {
                         let Ok(host) = h.try_borrow() else { return };
@@ -528,7 +598,7 @@ extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                                 SetTimer(Some(hwnd), MISSING, ANSWER_MS, None);
                             }
                         }
-                        let _ = PostMessageW(Some(HWND(host.tell.0 as *mut _)), host.tell.1, WPARAM(0), LPARAM(0));
+                        let _ = PostMessageW(Some(HWND(host.tell.0 as *mut _)), host.tell.1, WPARAM(ICONS), LPARAM(0));
                     });
                 }
                 answer
@@ -537,6 +607,11 @@ extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 match wparam.0 {
                     ASK => {
                         check(hwnd);
+                        if !asking(|a| a.ready(GetTickCount64(), PAST_US.load(SeqCst))) {
+                            SetTimer(Some(hwnd), ASK, QUIET_MS as u32, None);
+                            return LRESULT(0);
+                        }
+                        let _ = KillTimer(Some(hwnd), ASK);
                         let created = taskbar_created();
                         let _ = SendNotifyMessageW(HWND_BROADCAST, created, WPARAM(0), LPARAM(0));
                         // Windows made only for messages aren't told by that.
@@ -548,13 +623,16 @@ extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     MISSING => {
                         let _ = KillTimer(Some(hwnd), MISSING);
                         add_missing();
+                        if asking(|a| a.missed(PAST_US.load(SeqCst))) {
+                            SetTimer(Some(hwnd), ASK, QUIET_MS as u32, None);
+                        }
                     }
                     SHARPEN => {
                         let _ = KillTimer(Some(hwnd), SHARPEN);
                         HOST.with(|h| {
                             let Ok(host) = h.try_borrow() else { return };
                             if let Some(host) = host.as_ref().filter(|h| h.sharpen()) {
-                                let _ = PostMessageW(Some(HWND(host.tell.0 as *mut _)), host.tell.1, WPARAM(0), LPARAM(0));
+                                let _ = PostMessageW(Some(HWND(host.tell.0 as *mut _)), host.tell.1, WPARAM(ICONS), LPARAM(0));
                             }
                         });
                     }

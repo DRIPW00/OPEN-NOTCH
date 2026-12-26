@@ -23,7 +23,7 @@ const COLS: usize = 5;
 const NAME_H: f32 = 26.0;
 const RADIUS: f32 = 16.0;
 /// Around it on its sheet, for the moment it's a little larger than itself.
-const ROOM: f32 = 12.0;
+const ROOM: f32 = 18.0;
 /// How far it ends up from the bar, or from the dock.
 const LOOSE: f32 = 6.0;
 const LOOSE_DOCK: f32 = 12.0;
@@ -109,6 +109,8 @@ pub(crate) struct Menu {
     glide: Glide,
     /// The window you were in, to go back to.
     front: HWND,
+    /// Windows' box of tray icons has had the keyboard since (missing.rs).
+    lent: bool,
     hover: Option<Act>,
     pointer: Option<(f32, f32)>,
     /// Something that closes your apps, clicked once.
@@ -389,22 +391,22 @@ impl App {
         if let Some(desk) = self.desk.as_ref().filter(|_| kind == Kind::Tray) {
             desk.tray.look(); // an app may have come since that never says so
         }
-        if let Some(desk) = self.desk.as_mut().filter(|_| kind == Kind::Notes) {
-            desk.seen = desk.seen.max(desk.notes.newest());
+        if kind == Kind::Notes {
+            self.notes_seen = self.notes_seen.max(self.notes.newest());
             self.refresh_bar();
         }
         let _ = self.draw_menu();
         glass::show_window(hwnd, SW_SHOWNA);
         keys::nudge();
         let _ = SetForegroundWindow(hwnd);
-        self.start_animation();
+        self.start_afresh();
     }
 
     unsafe fn new_menu(&self, kind: Kind, front: HWND, app: Option<(Button, Jump, jump::Found)>, (x0, x1, down): (f32, f32, f32)) -> Result<Menu> {
         let desk = self.desk.as_ref().ok_or(E_FAIL)?;
-        let mut notes = NotesView { seen: desk.seen, ..Default::default() };
+        let mut notes = NotesView { seen: self.notes_seen, ..Default::default() };
         if kind == Kind::Notes {
-            notes.change(desk.notes.list());
+            notes.change(self.notes.list());
         }
         let mut menu = Menu {
             kind,
@@ -416,6 +418,7 @@ impl App {
             from: (0.0, 0.0),
             glide: Glide::new(),
             front,
+            lent: false,
             hover: None,
             pointer: None,
             sure: Asked::default(),
@@ -515,9 +518,9 @@ impl App {
             menu.icons = desk.tray.icons();
             let _ = self.fit_menu(&mut menu);
         }
-        if let (Kind::Notes, Some(desk)) = (menu.kind, &mut self.desk) {
-            menu.notes.change(desk.notes.list());
-            desk.seen = desk.seen.max(desk.notes.newest());
+        if menu.kind == Kind::Notes {
+            menu.notes.change(self.notes.list());
+            self.notes_seen = self.notes_seen.max(self.notes.newest());
             let _ = self.fit_menu(&mut menu);
         }
         self.menu = Some(menu);
@@ -558,7 +561,7 @@ impl App {
         moving || going
     }
 
-    unsafe fn draw_menu(&mut self) -> Result<()> {
+    pub(crate) unsafe fn draw_menu(&mut self) -> Result<()> {
         let Some(mut menu) = self.menu.take() else { return Ok(()) };
         let drawn = self.paint_menu(&mut menu);
         self.menu = Some(menu);
@@ -585,6 +588,12 @@ impl App {
         let origin = (y(ROOM), if up { sheet.1 - gap - y(h) } else { gap });
         let mut spots = Vec::new();
         self.on_sheet(&menu.sheet, |t, brush| {
+            // Between it and what it's from: too faint to see, but the pointer and clicks go no
+            // further. The title bar of a maximised window is right there.
+            if menu.kind != Kind::Choose {
+                self.ink(0x000000, 1.0 / 255.0);
+                t.FillRectangle(&if up { rect(r.left, sheet.1 - r.top, r.right, sheet.1) } else { rect(r.left, 0.0, r.right, r.top) }, brush);
+            }
             self.draw_body(t, brush, &body, || {
                 if menu.kind == Kind::Choose {
                     // Start is right behind it, and glass doesn't blur windows of ours.
@@ -861,7 +870,7 @@ impl App {
             // Stays open for a double click; the app's own window or menu takes over from it.
             Act::Tray(i) => {
                 if let (Some(icon), Some(desk)) = (menu.icons.get(i), &self.desk) {
-                    desk.tray.click(icon, right, double);
+                    menu.lent |= desk.tray.click(icon, right, double, menu.sheet.hwnd, self.hwnd);
                 }
             }
             _ if right || double => {}
@@ -869,9 +878,7 @@ impl App {
                 let Some(app) = menu.notes.all.iter().flatten().find(|n| n.id == id).map(|n| n.app_id.clone()) else { return };
                 // Before it's gone from Windows' records.
                 let opened = self.banner.as_ref().is_some_and(|b| b.open(id));
-                if let Some(desk) = &self.desk {
-                    desk.notes.remove(vec![id]);
-                }
+                self.notes.remove(vec![id]);
                 self.close_menu(false);
                 if !opened {
                     apps::start(&app);
@@ -880,9 +887,7 @@ impl App {
             Act::NoteGone(_) | Act::NotesClear => {
                 // What you can see in the list: one that comes in this moment stays.
                 let ids = if let Act::NoteGone(id) = act { menu.notes.with(id) } else { menu.notes.all.iter().flatten().map(|n| n.id).collect() };
-                if let Some(desk) = &self.desk {
-                    desk.notes.remove(ids);
-                }
+                self.notes.remove(ids);
                 self.menu_changed();
             }
             Act::NoteMore(id) => {
@@ -958,7 +963,7 @@ extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             WM_MOUSEWHEEL => with_menu(hwnd, |app| app.menu_wheel((wparam.0 >> 16) as u16 as i16 as i32)),
             WM_KEYDOWN if VIRTUAL_KEY(wparam.0 as u16) == VK_ESCAPE => with_menu(hwnd, |app| app.close_menu(true)),
             // You clicked somewhere else.
-            WM_ACTIVATE if wparam.0 & 0xFFFF == 0 => with_menu(hwnd, |app| {
+            WM_ACTIVATE if wparam.0 & 0xFFFF == 0 && !missing::busy() => with_menu(hwnd, |app| {
                 let choose = app.menu.as_ref().is_some_and(|m| m.kind == Kind::Choose && !m.closing());
                 app.close_menu(false);
                 // Not in Start, which it belongs to: that goes as well.
@@ -979,9 +984,15 @@ impl Menu {
     }
 
     /// You've gone to another window, neither the menu nor the one it was opened over.
-    pub(crate) fn left_for(&self, now: HWND) -> bool {
-        !now.is_invalid() && now != self.sheet.hwnd && now != self.front
+    pub(crate) unsafe fn left_for(&self, now: HWND) -> bool {
+        left(now, self.sheet.hwnd, self.front, self.lent) && !missing::theirs(now)
     }
+}
+
+/// As it opens, the window from before may still be in front. Not once the keyboard has been
+/// elsewhere: then that window came back, as when you click the icon of the very app you're in.
+fn left(now: HWND, menu: HWND, before: HWND, lent: bool) -> bool {
+    !now.is_invalid() && now != menu && (lent || now != before)
 }
 
 #[cfg(test)]

@@ -1,11 +1,13 @@
 //! What OpenNotch keeps for you beside settings.ini: tasks, pinned copies, window layouts, screen
 //! time. Encrypted by Windows for your account, so another one on this PC can't read them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+
+use crate::settings;
 
 pub(crate) const TASKS: &str = "tasks.dat";
 pub(crate) const PINS: &str = "pins.dat";
@@ -36,7 +38,15 @@ fn turn(bytes: &[u8], seal: bool) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn read(name: &str) -> Option<Vec<u8>> {
-    turn(&std::fs::read(path(name)?).ok()?, false)
+    read_at(&path(name)?)
+}
+
+fn read_at(path: &Path) -> Option<Vec<u8>> {
+    let open = turn(&settings::read_file(path)?, false);
+    if open.is_none() {
+        settings::unread(path);
+    }
+    open
 }
 
 pub(crate) fn read_text(name: &str) -> String {
@@ -45,14 +55,21 @@ pub(crate) fn read_text(name: &str) -> String {
 
 /// Nothing to keep: no file either.
 pub(crate) fn write(name: &str, bytes: &[u8]) {
-    let Some(path) = path(name) else { return };
+    if let Some(path) = path(name) {
+        write_at(&path, bytes);
+    }
+}
+
+fn write_at(path: &Path, bytes: &[u8]) {
     if bytes.is_empty() {
-        let _ = std::fs::remove_file(&path);
+        if settings::put_aside(path) {
+            let _ = std::fs::remove_file(path);
+        }
         return;
     }
     if let (Some(folder), Some(sealed)) = (path.parent(), turn(bytes, true)) {
         let _ = std::fs::create_dir_all(folder);
-        let _ = crate::settings::replace_file(&path, sealed);
+        let _ = settings::replace_file(path, sealed);
     }
 }
 

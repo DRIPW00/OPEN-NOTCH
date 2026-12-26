@@ -14,6 +14,8 @@ const STRIP_BOTTOM: f32 = 44.0;
 const RING_R: f32 = 24.0;
 const RING_W: f32 = 5.0;
 const BUTTON_R: f32 = 19.0;
+/// One of the other drives on System: its letter and what's free, and how full it is below.
+const DRIVE_H: f32 = 30.0;
 /// Extra height on Controls for the new look's quick toggles.
 pub(crate) const QUICK_ROWS: f32 = 54.0;
 /// Entrance (look.rs): things this far apart down the strip come in one after the other.
@@ -27,14 +29,18 @@ pub(crate) fn strip_height(page: Page) -> f32 {
         Page::Controls => 592.0,
         Page::Shelf => 590.0,
         Page::Network => 322.0,
-        Page::System | Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity | Page::Clipboard | Page::Timer | Page::Todo => 470.0,
+        Page::System | Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity | Page::Clipboard | Page::Timer | Page::Todo | Page::Notes => 470.0,
     }
 }
 
 impl App {
     /// A page's column on the strip in the current look.
     pub(crate) fn strip_h(&self, page: Page) -> f32 {
-        strip_height(page) + if page == Page::Controls && self.fancy() { QUICK_ROWS } else { 0.0 }
+        strip_height(page) + match page {
+            Page::Controls if self.fancy() => QUICK_ROWS,
+            Page::System if !self.drives().is_empty() => self.drives().len() as f32 * DRIVE_H + 6.0,
+            _ => 0.0,
+        }
     }
 
     /// Curve where the notch meets its edge: bigger on a side edge, so the strip flows out of it.
@@ -51,7 +57,7 @@ impl App {
                 Page::Controls => self.picker.is_none() && !self.mixer,
                 Page::Music => self.lyric_lines().is_none(), // lyrics need the wider side card
                 Page::Network => self.net_list.is_none(),
-                Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity | Page::Clipboard | Page::Timer | Page::Todo => false,
+                Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity | Page::Clipboard | Page::Timer | Page::Todo | Page::Notes => false,
                 _ => true,
             }
     }
@@ -64,7 +70,7 @@ impl App {
             Page::Controls => self.strip_controls(t, brush, alpha),
             Page::Shelf => self.strip_shelf(t, brush, alpha),
             Page::Network => self.strip_network(t, brush, alpha),
-            Page::System | Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity | Page::Clipboard | Page::Timer | Page::Todo => self.strip_system(t, brush, alpha),
+            Page::System | Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity | Page::Clipboard | Page::Timer | Page::Todo | Page::Notes => self.strip_system(t, brush, alpha),
         }
     }
 
@@ -322,7 +328,7 @@ impl App {
         self.strip_text(t, brush, &input, &self.gfx.fonts.caption, 516.0, 529.0);
         if self.fancy() {
             // The quick toggles, two by two (the app list opens in the side card).
-            for (i, (action, icon, _, on)) in self.quick_items().into_iter().enumerate() {
+            for (i, (action, icon, _, on)) in self.quick_items().into_iter().take(4).enumerate() {
                 self.stagger(t, 9 + i / 2);
                 let (x, y) = (cx + if i % 2 == 0 { -17.0 } else { 17.0 } * s, (551.0 + (i / 2) as f32 * 31.0) * s);
                 let r = 13.5 * s * self.give(&action);
@@ -458,11 +464,12 @@ impl App {
         let ram = (sys.ram_total > 0).then(|| sys.ram_used as f32 / sys.ram_total as f32);
         let ssd = (sys.disk_total > 0).then(|| 1.0 - sys.disk_free as f32 / sys.disk_total as f32);
         let gb = |bytes: u64| bytes as f64 / 1024f64.powi(3);
+        let label = self.drive_label();
         let rings = [
             ("CPU", CPU_PINK, sys.cpu, sys.cpu_name.clone()),
             ("RAM", RAM_LIME, ram, if sys.ram_total > 0 { format!("{:.1} / {:.0} GB", gb(sys.ram_used), gb(sys.ram_total)) } else { String::new() }),
             ("GPU", GPU_PURPLE, sys.gpu, sys.gpu_name.clone()),
-            ("SSD", SSD_CYAN, ssd, if sys.disk_total > 0 { format!("{:.0} GB free", gb(sys.disk_free)) } else { String::new() }),
+            (label.as_str(), SSD_CYAN, ssd, if sys.disk_total > 0 { format!("{:.0} GB free", gb(sys.disk_free)) } else { String::new() }),
         ];
         for (i, (label, colour, value, detail)) in rings.into_iter().enumerate() {
             let cy = 52.0 + i as f32 * 100.0;
@@ -470,6 +477,22 @@ impl App {
             self.strip_ring(t, brush, cy, value, colour, Err(label), &under, alpha);
             self.brush.SetColor(&rgb(0x98989F, 1.0));
             self.strip_text(t, brush, &detail, &self.gfx.fonts.caption, cy + RING_R + 25.0, cy + RING_R + 38.0);
+        }
+        let (s, cx, half) = (self.dpi_scale, self.px_w as f32 / 2.0, STRIP_W / 2.0 - 12.0);
+        for (i, d) in self.drives().iter().enumerate() {
+            let top = 352.0 + RING_R + 48.0 + i as f32 * DRIVE_H;
+            self.stagger(t, 7 + i);
+            let line = rect(cx - half * s, top * s, cx + half * s, (top + 14.0) * s);
+            let bar = |to: f32| t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(cx - half * s, (top + 17.0) * s, cx + (to * 2.0 - 1.0) * half * s, (top + 21.0) * s), radiusX: 2.0 * s, radiusY: 2.0 * s }, brush);
+            self.brush.SetOpacity(alpha);
+            self.brush.SetColor(&rgb(SSD_CYAN, 1.0));
+            self.gfx.text(t, &format!("{}:", d.letter), &self.gfx.fonts.time, line, brush);
+            self.brush.SetColor(&rgb(0x98989F, 1.0));
+            self.gfx.text(t, &stats::room(d.free), &self.gfx.fonts.time_right, line, brush);
+            self.brush.SetColor(&rgb(0x2C2C2E, 1.0));
+            bar(1.0);
+            self.brush.SetColor(&rgb(SSD_CYAN, 1.0));
+            bar(self.fx_val(look::fx_id(("drive", d.letter)), d.used(), 0.0).clamp(0.04, 1.0));
         }
         Vec::new()
     }

@@ -37,9 +37,17 @@ fn icon(page: Page) -> Icon {
         Page::Clipboard => Icon::Clip,
         Page::Timer => Icon::Clock,
         Page::Todo => Icon::Todo,
+        Page::Notes => Icon::Bell,
     }
 }
 
+
+/// How wide a tab without its name is, with `n` of them, the widest `name` and so many buttons at the
+/// other end of a row this `wide`.
+fn tab_w(n: usize, name: f32, others: usize, wide: f32) -> f32 {
+    let room = wide - 2.0 * IN - others as f32 * (TAB + 2.0) - TAB - name - 8.0;
+    (room / n.saturating_sub(1).max(1) as f32 - 2.0).clamp(18.0, TAB)
+}
 
 /// A closed pill's art or its ring at the other end: how far from the pill's end, and how large,
 /// to go round the same centre as the end does. `depth`: the pill's own.
@@ -68,9 +76,10 @@ impl App {
             Page::Controls if self.picker.is_some() => (14.0, 88.0 + list(self.device_list_height())),
             Page::Controls => (14.0, 100.0 + self.quick_h()),
             Page::Network => (14.0, 56.0 + list(self.net_list_height())),
-            Page::System => (8.0, 108.0 + self.usage_h()),
+            Page::System => (8.0, 108.0 + self.drives_h() + self.usage_h()),
             Page::Timer => (18.0, 77.0),
             Page::Todo => (0.0, self.todo_h()),
+            Page::Notes => (0.0, self.notes_h()),
             Page::Shelf => (12.0, 102.0),
             Page::Claude if self.ai_together() => (0.0, self.ai_h()),
             Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity => (8.0, 168.0),
@@ -114,10 +123,13 @@ impl App {
         // How much each is the one showing, and so how wide.
         let near: Vec<f32> = (0..pages.len()).map(|i| (1.0 - pages::ring_offset(i, self.page_pos.value, pages.len()).abs()).clamp(0.0, 1.0)).collect();
         let names: Vec<f32> = pages.iter().map(|p| self.gfx.measure(self.word(*p), font) / s + 5.0).collect();
+        // With many tabs they stand closer: the buttons at the other end keep their room.
+        let others = 1 + !self.gear_in_bar() as usize + self.privacy_colours().len();
+        let tab = tab_w(pages.len(), names.iter().fold(0.0, |a, b| b.max(a)), others, w);
         let mut x = IN;
         let mut places = Vec::with_capacity(pages.len());
         for (near, name) in near.iter().zip(&names) {
-            let wide = TAB + (name + 6.0) * near;
+            let wide = tab + (name + 6.0 + TAB - tab) * near;
             places.push((x, wide));
             x += wide + 2.0;
         }
@@ -134,10 +146,16 @@ impl App {
             let hot = self.hot(&action);
             set(0xFFFFFF, 0.08 * hot * (1.0 - near));
             t.FillRoundedRectangle(&round(at(x), at(x + wide)), brush);
-            let cx = at(x + TAB / 2.0 + 1.5 * near);
+            let cx = at(x + (tab + (TAB - tab) * near) / 2.0 + 1.5 * near);
             let outer = self.push_scale(t, self.give(&action), cx, mid);
             set(0xFFFFFF, 0.55 + 0.45 * near.max(hot));
             self.gfx.icon(t, icon(*page), cx, mid, 15.0 * s, brush);
+            // Something came since you last looked.
+            let news = if *page == Page::Notes { self.fx_val(kept("news"), if self.news() { 1.0 } else { 0.0 }, 0.0) } else { 0.0 };
+            if news > 0.01 {
+                set(DAY_RED, news.min(1.0));
+                t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx + 6.5 * s, Y: mid - 6.5 * s }, radiusX: 3.2 * news * s, radiusY: 3.2 * news * s }, brush);
+            }
             t.SetTransform(&outer);
             if near > 0.3 {
                 set(0xFFFFFF, (near - 0.3) / 0.7);

@@ -1,5 +1,62 @@
 # Changelog
 
+## R2.0
+
+### New
+- **Game mode** (Settings > General, on until you switch it off). While a game or video is full screen, OpenNotch pauses: nothing is drawn, and nothing is looked up, listened to or checked in the background. Your timer and screen time go on, and notifications wait in the list. It wakes when you call it (the Windows key, your shortcuts, the volume keys over a video) and pauses again after. In games there's still no keyboard hook: Windows + Alt + Space comes from Windows itself. With Redesigned desktop on, the Windows key opens OpenNotch's Start in games too.
+- **The cover's colours everywhere** (new look; Settings > Appearance > Music colours). While a song with a cover is loaded, the notch, top bar, dock, Start, menus and Settings take on its two main colours. They fade from song to song, and back to normal without music.
+- **Everything can be switched off by itself** (new look). Settings has three new tabs: **Pop-ups** (notifications, volume, new song, brightness, Caps Lock, charger and battery, sound devices, downloads, AI limits), **On the notch** (waveform, camera and microphone dots, timer, Claude's limits, calendar, facts) and **Controls** (each of its twelve buttons). The **top bar**, the **dock**, and **Start and search** each have a switch of their own too: without the dock Windows' taskbar is back, and without Start the Windows key opens Windows' own.
+- **Transparency** for Acrylic (Settings > Appearance): a slider from solid to almost clear.
+- **Windows' transparency effects** can be switched in Settings > Appearance: for Windows' own Start, taskbar and menus. Acrylic works with or without them.
+- **Soft shadows** under the open notch, menus, Start and Settings.
+- **A tab for your notifications** (new look): what's waiting, an app's together, to open or take away one by one or all at once. A red dot on it says that something new came. It works without the redesigned desktop's bell too; Settings > Pages switches it off.
+- **AI tools are set up with one click** (new look). No terminal any more: on their page and in Settings > AI, Claude, Codex, Copilot and Antigravity each have a button. OpenNotch has Windows install the maker's own tool if it's missing and opens the maker's page in your browser, where you sign in; the rest goes by itself. GitHub's code is shown in the notch and copied for you.
+- **All your drives** on the System page (new look): each other disk, partition and USB drive with its name, how full it is and what's free. They're there by themselves if you have more than one; Settings > Extras > All drives switches them off.
+- **A Start button in the dock**, left of the apps (Settings > Dock and Start, off until you switch it on).
+
+### Changed
+- **Notifications no longer sit at the bottom of the open notch.** A new one shows for a few seconds in the closed notch; point at it to read and open it before it goes. While the notch is open it goes to its own tab. Only a call or a reminder still shows on every tab, as it can't wait.
+- **Windows 11 only.** OpenNotch isn't made for Windows 10 any more. Setup says so there and installs nothing; a copy that's installed can still be removed as before.
+- **Acrylic is made by Windows itself now**, and takes a fraction of what it did: about 10 MB in memory for all of OpenNotch where it was 40, and a quarter of the processor time. What's behind moves in it as it moves there, and the open notch's lower corners are clean. Where Windows can't make it, it's black.
+- **Screen time counts every open app**, not only the one in front: whatever has a window, also a minimised one. Apps that only sit in the tray don't count. The day's total is the time you were at the PC, not all of them added up.
+- **Screen time counts only while you're there.** Time ends the moment you lock the PC or it goes to sleep. After two minutes without the mouse or keyboard you count as away, and those two minutes come off again; films, music and calls still count while they play. A day ends at midnight, also in the middle of something.
+- **The cover's colours blend without stripes**, and without the dull grey there was between two strong ones.
+- **Notifications are quiet.** One comes up as a single line inside the notch, no larger than it is anyway: the app, who it's from, and as much of the message as fits. Rest the pointer on it for all of it, its buttons and the box to answer in. Calls still show their buttons at once. Settings > Pop-ups > How they come has the large ones back (Pop out).
+- **Timer**: a wheel each for hours, minutes and seconds. Scroll one, or click it and type; two digits go on to the next. Up to 23:59:59.
+- **Less than half the work with a song playing**, and a quarter less at rest. On the closed notch only the waveform is drawn while nothing else changes, and its bars are more exact than before; an open page that shows nothing of the song isn't drawn again and again; and a look that finds nothing new draws nothing.
+- The waveform moves evenly: every frame is as long as the next.
+
+### Removed
+- **Liquid glass and Mica.** Materials are Black and Acrylic; if you had one of those, it's Acrylic now.
+- **The accents Windows and Pages.** Colours come from the music; switch Music colours off for the pages' own.
+
+### Fixed
+- **Antigravity, Codex and Copilot still said they weren't signed in** long after you had signed in: they were only asked again after up to half an hour. It's noticed within 10 seconds now while their page is open. A tool that was installed while OpenNotch was running is found too.
+- **The AI page said "Loading…" for a quarter of an hour** if a service had been asked too often just before. It says so now, and that it tries again by itself.
+- **A click on a notification you'd read for a while went nowhere.** Discord and many other apps only hear of a click for the first 6 seconds. Now they do for as long as the pointer rests on the notification (up to a minute), so it leads to the right chat or server. If the app can't be told any more, it's opened at least, also when it has taken its notification back. Older WhatsApp notifications in the bell's list now tell WhatsApp which chat to open.
+- **Windows' volume pop-up still came up for the buttons on earphones and speakers** (Windows 11 22H2 and newer). Only the notch's slider shows now, as with the volume keys; the same goes for the brightness. Windows' own pop-up for anything the notch doesn't show, like airplane mode, still appears.
+- **Settings opened or closed at once, without its animation.** With Acrylic its dark background was gone as soon as it began to close. If it was open behind another window, it jumped to the front; now it opens like any other time. And opened again while it's still closing, it turns round instead of starting over. So does Start, also when it becomes a search on the way.
+- **A top bar that hides** went again after a moment with the pointer still on it, unless that was on a button, and never came out in the top right corner over a maximised window. It opens and closes as the notch does now: it comes out all along the top edge once the pointer has rested there for the Hover delay, stays while the pointer is anywhere on it, and goes half a second after. Until it's out, the window under it keeps its buttons, up to the edge. The same goes for a dock that hides.
+- In the top bar, the outermost corner belongs to the button there: a pointer thrown into it can click.
+- **Right-clicking tray icons.** With some apps nothing happened, other ones each time OpenNotch started: they announced their icon just as it wasn't listening. They're asked at a quiet moment now, and again if one was missed. Claude's and Discord's menus often didn't open either: OpenNotch took back the right to come to the front it had just given them. Menus that opened at the bottom of the screen (Windows Security) open under the pointer, and with NVIDIA's open Windows' box of hidden icons no longer shows.
+- **Settings > Pages**: a click anywhere on a page's row switches it on or off. Only the small switch did, and a click on the name did nothing.
+- **Tasks, pinned copies, layouts, screen time and settings can't be lost to a file that's busy.** If another program held one just as OpenNotch started, it counted as empty and was written over. OpenNotch waits a moment now, and what it still can't read is kept beside it as a .bak file.
+- **Notifications go by their own switch.** With Volume off none showed at all, neither the notch's nor Windows'.
+- **Times in tasks**: "at 5:30" is the next half past five, as "at 5" always was, and "tonight at 8:30" is in the evening. "Tomorrow morning at 7", "day after tomorrow", "12/03 9am" (in the order Windows writes dates) and a year ("12 march 2028") are understood. "March 5 miles" and "gym every monday" no longer get a wrong time; repeating reminders don't exist yet.
+- **The time in Vancouver, Calgary and Winnipeg** was an hour behind since they stopped changing their clocks in autumn 2026.
+- When an AI limit starts over was an hour off if the clocks change before that, and its warning could come again for the same limit.
+- Giving a file in Downloads another name no longer says "Downloaded".
+- "cal" in Start's search is a small calorie: 1 cal is 4.184 J. "kcal" and "calories" are as before.
+- **Some tray icons needed a second click.** For apps that only Windows knows how to click, Windows' own box of hidden icons came up at the bottom of the screen and slid away again, and a click while it was still there only closed it. It's used out of sight now, a double click arrives as two clicks, and the keyboard goes back to where it was if the app opens nothing.
+- Between the top bar and an open menu the pointer reached the window below, and lit up or clicked its title bar.
+- **Hiding AI usage under Settings > Pages** left Claude's limits on the closed notch, and it went on asking for them. The AI tab asked you to sign in to tools you had switched off.
+- **NVIDIA's overlay** took parts of OpenNotch for games that start, over and over, while Acrylic was on. Acrylic no longer brings a graphics driver along, so there's nothing for it to find.
+- Windows' screenshot tool (Windows+Shift+S) always lies over the notch, bar and dock, whichever version Windows has.
+- **Switching the look flickered**: the notch, bar, dock and Settings went half see-through, each at a time of its own, until the new material was there. What you had now stays until the new one is ready everywhere, and dissolves into it.
+- With Acrylic the top bar's pieces were near black beside a grey notch and dock. All are of the same now.
+- The marker under the dock's active app could stay in a colour between two accents.
+- **Acrylic** had a light line along their curves over bright wallpapers and windows.
+
 ## R1.08
 
 ### New

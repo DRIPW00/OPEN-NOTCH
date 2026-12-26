@@ -5,7 +5,7 @@
 //! that run as administrator: those we can't close or minimise.
 
 use super::*;
-use dock::{Button, Dock, MORE};
+use dock::{Button, Dock, MORE, START};
 use sheet::{Hiding, Sheet, Tone};
 use spring::SpringConfig;
 use windows::Win32::Graphics::Dwm::*;
@@ -206,13 +206,27 @@ impl DockView {
         self.dock.look();
     }
 
+    /// Come out or go, with the pointer at `p` (desk.rs, `poll_edges`). True if it starts to move.
+    pub(crate) fn point(&mut self, p: POINT, drags: bool, menu: bool, delay: Duration, now: Instant, s: f32) -> bool {
+        if !self.hides {
+            return false;
+        }
+        let (bar, hidden) = (self.bar, self.hiding.hidden());
+        let ends = [&self.ends[0], &self.ends[1]].map(|e| e.target as i32);
+        let from = if hidden { bar.bottom - desk::EDGE } else { bar.top - (6.0 * s) as i32 };
+        let there = (from..bar.bottom).contains(&p.y) && (ends[0]..ends[1]).contains(&p.x) && !(hidden && drags);
+        // A starting app hops where it can be seen.
+        let used = self.hover.is_some() || self.left.is_some() || menu || self.alone || self.tiles.iter().any(|t| t.hop.is_some());
+        self.hiding.point(there, used || !hidden && drags, delay, now)
+    }
+
     /// Is what's in front now Windows' menu for one of our icons? `Some(true)`: it's the taskbar
-    /// itself, as when that menu closes. It can't be seen, so nobody means to type there.
-    pub(crate) unsafe fn in_menu(&mut self, front: HWND) -> Option<bool> {
+    /// itself, as when that menu closes. If it's `unseen`, nobody means to type there.
+    pub(crate) unsafe fn in_menu(&mut self, front: HWND, unseen: bool) -> Option<bool> {
         let mut class = [0u16; 40];
         let n = GetClassNameW(front, &mut class).max(0) as usize;
         let menu = String::from_utf16_lossy(&class[..n]) == "Windows.UI.Core.CoreWindow";
-        let (now, back) = follow_menu(self.menu, menu, dock::taskbar() == Some(front));
+        let (now, back) = follow_menu(self.menu, menu, unseen && missing::theirs(front));
         if back && self.menu.1 {
             self.dock.tidy();
         }
@@ -253,8 +267,12 @@ impl App {
     /// The taskbar changed: bring the dock up to date.
     pub(crate) unsafe fn dock_changed(&mut self) {
         let s = self.dpi_scale;
+        let start = self.prefs.dock_start && self.prefs.has(Part::Start);
         let Some(d) = self.desk.as_mut().map(|d| &mut d.dock) else { return };
-        let Ok(now) = d.dock.now.lock().map(|n| n.clone()) else { return };
+        let Ok(mut now) = d.dock.now.lock().map(|n| n.clone()) else { return };
+        if start {
+            now.buttons = dock::with_start(now.buttons);
+        }
         let fresh = d.tiles.is_empty();
         d.bar = now.rect;
         let ends = now.buttons.iter().map(|b| (b.rect.left, b.rect.right)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
@@ -322,7 +340,7 @@ impl App {
         let _ = self.draw_strip();
         let _ = self.draw_dock();
         self.start_changed(); // it says whether an app is in the dock
-        if !self.covered_whole() {
+        if !self.covered_whole() && self.prefs.has(Part::Dock) {
             if let Some(desk) = &self.desk {
                 for part in [&desk.dock.strip, &desk.dock.sheet] {
                     glass::show_window(part.hwnd, SW_SHOWNOACTIVATE);
@@ -345,13 +363,7 @@ impl App {
         } else {
             d.strip.rest();
         }
-        let menu = self.menu.as_ref().is_some_and(|m| m.kind == menu::Kind::App);
         let Some(d) = self.desk.as_mut().map(|d| &mut d.dock) else { return false };
-        // A starting app hops where it can be seen.
-        let used = d.hover.is_some() || d.left.is_some() || menu || d.tiles.iter().any(|t| t.hop.is_some());
-        if self.over_full.is_none() && self.quitting.is_none() {
-            d.hiding.follow(used || !d.hides || d.alone);
-        }
         let hiding = d.hiding.step(dt);
         if !d.moving() && !hiding {
             d.sheet.rest();
@@ -420,17 +432,18 @@ impl App {
         // Hidden, the whole of it is lower, out of the screen.
         let off = (d.hiding.away() * (deep + 4.0 * s)).round();
         self.on_sheet(&d.sheet, |t, brush| {
-            if d.hiding.hidden() {
-                // What the pointer finds at the edge: too faint to see.
-                self.ink(0x000000, 1.0 / 255.0);
-                t.FillRectangle(&rect(0.0, h - off - 2.0, d.sheet.size.0 as f32, h - off), brush);
-            }
             self.draw_island(t, brush, (x0, x1), deep, (true, true), Some(h));
+            let face = |b: &Button, (cx, cy): (f32, f32), size: f32, alpha: f32| match b.id.as_str() {
+                START => self.draw_start_icon(t, brush, (cx, cy), size, alpha),
+                MORE => {
+                    self.ink(0xFFFFFF, 0.9 * alpha);
+                    self.gfx.icon(t, Icon::Apps, cx, cy, size * 0.62, brush);
+                }
+                _ => self.draw_pic(t, brush, b.pic.as_deref(), &b.name, rect(cx - size / 2.0, cy - size / 2.0, cx + size / 2.0, cy + size / 2.0), alpha),
+            };
             for tile in &d.going {
                 let k = (tile.grow.value / 100.0).clamp(0.0, 1.0);
-                let half = icon * k / 2.0;
-                let (cx, cy) = (tile.x.value - ox, h - deep / 2.0 - (2.0 + RISE * tile.lift.value / 100.0) * s);
-                self.draw_pic(t, brush, tile.button.pic.as_deref(), &tile.button.name, rect(cx - half, cy - half, cx + half, cy + half), k);
+                face(&tile.button, (tile.x.value - ox, h - deep / 2.0 - (2.0 + RISE * tile.lift.value / 100.0) * s), icon * k, k);
             }
             for (i, tile) in d.tiles.iter().enumerate() {
                 let up = (tile.lift.value / 100.0).clamp(-0.2, 1.3);
@@ -441,12 +454,7 @@ impl App {
                 let cx = tile.x.value - ox;
                 let cy = h - deep / 2.0 - 2.0 * s - (RISE * up + jump) * s;
                 let r = rect(cx - size / 2.0, cy - size / 2.0, cx + size / 2.0, cy + size / 2.0);
-                if tile.button.id == MORE {
-                    self.ink(0xFFFFFF, 0.9);
-                    self.gfx.icon(t, Icon::Apps, cx, cy, size * 0.62, brush);
-                } else {
-                    self.draw_pic(t, brush, tile.button.pic.as_deref(), &tile.button.name, r, grow.min(1.0));
-                }
+                face(&tile.button, (cx, cy), size, grow.min(1.0));
                 if tile.button.badge {
                     let at = Vector2 { X: r.right - 1.0 * s, Y: r.top + 2.0 * s };
                     for (color, radius) in [(0x000000, 5.6), (DAY_RED, 4.1)] {
@@ -483,6 +491,18 @@ impl App {
             let _ = DwmUpdateThumbnailProperties(thumb, &how);
         }
         Ok(())
+    }
+
+    /// Four squares, as large as an app's icon looks. Sharp at rest.
+    unsafe fn draw_start_icon(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, (cx, cy): (f32, f32), size: f32, alpha: f32) {
+        let whole = |v: f32| if (size - size.round()).abs() < 0.01 { v.round() } else { v };
+        let (cx, cy, gap, side) = (whole(cx), whole(cy), whole(size * 0.037), whole(size * 0.335));
+        self.ink(0xFFFFFF, 0.95 * alpha);
+        for x in [cx - gap - side, cx + gap] {
+            for y in [cy - gap - side, cy + gap] {
+                sheet::round_box(t, brush, rect(x, y, x + side, y + side), size * 0.07);
+            }
+        }
     }
 
     /// What pops up: it grows out of the icon it's for.
@@ -577,11 +597,12 @@ impl App {
     /// Show what's to be shown over that icon.
     unsafe fn pop_up(&mut self, i: usize) {
         let s = self.dpi_scale;
+        let live = self.prefs.has(Part::Previews);
         let Some(desk) = &mut self.desk else { return };
         let d = &mut desk.dock;
         let Some(tile) = d.tiles.get(i) else { return };
         let (id, name) = (tile.button.id.clone(), if tile.button.id == MORE { "More apps" } else { &tile.button.name }.to_string());
-        let windows: Vec<(isize, String)> = tile.button.windows.iter().filter(|w| IsWindow(Some(HWND(w.0 as *mut _))).as_bool()).take(MOST).cloned().collect();
+        let windows: Vec<(isize, String)> = tile.button.windows.iter().filter(|w| live && IsWindow(Some(HWND(w.0 as *mut _))).as_bool()).take(MOST).cloned().collect();
         let middle = tile.x.target;
         if d.pop.id != id || d.pop.windows != windows || d.pop.on.target == 0.0 {
             d.pop.no_thumbs();
@@ -618,8 +639,7 @@ impl App {
         let Some(d) = self.desk.as_mut().map(|d| &mut d.dock) else { return };
         d.left = None;
         if d.hiding.hidden() {
-            d.hiding.at_edge(true);
-            return self.start_animation();
+            return; // on its way out
         }
         // What popped up is over the icons, so it's asked first.
         let spot = d.spots.iter().rev().filter(|(_, s)| *s == Spot::Pop).chain(d.spots.iter()).filter(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
@@ -702,6 +722,13 @@ impl App {
             Some(Spot::Tile(i)) => {
                 let Some(tile) = d.tiles.get_mut(i) else { return };
                 let b = &tile.button;
+                if b.id == START {
+                    d.pop.on.set_target(0.0, spring::VANISH);
+                    if button == WM_LBUTTONUP {
+                        self.toggle_start(false);
+                    }
+                    return self.start_animation();
+                }
                 let front = GetAncestor(GetForegroundWindow(), GA_ROOTOWNER).0 as isize;
                 let button = if button == WM_LBUTTONUP && shift { WM_MBUTTONUP } else { button };
                 if button == WM_MBUTTONUP && b.id != MORE {
@@ -798,7 +825,6 @@ extern "system" fn dock_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 window::with_app(|app| {
                     if let Some(d) = app.desk.as_mut().map(|d| &mut d.dock) {
                         d.left = Some(0.0);
-                        d.hiding.at_edge(false);
                     }
                     app.start_animation();
                 });

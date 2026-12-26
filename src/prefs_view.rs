@@ -6,7 +6,7 @@
 
 use super::*;
 use ai::Who;
-use settings::BAR_ITEMS;
+use settings::{Place, BAR_ITEMS, CLEAR_MAX, PARTS};
 use sheet::{Body, Glide, Pour, Sheet};
 use spring::MOVE;
 use std::collections::HashMap;
@@ -19,9 +19,13 @@ const RADIUS: f32 = 24.0;
 const TOP: f32 = 64.0;
 const ROW: f32 = 46.0;
 const GAP: f32 = 6.0;
+/// The pages' rows are a little lower: all of them have to be there, to be dragged about.
+const PAGE_ROW: f32 = 43.0;
+const PAGE_GAP: f32 = 5.0;
 const CONTROL_W: f32 = 230.0;
 const CONTROL_H: f32 = 28.0;
-const TAB_H: f32 = 38.0;
+const TAB_H: f32 = 33.0;
+const TAB_GAP: f32 = 3.0;
 /// Around it, for the moment it's a little larger than itself.
 const MARGIN: f32 = 20.0;
 
@@ -31,6 +35,9 @@ enum Tab {
     Looks,
     Motion,
     Music,
+    PopUps,
+    Notch,
+    Controls,
     Pages,
     Bar,
     Dock,
@@ -40,14 +47,17 @@ enum Tab {
     About,
 }
 
-const TABS: [(Tab, &str, Icon); 11] = [
+const TABS: [(Tab, &str, Icon); 14] = [
     (Tab::General, "General", Icon::Gear),
     (Tab::Looks, "Appearance", Icon::Palette),
     (Tab::Motion, "Opening", Icon::Bolt),
     (Tab::Music, "Music", Icon::Note),
+    (Tab::PopUps, "Pop-ups", Icon::Bell),
+    (Tab::Notch, "On the notch", Icon::Clock),
+    (Tab::Controls, "Controls", Icon::Mixer),
     (Tab::Pages, "Pages", Icon::Clip),
     (Tab::Bar, "Top bar", Icon::ChevronDown),
-    (Tab::Dock, "Dock", Icon::Apps),
+    (Tab::Dock, "Dock and Start", Icon::Apps),
     (Tab::Ai, "AI", Icon::Star),
     (Tab::Extras, "Extras", Icon::Globe),
     (Tab::Keys, "Shortcuts", Icon::Keyboard),
@@ -60,6 +70,8 @@ enum Spot {
     Tab(Tab),
     Close,
     Do(Action),
+    /// The slider: drag it.
+    Slide,
 }
 
 /// A row's control.
@@ -72,6 +84,8 @@ enum Control {
     /// A box to type in, wide or narrow: what's in it, what it says while it's empty, and whose
     /// it is.
     Text(String, &'static str, Action),
+    /// A slider: how far it is, %.
+    Slider(u32),
     /// A button; none while there's nothing to do.
     Button(Option<&'static str>, Action),
 }
@@ -100,6 +114,10 @@ pub(crate) struct PrefsView {
     held: Option<(i32, i32)>,
     /// A page being moved: its place in the order, and how far into its row the pointer is.
     moved: Option<(usize, f32)>,
+    /// The slider being dragged: its ends, px.
+    slid: Option<(f32, f32)>,
+    /// How far down the rows are, design px; more of them than fit are scrolled.
+    scroll: Spring,
     /// The hover delay as it's typed.
     typed: Option<(Action, field::Field)>,
 }
@@ -117,21 +135,46 @@ fn row_top(i: usize) -> f32 {
     TOP + i as f32 * (ROW + GAP)
 }
 
+fn page_top(i: usize) -> f32 {
+    TOP + i as f32 * (PAGE_ROW + PAGE_GAP)
+}
+
+/// How far `rows` of them can be scrolled.
+fn most(rows: usize) -> f32 {
+    (row_top(rows) - GAP + PAD - H).max(0.0)
+}
+
+/// Where a slider between `l` and `r` is with the pointer at `x`.
+fn slid_to(x: f32, (l, r): (f32, f32)) -> u32 {
+    ((x - l) / (r - l).max(1.0) * CLEAR_MAX as f32).round().clamp(0.0, CLEAR_MAX as f32) as u32
+}
+
 /// The place in the order a page is over, `top` being its row's. Home is always first.
 fn place_of(top: f32, count: usize) -> usize {
-    ((top - row_top(1) + (ROW + GAP) / 2.0) / (ROW + GAP)).floor().clamp(0.0, count.max(1) as f32 - 1.0) as usize
+    ((top - page_top(1) + (PAGE_ROW + PAGE_GAP) / 2.0) / (PAGE_ROW + PAGE_GAP)).floor().clamp(0.0, count.max(1) as f32 - 1.0) as usize
 }
 
 impl App {
     /// The gear: open Settings, bring it to the front, or close it if it's there already.
     pub(crate) unsafe fn toggle_prefs(&mut self) {
-        if let Some(view) = self.prefs_view.as_ref().filter(|v| !v.pour.closing()) {
-            if GetForegroundWindow() == view.sheet.hwnd {
+        if let Some(view) = &mut self.prefs_view {
+            let (hwnd, front) = (view.sheet.hwnd, GetForegroundWindow());
+            if view.pour.closing() {
+                view.pour.back();
+                let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            } else if front == hwnd {
                 return self.close_prefs(true);
+            } else {
+                view.front = front;
+                if covered(hwnd) {
+                    // Nobody has it before them: it opens like one that wasn't there.
+                    view.pour = Pour::new();
+                }
             }
+            let _ = self.draw_prefs();
             keys::nudge();
-            let _ = SetForegroundWindow(view.sheet.hwnd);
-            return;
+            let _ = SetForegroundWindow(hwnd);
+            return self.start_afresh();
         }
         self.close_menu(false);
         self.close_start(false);
@@ -145,10 +188,10 @@ impl App {
         glass::show_window(hwnd, SW_SHOWNA);
         keys::nudge();
         let _ = SetForegroundWindow(hwnd);
-        self.start_animation();
+        self.start_afresh();
     }
 
-    unsafe fn new_prefs(&self) -> Result<PrefsView> {
+    pub(crate) unsafe fn new_prefs(&self) -> Result<PrefsView> {
         let s = self.dpi_scale;
         let mut sheet = Sheet::new(w!("OpenNotchSettings"), prefs_proc, WINDOW_EX_STYLE(0))?;
         // A window among others, not always on top.
@@ -172,6 +215,8 @@ impl App {
             spots: Vec::new(),
             held: None,
             moved: None,
+            slid: None,
+            scroll: Spring::new(0.0),
             typed: None,
         })
     }
@@ -185,7 +230,7 @@ impl App {
         if back && !view.front.is_invalid() && IsWindowVisible(view.front).as_bool() && !IsIconic(view.front).as_bool() {
             let _ = SetForegroundWindow(view.front);
         }
-        self.start_animation();
+        self.start_afresh();
     }
 
     /// What it shows may have changed.
@@ -199,11 +244,12 @@ impl App {
     pub(crate) unsafe fn step_prefs(&mut self, dt: f32) -> bool {
         let Some(view) = &mut self.prefs_view else { return false };
         let gliding = view.glide.step(dt);
-        let still = view.tab_at.is_settled() && view.slides.values().all(Spring::is_settled);
+        let still = view.tab_at.is_settled() && view.scroll.is_settled() && view.slides.values().all(Spring::is_settled);
         if !view.pour.step(dt) && still && !gliding {
             return false;
         }
         view.tab_at.step(dt);
+        view.scroll.step(dt);
         view.slides.values_mut().for_each(|s| s.step(dt));
         if view.pour.gone() {
             self.prefs_view = None;
@@ -231,11 +277,14 @@ impl App {
         let switch = |name: &str, note: &'static str, on, action| Row { name: name.to_string(), note: note.into(), control: Control::Switch(on, action) };
         let pills = |name: &str, note: &'static str, names: &[&'static str], chosen, choose| Row { name: name.to_string(), note: note.into(), control: Control::Pills(names.to_vec(), chosen, choose) };
         let p = &self.prefs;
+        let part = |part: Part| PARTS.iter().find(|q| q.0 == part).map(|q| switch(q.3, q.4, p.has(part), Action::Part(part)));
+        let parts = |place: Place| PARTS.iter().filter(move |q| q.2 == place).map(|q| switch(q.3, q.4, p.has(q.0), Action::Part(q.0)));
         match tab {
             // Classic has these in one list; here what's about music has its own tab.
             Tab::General | Tab::Music => {
                 let about_music = |a: &Action| matches!(a, Action::Lyrics | Action::MusicFull);
-                let rows = self.general_rows().into_iter().filter(|r| about_music(&r.0) == (tab == Tab::Music));
+                let there = |a: &Action| about_music(a) == (tab == Tab::Music) && (*a != Action::ReplaceFlyouts || p.classic); // the new look's pop-ups have a tab
+                let rows = self.general_rows().into_iter().filter(|r| there(&r.0));
                 let mut rows: Vec<Row> = rows.map(|(action, name, note, on)| switch(name, note, on, action)).collect();
                 if tab == Tab::Music {
                     let (title, now, steps) = self.song_nudge();
@@ -249,9 +298,14 @@ impl App {
                 let edge = EDGES.iter().position(|(_, e, _)| *e == p.edge).unwrap_or(0);
                 let mut rows = vec![pills("Look", "New and animated, or the original", &settings::LOOKS, p.classic as usize, Action::Look)];
                 if self.fancy() {
-                    rows.push(pills("Material", "What the notch, bar and dock are made of", &glass::MATERIALS, p.material, Action::Material));
+                    let made_of = if p.material != 0 && behind::blind() { "This Windows can't show Acrylic, so it's black" } else { "What the notch, bar and dock are made of" };
+                    rows.push(pills("Material", made_of, &glass::MATERIALS, p.material, Action::Material));
+                    if p.material != 0 {
+                        rows.push(Row { name: "Transparency".into(), note: "How much shows through".into(), control: Control::Slider(p.clear) });
+                    }
+                    rows.push(switch("Windows' transparency effects", "For all of Windows: its Start, taskbar and menus. Acrylic here works either way", quick::transparency(), Action::Transparency));
                     rows.push(pills("Shape", "Joined to the screen's edge, or floating", &settings::SHAPES, p.pill as usize, Action::Shape));
-                    rows.push(pills("Accent colour", "The album's, Windows' own or the page's", &settings::ACCENTS, p.accent, Action::Accent));
+                    rows.extend(parts(Place::Looks));
                 }
                 rows.push(pills("Position", "The screen edge the notch is on", &EDGES.map(|(name, ..)| name), edge, Action::Edge));
                 rows
@@ -264,23 +318,44 @@ impl App {
                     Row { name: "Animation speed".into(), note: "How fast everything moves".into(), control: Control::Steps(settings::SPEEDS[p.speed].0.to_string(), [speed(-1), speed(1)]) },
                 ]
             }
-            Tab::Bar => std::iter::once(switch("Hide the top bar", "It comes out when the pointer reaches the top edge", p.bar_hides, Action::BarHides)).chain(BAR_ITEMS.iter().map(|(item, _, name, note)| switch(name, note, p.bar.contains(item), Action::InBar(*item)))).collect(),
+            Tab::PopUps => {
+                let mut rows: Vec<Row> = parts(Place::PopUps).collect();
+                rows.insert(1, switch("Volume", "The notch's slider instead of Windows'", p.replace_flyouts, Action::ReplaceFlyouts));
+                if p.has(Part::Notes) {
+                    rows.insert(1, pills("How they come", "Point at one for all of it and its buttons", &settings::NOTES, p.notes_large as usize, Action::Notes));
+                }
+                rows
+            }
+            Tab::Notch => parts(Place::Closed).chain(parts(Place::Home)).collect(),
+            Tab::Controls => parts(Place::Controls).collect(),
+            Tab::Bar => part(Part::Bar).into_iter().chain([switch("Hide the top bar", "It comes out when the pointer reaches the top edge", p.bar_hides, Action::BarHides)]).chain(BAR_ITEMS.iter().map(|(item, _, name, note)| switch(name, note, p.bar.contains(item), Action::InBar(*item)))).collect(),
             Tab::Dock => {
-                vec![
+                let mut rows: Vec<Row> = [Part::Dock, Part::Start, Part::Previews, Part::Strips].into_iter().filter_map(part).collect();
+                rows.splice(1..1, [
                     switch("Hide the dock", "It comes out when the pointer reaches the bottom edge", p.dock_hides, Action::DockHides),
                     switch("Show the whole window", "Rest on a window's picture to see the window itself", p.peeks, Action::Peeks),
                     switch("Middle click closes", "An app, or one window in its preview; Shift opens another", p.middle_closes, Action::MiddleCloses),
-                ]
+                ]);
+                if p.has(Part::Dock) && p.has(Part::Start) {
+                    rows.insert(2, switch("Start button", "In the dock, left of the apps", p.dock_start, Action::DockStart));
+                }
+                rows
             }
             Tab::Ai => {
-                let one = |who: Who, name: &str, on: &'static str, off: &'static str, there: bool| switch(name, if there { on } else { off }, p.ai.contains(&who), Action::Ai(who));
-                vec![
-                    pills("Show them on", "A tab for each, or all on one", &["Own tabs", "One tab"], p.ai_one as usize, Action::AiTabs),
-                    one(Who::Claude, "Claude", "With Claude Code's sign-in. Asks anthropic.com every few minutes", "Sign in to Claude Code on this PC first", claude::present()),
-                    one(Who::Codex, "Codex (ChatGPT)", "With Codex's sign-in. Asks chatgpt.com every few minutes", "Sign in to Codex on this PC first, with ChatGPT", ai::signed_in(Who::Codex)),
-                    one(Who::Copilot, "GitHub Copilot", "With GitHub's own sign-in. Asks github.com every few minutes", "Sign in with GitHub's gh tool first, or to Copilot in an editor", ai::signed_in(Who::Copilot)),
-                    one(Who::Antigravity, "Google Antigravity", "With the sign-in of Google's agy tool. Asks Google a few times an hour", "Needs Google's agy tool, signed in with agy login; the app isn't enough", ai::signed_in(Who::Antigravity)),
-                ]
+                let mut rows = vec![pills("Show them on", "A tab for each, or all on one", &["Own tabs", "One tab"], p.ai_one as usize, Action::AiTabs)];
+                for (who, name, note) in [
+                    (Who::Claude, "Claude", "With Claude Code's sign-in. Asks anthropic.com every few minutes"),
+                    (Who::Codex, "Codex (ChatGPT)", "With Codex's sign-in. Asks chatgpt.com every few minutes"),
+                    (Who::Copilot, "GitHub Copilot", "With GitHub's own sign-in. Asks github.com every few minutes"),
+                    (Who::Antigravity, "Google Antigravity", "Through Google's own tool. Asks Google a few times an hour"),
+                ] {
+                    rows.push(switch(name, note, p.ai.contains(&who), Action::Ai(who)));
+                    // One that's on and can't be asked yet: what's missing is a click away.
+                    if let Some(offer) = self.ai_offer(who).filter(|_| p.ai.contains(&who)) {
+                        rows.push(Row { name: offer.title, note: offer.note.into(), control: Control::Button(Some(offer.button), Action::AiConnect(who)) });
+                    }
+                }
+                rows
             }
             Tab::Extras => {
                 let search = self.online.as_ref().map(|o| o.search()).unwrap_or_default();
@@ -290,12 +365,13 @@ impl App {
                     online::Search::Failed => "Couldn't look it up: no connection",
                     _ => "Enter asks open-meteo.com for the weather",
                 };
-                vec![
+                let rows = vec![
                     switch("Weather on Home", if p.city.is_none() { "Needs the internet, and your city below" } else { "From open-meteo.com, which is told the city's rough position every 30 min" }, p.weather, Action::Weather),
                     Row { name: "City".into(), note: city.into(), control: Control::Text(p.city.as_ref().map(|c| c.name.clone()).unwrap_or_default(), "Your city", Action::CityBox) },
                     switch("Currency rates in search", "20 usd in eur: daily rates from frankfurter.dev, asked for when you need them", p.rates, Action::Rates),
-                    switch("Screen time", "How long you use each app, on the System page. Kept on this PC, for 14 days", p.screen_time, Action::ScreenTime),
-                ]
+                    switch("Screen time", "How long each app is open while you're there, on the System page. Kept on this PC, for 14 days", p.screen_time, Action::ScreenTime),
+                ];
+                rows.into_iter().chain(parts(Place::Extras)).collect()
             }
             Tab::Keys => shortcuts::SHORTCUTS.iter().enumerate().map(|(i, (name, note))| switch(name, note, !p.keys_off.contains(&i), Action::Shortcut(i))).collect(),
             Tab::About => {
@@ -309,7 +385,7 @@ impl App {
         }
     }
 
-    unsafe fn draw_prefs(&mut self) -> Result<()> {
+    pub(crate) unsafe fn draw_prefs(&mut self) -> Result<()> {
         let Some(mut view) = self.prefs_view.take() else { return Ok(()) };
         let drawn = self.paint_prefs(&mut view);
         self.prefs_view = Some(view);
@@ -335,18 +411,24 @@ impl App {
                 Control::Pills(_, chosen, _) => *chosen as f32 * 100.0,
                 _ => continue,
             };
-            view.slides.entry(row.name.clone()).or_insert_with(|| Spring::new(to)).set_target(to, MOVE);
+            view.slides.entry(format!("{:?} {}", view.tab, row.name)).or_insert_with(|| Spring::new(to)).set_target(to, MOVE);
         }
         let order: Vec<Page> = std::iter::once(Page::Home).chain(self.prefs.order.iter().copied()).collect();
         for (i, page) in order.iter().enumerate() {
             let on = !self.prefs.hidden.contains(page) as u8 as f32 * 100.0;
             view.slides.entry(settings::name(*page).to_string()).or_insert_with(|| Spring::new(on)).set_target(on, MOVE);
-            let place = view.slides.entry(format!("at {}", settings::name(*page))).or_insert_with(|| Spring::new(row_top(i)));
+            let place = view.slides.entry(format!("at {}", settings::name(*page))).or_insert_with(|| Spring::new(page_top(i)));
             if view.moved.is_none_or(|m| m.0 + 1 != i) {
-                place.set_target(row_top(i), MOVE);
+                place.set_target(page_top(i), MOVE);
             }
         }
         let slide = |name: &str| view.slides.get(name).map_or(0.0, |v| v.value);
+        let row_at = |name: &str| slide(&format!("{:?} {name}", view.tab));
+        let far = most(rows.len());
+        if view.scroll.target > far {
+            view.scroll.set_target(far, MOVE); // fewer of them than there were
+        }
+        let down = view.scroll.value;
         let mut spots: Vec<(D2D_RECT_F, Spot)> = Vec::new();
         let (left, right) = (SIDEBAR + PAD, W - PAD);
         let r = view.pour.unfold(rect(ox, oy, ox + y(W), oy + y(H)));
@@ -359,7 +441,7 @@ impl App {
             // The sidebar.
             self.ink(0xFFFFFF, 1.0);
             self.gfx.text(t, "Settings", &fonts.title, rect(y(PAD + 8.0), y(PAD), y(SIDEBAR), y(PAD + 28.0)), brush);
-            let tab_top = |i: f32| TOP + i * (TAB_H + 4.0);
+            let tab_top = |i: f32| TOP + i * (TAB_H + TAB_GAP);
             let lit = tab_top(view.tab_at.value / 100.0);
             self.ink(0xFFFFFF, 0.14);
             self.round_box(t, brush, rect(y(PAD - 4.0), y(lit), y(SIDEBAR - 6.0), y(lit + TAB_H)), 11.0);
@@ -400,19 +482,33 @@ impl App {
                 self.ink(0xFFFFFF, 0.45 * a);
                 self.gfx.text(t, note, &fonts.time, rect(y(x), y(top + 23.0), y(right - 60.0), y(top + 41.0)), brush);
             };
+            // The rows, cut off where the title is and at the end.
+            let ends = (TOP - 4.0, H - 6.0);
+            let above = spots.len();
+            t.PushAxisAlignedClip(&rect(y(SIDEBAR + 2.0), y(ends.0), y(W), y(ends.1)), D2D1_ANTIALIAS_MODE_ALIASED);
+            if far > 0.0 {
+                let (all, seen) = (ends.1 - ends.0 - 8.0, (H - TOP) / (H - TOP + far));
+                let from = ends.0 + 4.0 + all * (1.0 - seen) * (down / far).clamp(0.0, 1.0);
+                self.ink(0xFFFFFF, 0.2 * frame);
+                self.round_box(t, brush, rect(y(W - 9.0), y(from), y(W - 6.0), y(from + all * seen)), 1.5);
+            }
             for (i, row) in rows.iter().enumerate() {
                 let a = enter(i);
-                let top = row_top(i) + lower(i);
+                let still = row_top(i) - down;
+                let top = still + lower(i);
+                if still > H || still + ROW < 0.0 {
+                    continue;
+                }
                 paper(top, a);
-                if i == 0 {
+                if i == 0 || row_top(i - 1) - down + ROW < 0.0 {
                     self.draw_lit(t, brush, &view.glide, 12.0);
                 }
                 words(&row.name, &row.note, left + 14.0, top, a);
                 let control = rect(y(right - 12.0 - CONTROL_W), y(top + (ROW - CONTROL_H) / 2.0), y(right - 12.0), y(top + (ROW + CONTROL_H) / 2.0));
                 match &row.control {
                     Control::Switch(_, action) => {
-                        sheet::switch(t, &self.brush, s, right - 12.0, top + ROW / 2.0, slide(&row.name) / 100.0, a);
-                        spots.push((row_box(row_top(i)), Spot::Do(action.clone())));
+                        sheet::switch(t, &self.brush, s, right - 12.0, top + ROW / 2.0, row_at(&row.name) / 100.0, a);
+                        spots.push((row_box(still), Spot::Do(action.clone())));
                     }
                     Control::Pills(names, chosen, choose) => {
                         self.ink(0xFFFFFF, 0.08 * a);
@@ -420,7 +516,7 @@ impl App {
                         let wide = (control.right - control.left) / names.len() as f32;
                         let pill = |k: f32| rect(control.left + k * wide + y(2.0), control.top + y(2.0), control.left + (k + 1.0) * wide - y(2.0), control.bottom - y(2.0));
                         self.ink(0xFFFFFF, 0.22 * a);
-                        self.round_box(t, brush, pill(slide(&row.name) / 100.0), 7.0);
+                        self.round_box(t, brush, pill(row_at(&row.name) / 100.0), 7.0);
                         for (n, name) in names.iter().enumerate() {
                             let spot = Spot::Do(choose(n));
                             let on = n == *chosen || view.hover.as_ref() == Some(&spot);
@@ -465,6 +561,19 @@ impl App {
                         }
                         spots.push((control, spot));
                     }
+                    Control::Slider(at) => {
+                        let (l, r) = (control.left + y(10.0), control.right - y(52.0));
+                        let (mid, on) = ((control.top + control.bottom) / 2.0, view.slid.is_some() || view.hover == Some(Spot::Slide));
+                        let x = l + (r - l) * *at as f32 / CLEAR_MAX as f32;
+                        self.ink(0xFFFFFF, 0.14 * a);
+                        self.round_box(t, brush, rect(l, mid - y(2.5), r, mid + y(2.5)), 2.5);
+                        self.ink(0xFFFFFF, 0.95 * a);
+                        self.round_box(t, brush, rect(l, mid - y(2.5), x, mid + y(2.5)), 2.5);
+                        let knob = y(if on { 8.5 } else { 7.5 });
+                        t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: mid }, radiusX: knob, radiusY: knob }, brush);
+                        self.gfx.text(t, &format!("{at}%"), &fonts.time_right, rect(r + y(8.0), mid - y(10.0), control.right, mid + y(10.0)), brush);
+                        spots.push((rect(l - y(9.0), control.top, r + y(9.0), control.bottom), Spot::Slide));
+                    }
                     Control::Button(None, _) => {}
                     Control::Button(Some(label), action) => {
                         let r = rect(control.right - y(150.0), control.top, control.right, control.bottom);
@@ -480,6 +589,14 @@ impl App {
                 }
             }
 
+            t.PopAxisAlignedClip();
+            // Only what can be seen of them can be clicked.
+            let (first, last) = (y(ends.0), y(ends.1));
+            for (r, _) in &mut spots[above..] {
+                (r.top, r.bottom) = (r.top.max(first), r.bottom.min(last));
+            }
+            spots.retain(|(r, _)| r.bottom > r.top);
+
             if view.tab == Tab::Pages {
                 // The one being moved is drawn last, over the others.
                 let held = view.moved.map(|m| m.0 + 1);
@@ -491,14 +608,15 @@ impl App {
                     let top = slide(&format!("at {name}")) + lower(i);
                     if held == Some(i) {
                         self.ink(0x2C2C2E, 1.0);
-                        self.round_box(t, brush, rect(y(left - 4.0), y(top - 1.0), y(right + 4.0), y(top + ROW + 1.0)), 13.0);
+                        self.round_box(t, brush, rect(y(left - 4.0), y(top - 1.0), y(right + 4.0), y(top + PAGE_ROW + 1.0)), 13.0);
                     } else {
-                        paper(top, a);
+                        self.ink(0xFFFFFF, 0.06 * a);
+                        self.round_box(t, brush, rect(y(left), y(top), y(right), y(top + PAGE_ROW)), 12.0);
                     }
                     let grip = Spot::Do(Action::TabGrip(i.wrapping_sub(1)));
                     if i > 0 {
                         self.ink(0xFFFFFF, a * if held == Some(i) || view.hover.as_ref() == Some(&grip) { 1.0 } else { 0.45 });
-                        self.gfx.icon(t, Icon::Grip, y(left + 18.0), y(top + ROW / 2.0), y(15.0), brush);
+                        self.gfx.icon(t, Icon::Grip, y(left + 18.0), y(top + PAGE_ROW / 2.0), y(15.0), brush);
                     }
                     let note = match page {
                         Page::Home => "Always first",
@@ -508,15 +626,16 @@ impl App {
                         Page::Clipboard => "Shows once you copy something",
                         Page::Timer => "Counts down on the closed notch too",
                         Page::Todo => "Tasks, with reminders for those with a time",
+                        Page::Notes => "What's waiting in Windows' notification centre",
                         Page::Controls => "Volume, brightness, devices",
                         Page::Network => "Wi-Fi and Bluetooth",
-                        Page::System => "CPU, RAM, GPU and disk",
+                        Page::System => "CPU, RAM, GPU and drives",
                     };
                     words(if page == Page::Claude { "AI usage" } else { name }, note, left + 38.0, top, a * if self.prefs.hidden.contains(&page) { 0.5 } else { 1.0 });
-                    sheet::switch(t, &self.brush, s, right - 12.0, top + ROW / 2.0, slide(name) / 100.0, a * if page == Page::Home { 0.35 } else { 1.0 });
+                    sheet::switch(t, &self.brush, s, right - 12.0, top + PAGE_ROW / 2.0, slide(name) / 100.0, a * if page == Page::Home { 0.35 } else { 1.0 });
                     if i > 0 {
-                        spots.push((rect(y(right - 64.0), y(row_top(i)), y(right), y(row_top(i) + ROW)), Spot::Do(Action::TabToggle(page))));
-                        spots.push((rect(y(left), y(row_top(i)), y(right - 64.0), y(row_top(i) + ROW)), grip));
+                        spots.push((rect(y(right - 64.0), y(page_top(i)), y(right), y(page_top(i) + PAGE_ROW)), Spot::Do(Action::TabToggle(page))));
+                        spots.push((rect(y(left), y(page_top(i)), y(right - 64.0), y(page_top(i) + PAGE_ROW)), grip));
                     }
                 }
             }
@@ -543,9 +662,15 @@ impl App {
             }
             return;
         }
+        if let (Some(ends), Some((x, _))) = (view.slid, at) {
+            return self.set_clear(slid_to(x, ends));
+        }
         if let (Some((from, grab)), Some((_, py))) = (view.moved, at) {
             let count = self.prefs.order.len();
-            let top = (py / s - MARGIN - grab).clamp(row_top(1) - 6.0, row_top(count) + 6.0);
+            let top = (py / s - MARGIN - grab).clamp(page_top(1) - 6.0, page_top(count) + 6.0);
+            if (top - page_top(from + 1)).abs() > 4.0 {
+                view.pressed = None; // dragged, so it's no click
+            }
             let to = place_of(top, count);
             if let Some(page) = self.prefs.order.get(from) {
                 view.slides.insert(format!("at {}", settings::name(*page)), Spring::new(top));
@@ -576,8 +701,14 @@ impl App {
         view.glide.press(true);
         match view.hover {
             Some(Spot::Do(Action::TabGrip(i))) => {
-                view.moved = Some((i, y / s - MARGIN - row_top(i + 1)));
+                view.moved = Some((i, y / s - MARGIN - page_top(i + 1)));
                 SetCapture(view.sheet.hwnd);
+            }
+            Some(Spot::Slide) => {
+                let of = 9.0 * s;
+                view.slid = view.spots.iter().find(|p| p.1 == Spot::Slide).map(|(r, _)| (r.left + of, r.right - of));
+                SetCapture(view.sheet.hwnd);
+                self.prefs_move(Some((x, y)));
             }
             // By any place that does nothing else.
             None => {
@@ -598,8 +729,12 @@ impl App {
             let _ = ReleaseCapture();
             return;
         }
-        if view.moved.take().is_some() {
+        let clicked_row = view.moved.filter(|_| view.pressed.take().is_some()).and_then(|m| self.prefs.order.get(m.0).copied());
+        if view.moved.take().is_some() | view.slid.take().is_some() {
             let _ = ReleaseCapture();
+            if let Some(page) = clicked_row {
+                self.act(Action::TabToggle(page), x); // not dragged anywhere: all of the row is its switch
+            }
             self.prefs.save();
             return self.prefs_changed();
         }
@@ -608,6 +743,7 @@ impl App {
         match clicked(view.pressed.take(), &view.hover) {
             Some(Spot::Tab(tab)) if tab != view.tab => {
                 view.tab = tab;
+                view.scroll = Spring::new(0.0);
                 view.pour.again();
                 view.glide.to(None);
             }
@@ -619,6 +755,52 @@ impl App {
             _ => {}
         }
         self.prefs_changed();
+    }
+
+    /// The transparency, as it's dragged: all that's glass is drawn in it at once.
+    unsafe fn set_clear(&mut self, to: u32) {
+        if self.prefs.clear != to {
+            self.prefs.clear = to;
+            self.follow_looks();
+            let _ = (self.draw_menu(), self.draw_start());
+        }
+    }
+
+    unsafe fn prefs_wheel(&mut self, delta: i32) {
+        let Some(tab) = self.prefs_view.as_ref().map(|v| v.tab) else { return };
+        let far = most(self.prefs_rows(tab).len());
+        let Some(view) = self.prefs_view.as_mut().filter(|_| far > 0.0) else { return };
+        view.scroll.set_target((view.scroll.target - delta as f32 / 120.0 * (ROW + GAP)).clamp(0.0, far), MOVE);
+        // The rows move under a pointer that doesn't.
+        view.glide.to(None);
+        view.hover = None;
+        self.start_animation();
+    }
+
+    /// Settings: a part of ours goes on or off.
+    pub(crate) unsafe fn switch_part(&mut self, part: Part) {
+        if part == Part::Awake && self.awake {
+            self.on_quick(&Action::Awake); // it wouldn't be there to be ended
+        }
+        self.prefs.toggle_part(part);
+        self.prefs.save();
+        match part {
+            Part::Notes => self.update_banner(),
+            Part::Colours => self.update_theme(),
+            Part::Shadow => {
+                self.follow_shadows();
+                let _ = (self.draw_menu(), self.draw_start());
+            }
+            Part::Mixer => self.mixer = false,
+            Part::Layouts => self.layouts_open = false,
+            Part::Mirror if self.mirror.is_some() => self.toggle_mirror(),
+            Part::Calendar => (self.cal, self.cal_day) = (None, None),
+            Part::Bar | Part::Dock | Part::Start | Part::Strips => self.update_parts(),
+            _ => {}
+        }
+        self.update_ticker();
+        self.set_expanded(self.hovered);
+        self.follow_looks();
     }
 
     /// Done typing: keep the hover delay if it's a number, look for the city.
@@ -659,6 +841,20 @@ impl App {
     }
 }
 
+/// Do other windows lie over most of it?
+unsafe fn covered(hwnd: HWND) -> bool {
+    let mut r = RECT::default();
+    if GetWindowRect(hwnd, &mut r).is_err() {
+        return false;
+    }
+    let at = |i: i32, of: i32| of * (i * 2 + 1) / 8;
+    let seen = (0..16).filter(|i| {
+        let p = POINT { x: r.left + at(i % 4, r.right - r.left), y: r.top + at(i / 4, r.bottom - r.top) };
+        GetAncestor(WindowFromPoint(p), GA_ROOT) == hwnd
+    });
+    seen.count() < 8
+}
+
 extern "system" fn prefs_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         let (x, y) = window::mouse_pos(lparam);
@@ -676,11 +872,22 @@ extern "system" fn prefs_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             WM_LBUTTONUP => {
                 window::with_app(|app| app.prefs_up(x, y));
             }
+            WM_MOUSEWHEEL => {
+                window::with_app(|app| app.prefs_wheel((wparam.0 >> 16) as u16 as i16 as i32));
+            }
             WM_CHAR => {
                 window::with_app(|app| app.prefs_type(wparam.0 as u32));
             }
             WM_CLOSE => {
                 window::with_app(|app| app.close_prefs(true));
+            }
+            // A window among others goes up and down between them, and its glass with it: all that's dark
+            // here is in that.
+            WM_WINDOWPOSCHANGED => {
+                if !(*(lparam.0 as *const WINDOWPOS)).flags.contains(SWP_NOZORDER) {
+                    glass::below(hwnd);
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
         }

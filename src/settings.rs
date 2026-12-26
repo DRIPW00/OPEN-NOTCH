@@ -9,9 +9,9 @@ use crate::Page;
 /// Every page you can arrange (Home is always first and always on). Claude only while the
 /// feature is switched on (claude::ENABLED).
 const ALL: &[Page] = if crate::claude::ENABLED {
-    &[Page::Music, Page::Shelf, Page::Controls, Page::Network, Page::System, Page::Clipboard, Page::Claude, Page::Timer, Page::Todo]
+    &[Page::Music, Page::Shelf, Page::Controls, Page::Network, Page::System, Page::Clipboard, Page::Claude, Page::Timer, Page::Todo, Page::Notes]
 } else {
-    &[Page::Music, Page::Shelf, Page::Controls, Page::Network, Page::System, Page::Timer, Page::Todo]
+    &[Page::Music, Page::Shelf, Page::Controls, Page::Network, Page::System, Page::Timer, Page::Todo, Page::Notes]
 };
 
 /// These go where Claude's is, and with it.
@@ -36,19 +36,25 @@ pub struct Prefs {
     pub paused_hide: usize,
     /// Settings > General > Replace Windows pop-ups: the notch's slider instead of Windows'.
     pub replace_flyouts: bool,
+    /// Settings > General > Notifications: a large pop-up at once, instead of a line in the notch.
+    pub notes_large: bool,
     /// Settings > General > Synced lyrics (asks lrclib.net; off until you turn it on).
     pub lyrics: bool,
     /// Settings > General > Full size with music: music keeps the notch out of the thin bar
     /// over maximised apps (on by default).
     pub music_full: bool,
+    /// Settings > General > Game mode: nothing works while something is full screen.
+    pub game_mode: bool,
     /// Settings > Motion > Look: the original interface instead of the new, animated one.
     pub classic: bool,
     /// Settings > Appearance > Material: index into glass::MATERIALS.
     pub material: usize,
     /// Settings > Appearance > Shape: a pill floating clear of the edge instead of a notch.
     pub pill: bool,
-    /// Settings > Appearance > Accent: index into ACCENTS.
-    pub accent: usize,
+    /// How much Acrylic lets through, %.
+    pub clear: u32,
+    /// The parts that are switched off.
+    pub off: Vec<Part>,
     /// Settings > General > Redesigned desktop: our own top bar, dock, Start and search.
     /// ("mac" in the file, from its first name.)
     pub redesigned: bool,
@@ -57,6 +63,8 @@ pub struct Prefs {
     /// The top bar, and the dock, come out only when the pointer reaches their edge.
     pub bar_hides: bool,
     pub dock_hides: bool,
+    /// A Start button in the dock, left of the apps.
+    pub dock_start: bool,
     /// The apps pinned in Start, by ID; until you change them, those on the taskbar.
     pub pins: Option<Vec<String>>,
     /// Apps you pinned to the dock, and took off it, by ID: beside those Windows' taskbar has.
@@ -78,6 +86,8 @@ pub struct Prefs {
     pub rates: bool,
     /// Settings > Extras: how long each app is used (usage.rs).
     pub screen_time: bool,
+    /// The Windows on which Acrylic works; "?" before it: it was being tried (look.rs, `try_glass`).
+    pub glass: String,
     /// Settings > Shortcuts: those switched off, by their place in shortcuts::SHORTCUTS.
     pub keys_off: Vec<usize>,
     /// Settings > AI: whose limits are shown, and whether all of them are on one tab.
@@ -111,13 +121,13 @@ pub const NUDGE_APP: &str = "Apple Music";
 pub const LOOKS: [&str; 2] = ["New", "Classic"];
 /// What the notch, the top bar's pieces and the dock look like.
 pub const SHAPES: [&str; 2] = ["Notch", "Pill"];
-/// Where the new look's colour comes from: the album's while music is loaded (else the page's
-/// own), the one picked in Windows, or always the page's own.
-pub const ACCENTS: [&str; 3] = ["Music", "Windows", "Pages"];
-pub const ACCENT_MUSIC: usize = 0;
-pub const ACCENT_WINDOWS: usize = 1;
+/// Acrylic lets this much through at most, %: a little black has to stay for the words.
+pub const CLEAR_MAX: u32 = 90;
+const CLEAR: u32 = 50;
 /// Waveform styles (click it on the Music page).
 pub const EQ_STYLES: usize = 3;
+/// How a notification comes up: a line in the closed notch, or large, out of it.
+pub const NOTES: [&str; 2] = ["In the notch", "Pop out"];
 /// What opens the notch: resting the pointer on it, clicking it, or either.
 pub const OPEN_MODES: [&str; 3] = ["Hover", "Click", "Both"];
 const OPEN_HOVER: usize = 0;
@@ -177,10 +187,89 @@ pub const BAR_ITEMS: [(BarItem, &str, &str, &str); 9] = [
     (BarItem::Clock, "clock", "Date and time", "The closed notch shows the time too"),
     (BarItem::Power, "power", "Power", "Lock, sleep, sign out, restart, shut down"),
 ];
+/// What can be switched off by itself, beside the pages, the shortcuts and what's in the bar. All of
+/// it is on until you do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    Notes, Song, Brightness, Caps, Battery, Device, Download, Limits,
+    Colours, Shadow, Wave, Dots, Chip, ClaudeBar, Calendar, Facts,
+    Mixer, Mic, Awake, Dark, Lock, ScreenOff, Shot, Desktop, GrabText, GrabColour, Mirror, Layouts,
+    Bar, Dock, Start, Previews, Strips,
+    Drives,
+}
+
+/// Where in Settings a part is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place { PopUps, Looks, Closed, Home, Controls, Desk, Extras }
+
+/// (part, name in the file, where it is, label, note), as listed in Settings.
+pub const PARTS: [(Part, &str, Place, &str, &str); 34] = [
+    (Part::Notes, "notes", Place::PopUps, "Notifications", "In the notch instead of Windows' own pop-ups"),
+    (Part::Song, "song", Place::PopUps, "New song", "Its cover, title and artist as it starts; not in the top bar"),
+    (Part::Brightness, "brightness", Place::PopUps, "Brightness", "The notch's slider as you change it"),
+    (Part::Caps, "caps", Place::PopUps, "Caps Lock", "On or off, as you press it"),
+    (Part::Battery, "battery", Place::PopUps, "Charger and battery", "Plugged in, pulled out, running low"),
+    (Part::Device, "device", Place::PopUps, "Sound devices", "Where the sound goes now, and headphones running low"),
+    (Part::Download, "download", Place::PopUps, "Downloads", "A file has arrived in your Downloads folder"),
+    (Part::Limits, "limits", Place::PopUps, "AI limits", "One of them is 90% used"),
+    (Part::Colours, "colours", Place::Looks, "Music colours", "Everything takes the colours of the cover while a song is on"),
+    (Part::Shadow, "shadow", Place::Looks, "Soft shadows", "Under the open notch, menus, Start and Settings"),
+    (Part::Wave, "wave", Place::Closed, "Waveform", "Moves with the music on the closed notch"),
+    (Part::Dots, "dots", Place::Closed, "Camera and microphone dots", "Green and orange, while an app uses them"),
+    (Part::Chip, "chip", Place::Closed, "Timer", "Counts down beside the clock or the song"),
+    (Part::ClaudeBar, "claude_bar", Place::Closed, "Claude's limits", "In place of the clock while the Claude app is in front"),
+    (Part::Calendar, "calendar", Place::Home, "Calendar", "A click on the date opens it"),
+    (Part::Facts, "facts", Place::Home, "Facts about today", "A click on the clock shows them"),
+    (Part::Mixer, "mixer", Place::Controls, "Apps", "A volume for each app"),
+    (Part::Mic, "mic", Place::Controls, "Microphone", "On or off"),
+    (Part::Awake, "awake", Place::Controls, "Keep awake", "The screen stays on"),
+    (Part::Dark, "dark", Place::Controls, "Dark mode", "Windows' dark or light colours"),
+    (Part::Lock, "lock", Place::Controls, "Lock", "Locks the PC"),
+    (Part::ScreenOff, "screen_off", Place::Controls, "Screen off", "Until you move the mouse"),
+    (Part::Shot, "shot", Place::Controls, "Screenshot", "All of the screen, into Pictures > Screenshots"),
+    (Part::Desktop, "desktop", Place::Controls, "Desktop", "Puts every window away, and back"),
+    (Part::GrabText, "grab_text", Place::Controls, "Copy text", "From anything on the screen"),
+    (Part::GrabColour, "grab_colour", Place::Controls, "Pick colour", "From anywhere on the screen"),
+    (Part::Mirror, "mirror", Place::Controls, "Mirror", "Your camera"),
+    (Part::Layouts, "layouts", Place::Controls, "Layouts", "Keeps your windows as they are, to put them back later"),
+    (Part::Bar, "bar", Place::Desk, "Top bar", "Two pieces in the top corners"),
+    (Part::Dock, "dock", Place::Desk, "Dock", "Without it Windows' own taskbar is back"),
+    (Part::Start, "start", Place::Desk, "Start and search", "Without it the Windows key opens Windows' own"),
+    (Part::Previews, "previews", Place::Desk, "Live pictures", "Of an app's windows, when you point at it in the dock"),
+    (Part::Strips, "strips", Place::Desk, "Window colours", "The bar and the dock take those of a maximised window"),
+    (Part::Drives, "drives", Place::Extras, "All drives", "Your other drives and partitions on the System page, if you have any"),
+];
+
 /// What the notch doesn't have already.
 const BAR_USUAL: [BarItem; 4] = [BarItem::App, BarItem::Tray, BarItem::Bell, BarItem::Power];
 
 impl Prefs {
+    /// Is that part on? Classic, the original, has all it had; the desktop is the same in both.
+    pub fn has(&self, part: Part) -> bool {
+        !self.off.contains(&part) || self.classic && PARTS.iter().any(|p| p.0 == part && p.2 != Place::Desk)
+    }
+
+    pub fn toggle_part(&mut self, part: Part) {
+        match self.off.iter().position(|p| *p == part) {
+            Some(i) => drop(self.off.remove(i)),
+            None => self.off.push(part),
+        }
+    }
+
+    /// The bar isn't always there: it hides, or is switched off.
+    pub fn no_bar(&self) -> bool {
+        self.bar_hides || !self.has(Part::Bar)
+    }
+
+    pub fn no_dock(&self) -> bool {
+        self.dock_hides || !self.has(Part::Dock)
+    }
+
+    /// Whose limits are looked after: nobody's while their page is hidden (Settings > Pages).
+    pub fn ai_wanted(&self) -> &[Who] {
+        if self.hidden.contains(&Page::Claude) { &[] } else { &self.ai }
+    }
+
     /// Show something in the top bar, or stop.
     pub fn toggle_bar(&mut self, item: BarItem) {
         match self.bar.iter().position(|b| *b == item) {
@@ -192,7 +281,7 @@ impl Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, lyrics: false, music_full: true, classic: false, material: 0, pill: false, accent: ACCENT_MUSIC, redesigned: false, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, ai: vec![Who::Claude], ai_one: false, timer: 300 }
+        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, clear: CLEAR, off: Vec::new(), redesigned: false, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, dock_start: false, pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, glass: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
     }
 }
 
@@ -211,6 +300,7 @@ pub fn name(page: Page) -> &'static str {
         Page::Clipboard => "Clipboard",
         Page::Timer => "Timer",
         Page::Todo => "To-do",
+        Page::Notes => "Notifications",
     }
 }
 
@@ -229,6 +319,7 @@ fn key(page: Page) -> &'static str {
         Page::Clipboard => "clipboard",
         Page::Timer => "timer",
         Page::Todo => "todo",
+        Page::Notes => "notifications",
     }
 }
 
@@ -252,9 +343,51 @@ fn settings_in(base: &std::path::Path) -> std::path::PathBuf {
     new
 }
 
+/// Files of ours that are there but couldn't be read: what's in them is still yours.
+static UNREAD: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// What's in a file of ours. Another program (a backup, a virus scanner) may hold it for a moment.
+pub(crate) fn read_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    for wait in [20, 60, 120, 300, 0] {
+        match std::fs::read(path) {
+            Ok(bytes) => return Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(wait)),
+        }
+    }
+    unread(path);
+    None
+}
+
+/// It's there, but we don't know what it says.
+pub(crate) fn unread(path: &std::path::Path) {
+    if let Ok(mut unread) = UNREAD.lock() {
+        unread.push(path.to_path_buf());
+    }
+}
+
+/// Before a file is written over or removed: one we couldn't read is kept beside it as ".bak".
+/// False if that can't be done now: then leave it alone.
+pub(crate) fn put_aside(path: &std::path::Path) -> bool {
+    let Ok(mut unread) = UNREAD.lock() else { return false };
+    if !unread.iter().any(|p| p == path) {
+        return true;
+    }
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(".bak");
+    let done = std::fs::rename(path, aside).is_ok() || !path.exists();
+    if done {
+        unread.retain(|p| p != path);
+    }
+    done
+}
+
 /// Write a file all or nothing: a crash or a full disk leaves the one that was there.
 pub(crate) fn replace_file(path: &std::path::Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
+    if !put_aside(path) {
+        return Err(std::io::ErrorKind::ResourceBusy.into());
+    }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let done = std::fs::File::create(&tmp)
@@ -301,7 +434,7 @@ pub fn song_code(s: &crate::media::Session) -> String {
 
 impl Prefs {
     pub fn load() -> Prefs {
-        path().and_then(|p| std::fs::read_to_string(p).ok()).map(|text| Prefs::parse(&text)).unwrap_or_default()
+        path().and_then(|p| read_file(&p)).map(|text| Prefs::parse(&String::from_utf8_lossy(&text))).unwrap_or_default()
     }
 
     fn parse(text: &str) -> Prefs {
@@ -326,6 +459,8 @@ impl Prefs {
                 "flyouts" => prefs.replace_flyouts = v.trim() != "0",
                 "lyrics" => prefs.lyrics = v.trim() == "1",
                 "music_full" => prefs.music_full = v.trim() != "0",
+                "notes" => prefs.notes_large = v.trim() == "large",
+                "game_mode" => prefs.game_mode = v.trim() != "0",
                 "lyrics_nudge" => {
                     // "Apple Music:3|Spotify:-2"; it used to be one number, for Apple Music.
                     for one in v.split('|') {
@@ -340,15 +475,17 @@ impl Prefs {
                 }
                 "ai" => prefs.ai = crate::ai::ALL.iter().filter(|a| v.split(',').any(|k| k.trim() == a.1)).map(|a| a.0).collect(),
                 "ai_tabs" => prefs.ai_one = v.trim() == "one",
-                "timer" => prefs.timer = v.trim().parse().ok().filter(|s| (1..36_000).contains(s)).unwrap_or(300),
+                "timer" => prefs.timer = v.trim().parse().ok().filter(|s| (1..86_400).contains(s)).unwrap_or(300),
                 "weather" => prefs.weather = v.trim() == "1",
                 "city" => prefs.city = crate::online::Place::parse(v),
                 "rates" => prefs.rates = v.trim() == "1",
                 "screen_time" => prefs.screen_time = v.trim() == "1",
+                "glass" => prefs.glass = v.trim().to_string(),
                 "keys_off" => prefs.keys_off = v.split(',').filter_map(|i| i.trim().parse().ok()).filter(|i| *i < crate::shortcuts::SHORTCUTS.len()).collect(),
                 "middle_closes" => prefs.middle_closes = v.trim() != "0",
                 "bar_hides" => prefs.bar_hides = v.trim() == "1",
                 "dock_hides" => prefs.dock_hides = v.trim() == "1",
+                "dock_start" => prefs.dock_start = v.trim() == "1",
                 "mac" => prefs.redesigned = v.trim() == "1",
                 "bar" => prefs.bar = BAR_ITEMS.iter().filter(|b| v.split(',').any(|k| k.trim() == b.1)).map(|b| b.0).collect(),
                 "pins" => prefs.pins = Some(ids(v)),
@@ -356,9 +493,11 @@ impl Prefs {
                 "dock_fewer" => prefs.dock.fewer = ids(v),
                 "peeks" => prefs.peeks = v.trim() != "0",
                 "eq" => prefs.eq = choice(v, EQ_STYLES, 0),
-                "material" => prefs.material = choice(v, crate::glass::MATERIALS.len(), 0),
+                // They were numbers: 1 was Mica, 3 Liquid glass. Acrylic is the nearest to both.
+                "material" => prefs.material = matches!(v.trim(), "acrylic" | "1" | "2" | "3") as usize,
+                "clear" => prefs.clear = v.trim().parse().unwrap_or(CLEAR).min(CLEAR_MAX),
+                "off" => prefs.off = PARTS.iter().filter(|p| v.split(',').any(|k| k.trim() == p.1)).map(|p| p.0).collect(),
                 "shape" => prefs.pill = v.trim() == "pill",
-                "accent" => prefs.accent = choice(v, ACCENTS.len(), ACCENT_MUSIC),
                 "look" => prefs.classic = v.trim() == "classic",
                 "edge" => prefs.edge = Edge::from_key(v).unwrap_or_default(),
                 _ => {}
@@ -367,6 +506,10 @@ impl Prefs {
         // From before there was a bell: it's there until you take it out.
         if text.lines().any(|l| l.starts_with("bar=")) && !prefs.bar.is_empty() && !text.lines().any(|l| l.starts_with("material=")) {
             prefs.bar.push(BarItem::Bell);
+        }
+        // One switch was for the volume and notifications both.
+        if !prefs.replace_flyouts && !text.lines().any(|l| l.starts_with("off=")) {
+            prefs.off.push(Part::Notes);
         }
         // Keep the order valid: no repeats, and any page missing from it goes at the end.
         let mut order: Vec<Page> = Vec::new();
@@ -416,7 +559,7 @@ impl Prefs {
         let pins = pins + &if self.timer == 300 { String::new() } else { format!("timer={}\n", self.timer) };
         let ai: Vec<&str> = crate::ai::ALL.iter().filter(|a| self.ai.contains(&a.0)).map(|a| a.1).collect();
         let pins = pins + &if ai == ["claude"] { String::new() } else { format!("ai={}\n", ai.join(",")) } + if self.ai_one { "ai_tabs=one\n" } else { "" };
-        let pins = pins + &docked + if self.peeks { "" } else { "peeks=0\n" };
+        let pins = pins + &docked + if self.peeks { "" } else { "peeks=0\n" } + if self.game_mode { "" } else { "game_mode=0\n" } + if self.notes_large { "notes=large\n" } else { "" };
         let pins = pins + &self.city.as_ref().map(|c| format!("city={}\n", c.text())).unwrap_or_default();
         let off = self.keys_off.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
         let pins = pins + &if off.is_empty() { off } else { format!("keys_off={off}\n") };
@@ -441,8 +584,10 @@ impl Prefs {
             self.redesigned as u8,
             self.eq
         );
-        let looks = format!("material={}\nshape={}\naccent={}\n", self.material, if self.pill { "pill" } else { "notch" }, self.accent);
-        text + &looks + &pins + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides"), (self.weather, "weather"), (self.rates, "rates"), (self.screen_time, "screen_time")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
+        let off = PARTS.iter().filter(|p| self.off.contains(&p.0)).map(|p| p.1).collect::<Vec<_>>().join(",");
+        let looks = format!("material={}\nshape={}\nclear={}\noff={off}\n", if self.material == 0 { "black" } else { "acrylic" }, if self.pill { "pill" } else { "notch" }, self.clear);
+        let glass = if self.glass.is_empty() { String::new() } else { format!("glass={}\n", self.glass) };
+        text + &looks + &glass + &pins + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides"), (self.dock_start, "dock_start"), (self.weather, "weather"), (self.rates, "rates"), (self.screen_time, "screen_time")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
     }
 
     /// Resting the pointer on the notch opens it (Hover or Both).

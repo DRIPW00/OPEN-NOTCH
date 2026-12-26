@@ -240,7 +240,7 @@ const UNITS: [&[Unit]; 10] = [
     &[(&["B", "byte"], 1.0), (&["KB", "kilobyte"], 1e3), (&["MB", "megabyte"], 1e6), (&["GB", "gigabyte"], 1e9), (&["TB", "terabyte"], 1e12), (&["KiB", "kibibyte"], 1024.0), (&["MiB", "mebibyte"], 1_048_576.0), (&["GiB", "gibibyte"], 1_073_741_824.0), (&["TiB", "tebibyte"], 1_099_511_627_776.0), (&["bit"], 0.125), (&["Mbit", "megabit"], 125_000.0), (&["Gbit", "gigabit"], 125_000_000.0)],
     &[(&["m\u{b2}", "m2", "sqm", "square meter", "square metre"], 1.0), (&["km\u{b2}", "km2", "square kilometer", "square kilometre"], 1e6), (&["ft\u{b2}", "ft2", "sqft", "sq ft", "square foot", "square feet"], 0.092_903_04), (&["acre"], 4_046.856_422_4), (&["ha", "hectare"], 10_000.0), (&["mi\u{b2}", "mi2", "square mile"], 2_589_988.110_336)],
     &[(&["s", "sec", "second"], 1.0), (&["min", "minute"], 60.0), (&["h", "hr", "hour"], 3600.0), (&["day"], 86_400.0), (&["week"], 604_800.0), (&["month"], 2_629_746.0), (&["year"], 31_556_952.0), (&["ms", "millisecond"], 0.001)],
-    &[(&["kcal", "calorie", "cal"], 4184.0), (&["J", "joule"], 1.0), (&["kJ", "kilojoule"], 1000.0), (&["Wh", "watt hour"], 3600.0), (&["kWh", "kilowatt hour"], 3.6e6)],
+    &[(&["kcal", "calorie"], 4184.0), (&["cal"], 4.184), (&["J", "joule"], 1.0), (&["kJ", "kilojoule"], 1000.0), (&["Wh", "watt hour"], 3600.0), (&["kWh", "kilowatt hour"], 3.6e6)],
     &[(&["bar"], 100_000.0), (&["psi"], 6_894.757_293_168), (&["Pa", "pascal"], 1.0), (&["kPa", "kilopascal"], 1000.0), (&["hPa", "mbar"], 100.0), (&["atm", "atmosphere"], 101_325.0)],
     &[(&["kW", "kilowatt"], 1000.0), (&["W", "watt"], 1.0), (&["hp", "horsepower"], 745.699_871_582_27), (&["PS"], 735.498_75)],
 ];
@@ -306,7 +306,7 @@ fn units(typed: &str) -> Option<Answer> {
 // ---- The time elsewhere
 
 /// Places, and Windows' name for their time zone.
-const PLACES: [(&[&str], &str); 62] = [
+const PLACES: [(&[&str], &str); 65] = [
     (&["utc", "gmt"], "UTC"),
     (&["london", "uk", "england", "edinburgh", "manchester"], "GMT Standard Time"),
     (&["dublin", "ireland"], "GMT Standard Time"),
@@ -351,10 +351,13 @@ const PLACES: [(&[&str], &str); 62] = [
     (&["fiji"], "Fiji Standard Time"),
     (&["honolulu", "hawaii"], "Hawaiian Standard Time"),
     (&["anchorage", "alaska"], "Alaskan Standard Time"),
-    (&["los angeles", "la", "san francisco", "sf", "seattle", "california", "vancouver", "las vegas", "san diego", "portland", "pst", "pdt", "pt", "pacific"], "Pacific Standard Time"),
+    (&["los angeles", "la", "san francisco", "sf", "seattle", "california", "las vegas", "san diego", "portland", "pst", "pdt", "pt", "pacific"], "Pacific Standard Time"),
+    (&["vancouver"], "British Columbia Standard Time"),
     (&["phoenix", "arizona"], "US Mountain Standard Time"),
-    (&["denver", "colorado", "salt lake city", "calgary", "mst", "mdt", "mountain"], "Mountain Standard Time"),
-    (&["chicago", "dallas", "houston", "austin", "texas", "minneapolis", "winnipeg", "cst", "cdt", "central"], "Central Standard Time"),
+    (&["denver", "colorado", "salt lake city", "mst", "mdt", "mountain"], "Mountain Standard Time"),
+    (&["calgary"], "Alberta Standard Time"),
+    (&["winnipeg"], "Manitoba Standard Time"),
+    (&["chicago", "dallas", "houston", "austin", "texas", "minneapolis", "cst", "cdt", "central"], "Central Standard Time"),
     (&["mexico city", "mexico"], "Central Standard Time (Mexico)"),
     (&["new york", "nyc", "ny", "boston", "washington", "miami", "atlanta", "toronto", "philadelphia", "detroit", "montreal", "est", "edt", "et", "eastern"], "Eastern Standard Time"),
     (&["halifax"], "Atlantic Standard Time"),
@@ -386,7 +389,14 @@ fn place(text: &str) -> Option<Place> {
         // SAFETY: fills the struct it's given, one zone after another.
         (0..400).map_while(|i| (unsafe { EnumDynamicTimeZoneInformation(i, &mut zone) } == 0).then_some(zone)).map(|z| (String::from_utf16_lossy(z.TimeZoneKeyName.split(|c| *c == 0).next().unwrap_or_default()), z)).collect()
     });
-    let found = zones.iter().find(|z| z.0 == key)?.1;
+    let of = |key: &str| zones.iter().find(|z| z.0 == key).map(|z| z.1);
+    // Since autumn 2026 these keep summer time all year. A Windows that hasn't heard of it has others that do.
+    let found = of(key).or_else(|| match key {
+        "British Columbia Standard Time" => of("US Mountain Standard Time"),
+        "Alberta Standard Time" => of("Canada Central Standard Time"),
+        "Manitoba Standard Time" => of("SA Pacific Standard Time"),
+        _ => None,
+    })?;
     let name = if low.len() <= 3 { low.to_uppercase() } else { low.split(' ').map(|w| w.chars().take(1).flat_map(char::to_uppercase).chain(w.chars().skip(1)).collect::<String>()).collect::<Vec<_>>().join(" ") };
     Some(Place { name, zone: found })
 }

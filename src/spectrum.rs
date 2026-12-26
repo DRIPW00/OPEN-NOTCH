@@ -24,33 +24,49 @@ const RETRY: Duration = Duration::from_secs(5);
 /// Older than this, the numbers say nothing about now.
 const FRESH: Duration = Duration::from_millis(250);
 
-/// Lets one part of the range through (a standard band-pass biquad).
-struct Band {
-    b0: f32,
-    a1: f32,
-    a2: f32,
-    z1: f32,
-    z2: f32,
+/// One number for each part of the range; two more fill it up to what the processor takes at once.
+type Eight = [f32; 8];
+
+/// Lets each part of the range through (standard band-pass biquads), all of them side by side.
+struct Bands {
+    b0: Eight,
+    a1: Eight,
+    a2: Eight,
+    z1: Eight,
+    z2: Eight,
 }
 
-impl Band {
-    fn new(centre: f32, rate: f32) -> Band {
-        let w = std::f32::consts::TAU * centre.min(rate * 0.45) / rate;
-        let alpha = w.sin() / 2.0; // Q = 1: about an octave and a half wide
-        let a0 = 1.0 + alpha;
-        Band { b0: alpha / a0, a1: -2.0 * w.cos() / a0, a2: (1.0 - alpha) / a0, z1: 0.0, z2: 0.0 }
+impl Bands {
+    fn new(rate: f32) -> Bands {
+        let mut b = Bands { b0: [0.0; 8], a1: [0.0; 8], a2: [0.0; 8], z1: [0.0; 8], z2: [0.0; 8] };
+        for (i, centre) in CENTRES.into_iter().enumerate() {
+            let w = std::f32::consts::TAU * centre.min(rate * 0.45) / rate;
+            let alpha = w.sin() / 2.0; // Q = 1: about an octave and a half wide
+            let a0 = 1.0 + alpha;
+            (b.b0[i], b.a1[i], b.a2[i]) = (alpha / a0, -2.0 * w.cos() / a0, (1.0 - alpha) / a0);
+        }
+        b
     }
 
-    fn run(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.z1;
-        self.z1 = self.z2 - self.a1 * y;
-        self.z2 = -self.b0 * x - self.a2 * y;
-        y
+    /// The strength of each part in `sound`: its squares added up.
+    fn run(&mut self, sound: &[f32]) -> Eight {
+        let (b0, a1, a2) = (self.b0, self.a1, self.a2);
+        let (mut z1, mut z2, mut power) = (self.z1, self.z2, [0.0f32; 8]);
+        for &x in sound {
+            for i in 0..8 {
+                let y = b0[i] * x + z1[i];
+                z1[i] = z2[i] - a1[i] * y;
+                z2[i] = -b0[i] * x - a2[i] * y;
+                power[i] += y * y;
+            }
+        }
+        (self.z1, self.z2) = (z1, z2);
+        power
     }
 }
 
 pub(crate) struct Analyser {
-    bands: [Band; BANDS],
+    bands: Bands,
     /// The loudest each part has been lately: quiet songs and thin treble still fill a bar.
     tops: [f32; BANDS],
     rate: f32,
@@ -58,7 +74,7 @@ pub(crate) struct Analyser {
 
 impl Analyser {
     pub(crate) fn new(rate: f32) -> Analyser {
-        Analyser { bands: CENTRES.map(|c| Band::new(c, rate)), tops: [0.02; BANDS], rate }
+        Analyser { bands: Bands::new(rate), tops: [0.02; BANDS], rate }
     }
 
     /// The next stretch of sound (one channel): each part's level, 0–1.
@@ -67,12 +83,12 @@ impl Analyser {
             return [0.0; BANDS];
         }
         let secs = sound.len() as f32 / self.rate;
+        let all = self.bands.run(sound);
         std::array::from_fn(|i| {
-            let band = &mut self.bands[i];
-            let power: f32 = sound.iter().map(|x| band.run(*x).powi(2)).sum();
+            let power = all[i];
             // Filters run on into denormals in silence, which are slow: start clean.
             if power < 1e-20 {
-                (band.z1, band.z2) = (0.0, 0.0);
+                (self.bands.z1[i], self.bands.z2[i]) = (0.0, 0.0);
             }
             let loud = (power / sound.len() as f32).sqrt();
             self.tops[i] = (self.tops[i] * (1.0 - 0.15 * secs).max(0.0)).max(loud).max(FLOOR);
@@ -81,7 +97,8 @@ impl Analyser {
     }
 }
 
-type Shared = Arc<Mutex<([f32; BANDS], Option<Instant>)>>;
+/// How loud each part is, the loudest single moment, and when that was.
+type Shared = Arc<Mutex<([f32; BANDS], f32, Option<Instant>)>>;
 
 pub(crate) struct Spectrum {
     levels: Shared,
@@ -101,16 +118,17 @@ impl Spectrum {
         it
     }
 
-    /// Each part's level right now, or None if it can't be heard. Asking keeps it listening.
-    pub(crate) fn read(&self) -> Option<[f32; BANDS]> {
+    /// Each part's level right now and the peak of it all, or None if it can't be heard. Asking keeps
+    /// it listening.
+    pub(crate) fn read(&self) -> Option<([f32; BANDS], f32)> {
         if let Ok(mut asked) = self.asked.lock() {
             *asked = Instant::now();
         }
         if !self.running.swap(true, Ordering::SeqCst) {
             let _ = self.wake.send(());
         }
-        let (levels, at) = *self.levels.lock().ok()?;
-        at.filter(|at| at.elapsed() < FRESH).map(|_| levels)
+        let (levels, peak, at) = *self.levels.lock().ok()?;
+        at.filter(|at| at.elapsed() < FRESH).map(|_| (levels, peak))
     }
 
     pub(crate) fn rebind(&self) {
@@ -159,6 +177,7 @@ unsafe fn listen(levels: &Shared, on: &dyn Fn() -> bool) -> windows::core::Resul
     while on() {
         std::thread::sleep(EVERY);
         mono.clear();
+        let mut peak = 0.0f32;
         while capture.GetNextPacketSize()? > 0 {
             let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
             capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
@@ -167,6 +186,7 @@ unsafe fn listen(levels: &Shared, on: &dyn Fn() -> bool) -> windows::core::Resul
             } else {
                 // SAFETY: Windows gave us `frames` frames of `channels` floats until ReleaseBuffer.
                 let samples = std::slice::from_raw_parts(data as *const f32, frames as usize * channels);
+                peak = samples.iter().fold(peak, |p, x| p.max(x.abs()));
                 mono.extend(samples.chunks_exact(channels).map(|f| f.iter().sum::<f32>() / channels as f32));
             }
             capture.ReleaseBuffer(frames)?;
@@ -174,7 +194,7 @@ unsafe fn listen(levels: &Shared, on: &dyn Fn() -> bool) -> windows::core::Resul
         if !mono.is_empty() {
             let now = analyser.feed(&mono);
             if let Ok(mut l) = levels.lock() {
-                *l = (now, Some(Instant::now()));
+                *l = (now, peak, Some(Instant::now()));
             }
         }
     }

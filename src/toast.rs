@@ -1,12 +1,32 @@
 //! Notifications popping up in the notch, instead of in Windows' corner (banner.rs has them). It
 //! grows to hold one: who it's from, what it says, its buttons, and a box to answer in. Under
 //! the pointer it shows all of a long message and stays as long as you like. While the card is
-//! open it's one more box on it. In the new look only.
+//! open only a call or a reminder is on it; the rest waits on its tab (notes_view.rs). Unless Settings says otherwise it's only a line in the notch at
+//! first: the app, who it's from and as much of the message as fits; the rest comes when the
+//! pointer rests on it. A call is large at once. In the new look only.
 
 use super::*;
 use banner::{Press, Toast, Tone};
 
 pub(crate) const POP_TIMER: usize = 17;
+/// The pointer has rested on a small one.
+pub(crate) const REST_TIMER: usize = 25;
+/// The pointer is on one: see that Windows' own stays up too.
+pub(crate) const KEEP_TIMER: usize = 30;
+const KEEP_MS: u32 = 250;
+/// Windows' own goes after some 6 s, and 10 s after it was last pointed at. So it is at once, and then
+/// every so often; a little later over a button, as a click in that moment is one on all of it.
+const KEEP: [Duration; 2] = [Duration::from_millis(4000), Duration::from_millis(5200)];
+/// But not for ever: a pointer that was left there would keep the PC from going to sleep.
+const KEPT_MOST: u32 = 15;
+/// A small one is as wide as what it says, within these; on a left or right edge, so large.
+const SMALL_W: (f32, f32) = (CLOSED.0, 380.0);
+const SIDE_SMALL: (f32, f32) = (220.0, 48.0);
+/// The row for it on the open card.
+const ROW_H: f32 = 36.0;
+/// Its icon, and where its words begin.
+const ICON: f32 = 18.0;
+const LINE_X: f32 = 14.0 + ICON + 8.0;
 /// Closed, the notch is this wide with one in it; on a left or right edge, this wide.
 const WIDE: f32 = 408.0;
 const SIDE_WIDE: f32 = 320.0;
@@ -28,7 +48,9 @@ const EACH: Duration = Duration::from_millis(2600);
 /// Windows' own is up a little longer than this. One that's gone sooner (its app took it back)
 /// is still there long enough to read.
 const LEAST: Duration = Duration::from_millis(3500);
-/// After the pointer leaves one that Windows has put away already.
+/// Windows' own would be gone by then, had we not kept it.
+const OWN: Duration = Duration::from_millis(6400);
+/// After the pointer leaves one that Windows has put away already, or would have.
 const AFTER: Duration = Duration::from_millis(900);
 
 /// The one showing.
@@ -37,6 +59,8 @@ pub(crate) struct Pop {
     /// The message in lines, for the width it has.
     lines: Vec<String>,
     lines_for: f32,
+    /// How wide it is as a line.
+    small_w: f32,
     /// False once it's on its way out: it's still drawn.
     pub(crate) on: bool,
     /// Windows has it up as well.
@@ -44,6 +68,8 @@ pub(crate) struct Pop {
     since: Instant,
     /// The pointer is on it.
     held: bool,
+    /// When Windows' own was last pointed at, and how often.
+    kept: (Option<Instant>, u32),
     /// What you're answering, and whether the keyboard is ours for that.
     words: field::Field,
     pub(crate) typing: bool,
@@ -53,12 +79,33 @@ pub(crate) struct Pop {
 
 impl Pop {
     fn new(now: Toast) -> Pop {
-        Pop { now, lines: Vec::new(), lines_for: 0.0, on: true, live: true, since: Instant::now(), held: false, words: Default::default(), typing: false, before: 0 }
+        Pop { now, lines: Vec::new(), lines_for: 0.0, small_w: SMALL_W.0, on: true, live: true, since: Instant::now(), held: false, kept: (None, 0), words: Default::default(), typing: false, before: 0 }
     }
 
     /// The window you were in before you began to answer it.
     pub(crate) fn typed_from(&self) -> Option<isize> {
         self.typing.then_some(self.before)
+    }
+
+    /// Only a line, as long as nobody wants more of it. A call has to be answered: never.
+    fn small(&self) -> bool {
+        !self.held && !self.typing && (!self.now.stays || self.now.sign.is_some())
+    }
+
+    /// The pointer left it. It isn't up for longer only because we kept Windows' own.
+    fn left(&mut self) {
+        self.live &= self.now.stays || self.since.elapsed() < OWN;
+        if !self.live {
+            self.since = Instant::now() - LEAST + AFTER;
+        }
+    }
+
+    /// Its message on one line; for a download, how far it is.
+    fn line(&self) -> String {
+        match &self.now.progress {
+            Some((_, words)) if !words.is_empty() => words.clone(),
+            _ => self.now.text.split_whitespace().collect::<Vec<_>>().join(" "),
+        }
     }
 
     fn shown(&self) -> usize {
@@ -77,6 +124,11 @@ impl Pop {
         let more = |there: bool, h: f32| if there { h } else { 0.0 };
         words.max(FACE) + more(self.now.progress.is_some(), PROGRESS_H) + more(self.now.reply.is_some(), 10.0 + BUTTON_H) + more(self.row().next().is_some(), if self.now.reply.is_some() { head::GAP } else { 10.0 } + BUTTON_H)
     }
+}
+
+/// Is it time to point at Windows' own again? Never in the middle of a click.
+fn due(since: Option<Duration>, on_button: bool, pressed: bool) -> bool {
+    !pressed && since.is_none_or(|s| s >= KEEP[on_button as usize])
 }
 
 /// `text` in lines that `fits` says fit, at most `most`: the last takes what's left, for the
@@ -109,7 +161,7 @@ impl App {
     /// Take over Windows' pop-ups, or give them back: while the notch can show them, and Settings >
     /// General > Replace Windows pop-ups is on.
     pub(crate) unsafe fn update_banner(&mut self) {
-        let on = self.fancy() && self.prefs.replace_flyouts;
+        let on = self.fancy() && self.prefs.has(Part::Notes);
         if on && self.banner.is_none() {
             dock::keep_guard();
             self.banner = Some(banner::Banner::start(self.hwnd));
@@ -118,9 +170,9 @@ impl App {
             banner.hide(on);
         }
         if !on || self.fullscreen {
-            // Over a film Windows' own go on. Over a game they go: they're in the list, and one that's
+            // Over a film, without game mode, Windows' own go on. Over a game they go: they're in the list, and one that's
             // still up after it comes again, like a call.
-            let film = on && !self.game;
+            let film = on && !self.quiet();
             if !film {
                 self.known.clear();
                 self.waiting.retain(|w| w.sign.is_some()); // ours don't come from Windows
@@ -166,14 +218,12 @@ impl App {
     /// Something popped up, changed or went.
     pub(crate) unsafe fn on_toasts(&mut self) {
         let Some(up) = self.banner.as_ref().map(|b| b.up()) else { return };
-        if let Some(desk) = &self.desk {
-            desk.notes.look(); // the list has it, or no longer
-        }
-        if !self.fancy() || !self.prefs.replace_flyouts {
+        self.notes.look(); // the list has it, or no longer
+        if !self.fancy() || !self.prefs.has(Part::Notes) {
             return; // Windows shows them
         }
-        if self.fullscreen && self.game {
-            return; // nothing over a game: they're in the list
+        if self.covered_whole() && self.quiet() {
+            return; // nothing over a game, nor in game mode: they're in the list
         }
         let mut gone = false;
         if let Some(pop) = self.pop.as_mut().filter(|p| p.on && p.now.sign.is_none()) {
@@ -237,6 +287,7 @@ impl App {
         if !self.popping() {
             return;
         }
+        self.keep_pop();
         let w = self.pop_w();
         if let Some(pop) = &mut self.pop {
             if pop.lines_for != w {
@@ -245,6 +296,9 @@ impl App {
                 pop.lines = lines(&pop.now.text, MOST_LINES, |l| gfx.measure(l, font) <= room);
                 pop.lines_for = w;
             }
+            let (gfx, font) = (&self.gfx, &self.gfx.fonts.closed_song);
+            let words = (gfx.measure(&pop.now.title, font) + gfx.measure(&pop.line(), font)) / self.dpi_scale;
+            pop.small_w = (LINE_X + words + 6.0 + 18.0).clamp(SMALL_W.0, SMALL_W.1).ceil();
         }
         if self.hovered {
             self.set_expanded(true);
@@ -284,11 +338,27 @@ impl App {
 
     /// The pointer moved on one in the closed notch (None: it left).
     pub(crate) unsafe fn point_pop(&mut self, at: Option<(f32, f32)>) {
+        if self.pop_small() {
+            // Not at once: the pointer may only be on its way past.
+            match at {
+                Some(_) if self.pointer.is_none() => drop(SetTimer(Some(self.hwnd), REST_TIMER, self.prefs.hover_ms, None)),
+                Some(_) => {}
+                None => drop(KillTimer(Some(self.hwnd), REST_TIMER)),
+            }
+            match at {
+                Some((x, y)) => self.on_mouse_move(x, y),
+                None => {
+                    self.set_pointer(None);
+                    self.set_hover_action(None);
+                }
+            }
+            return;
+        }
         let Some(pop) = &mut self.pop else { return };
         let held = at.is_some();
         if std::mem::replace(&mut pop.held, held) != held {
-            if !held && !pop.live {
-                pop.since = Instant::now() - LEAST + AFTER;
+            if !held {
+                pop.left();
             }
             self.settle_pop(); // it opens up to the whole message, or folds again
             self.next_pop();
@@ -302,6 +372,38 @@ impl App {
         }
     }
 
+    /// It shows as a line now.
+    fn pop_small(&self) -> bool {
+        !self.prefs.notes_large && self.pop.as_ref().is_some_and(Pop::small)
+    }
+
+    /// The pointer has rested on the line in the closed notch: all of it.
+    pub(crate) unsafe fn open_pop(&mut self) {
+        if self.pop_closed() && self.pop_small() && self.pointer.is_some() {
+            if let Some(pop) = &mut self.pop {
+                pop.held = true;
+            }
+            self.settle_pop();
+            self.next_pop();
+        }
+    }
+
+    /// The same on the open card, where the pointer only has to be on its row.
+    pub(crate) unsafe fn hold_pop(&mut self) {
+        if !self.hovered || self.prefs.notes_large {
+            return;
+        }
+        let on = matches!(self.hover_action, Some(Action::Toast | Action::ToastButton(_) | Action::ToastSend | Action::ToastField | Action::ToastClose));
+        if let Some(pop) = self.pop.as_mut().filter(|p| p.on && p.held != on) {
+            pop.held = on;
+            if !on {
+                pop.left();
+            }
+            self.settle_pop();
+            self.next_pop();
+        }
+    }
+
     /// Its buttons.
     pub(crate) unsafe fn on_pop(&mut self, action: &Action) {
         let Some(pop) = self.pop.as_mut().filter(|p| p.on) else { return };
@@ -310,9 +412,10 @@ impl App {
             pop.held = false;
             return self.on_reminder(id, action);
         }
+        let now = pop.now.clone();
         let press = |button: Option<usize>, words: String| {
             if let Some(banner) = &self.banner {
-                banner.press(id, button, words);
+                banner.press(&now, button, words);
             }
         };
         match action {
@@ -371,6 +474,21 @@ impl App {
         self.next_pop();
     }
 
+    /// While the pointer is on it, or you're answering it: a click has to reach its app, and most
+    /// only hear of one on Windows' own (banner.rs, `touch`).
+    pub(crate) unsafe fn keep_pop(&mut self) {
+        let _ = KillTimer(Some(self.hwnd), KEEP_TIMER);
+        let on_button = matches!(self.hover_action, Some(Action::ToastButton(_) | Action::ToastSend | Action::ToastClose));
+        let Some(pop) = self.pop.as_mut().filter(|p| p.on && p.live && (p.held || p.typing) && !p.now.stays && p.now.sign.is_none() && p.kept.1 < KEPT_MOST) else { return };
+        if due(pop.kept.0.map(|t| t.elapsed()), on_button, GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0) {
+            pop.kept = (Some(Instant::now()), pop.kept.1 + 1);
+            if let Some(banner) = &self.banner {
+                banner.keep();
+            }
+        }
+        SetTimer(Some(self.hwnd), KEEP_TIMER, KEEP_MS, None);
+    }
+
     /// How wide what's in it is.
     fn pop_w(&self) -> f32 {
         if self.hovered { self.w_box() - 2.0 * 12.0 } else { (if self.prefs.edge.sideways() { SIDE_WIDE } else { WIDE }) - 2.0 * IN }
@@ -378,6 +496,10 @@ impl App {
 
     /// The closed notch's size with one in it.
     pub(crate) fn pop_size(&self) -> (f32, f32) {
+        if self.pop_small() {
+            // As tall as the closed notch is anyway.
+            return if self.prefs.edge.sideways() { SIDE_SMALL } else { (self.pop.as_ref().map_or(SMALL_W.0, |p| p.small_w), CLOSED.1) };
+        }
         let h = self.pop.as_ref().map_or(FACE, Pop::height);
         (if self.prefs.edge.sideways() { SIDE_WIDE } else { WIDE }, h + 2.0 * IN + self.pop_inset())
     }
@@ -390,8 +512,10 @@ impl App {
     /// How much taller the open card is for one.
     pub(crate) fn pop_row(&self) -> f32 {
         match &self.pop {
-            Some(pop) if pop.on && self.hovered && self.staged() => {
-                let row = pop.height() + 2.0 * 12.0 + head::GAP;
+            // Only what has to be answered now: a call, a reminder. The rest is on its own tab, and here
+            // for as long as it's up if the card is closed.
+            Some(pop) if pop.on && pop.now.stays && self.hovered && self.staged() => {
+                let row = if self.pop_small() { ROW_H } else { pop.height() + 2.0 * 12.0 } + head::GAP;
                 // On a very tall page there's no room for it: it waits until the card closes.
                 if self.page_h(self.page_kind()) + row > CANVAS_H - 8.0 { 0.0 } else { row }
             }
@@ -404,7 +528,25 @@ impl App {
         let s = self.dpi_scale;
         let w = self.pop_size().0;
         let (left, h) = (self.px_w as f32 / 2.0 - w / 2.0 * s, self.layout.1);
-        let mut hits = self.draw_pop(t, brush, left + IN * s, (IN + self.pop_inset()) * s, alpha);
+        // From the line to all of it, and back.
+        let whole = self.fx_val(look::kept("pop whole"), if self.pop_small() { 0.0 } else { 1.0 }, if self.pop_small() { 0.0 } else { 1.0 }).clamp(0.0, 1.0);
+        // One after the other: their words would lie over each other.
+        let (line, all) = ((1.0 - whole / 0.35).clamp(0.0, 1.0), ((whole - 0.35) / 0.65).clamp(0.0, 1.0));
+        let mut hits = Vec::new();
+        if all > 0.01 {
+            let (size, at) = (WIDE.max(w), self.px_w as f32 / 2.0);
+            let x = if self.prefs.edge.sideways() { left } else { at - size / 2.0 * s };
+            hits = self.draw_pop(t, brush, x + IN * s, (IN + self.pop_inset()) * s, alpha * all);
+        }
+        if self.pop_small() {
+            hits.clear();
+        }
+        if line > 0.01 {
+            let line_w = if self.prefs.edge.sideways() { SIDE_SMALL.0 } else { self.pop.as_ref().map_or(w, |p| p.small_w) };
+            let x = self.px_w as f32 / 2.0 - line_w / 2.0 * s;
+            let tall = if self.prefs.edge.sideways() { SIDE_SMALL.1 } else { CLOSED.1 };
+            self.draw_pop_line(t, brush, rect(x, 0.0, x + line_w * s, tall * s), alpha * line);
+        }
         hits.push((rect(left, 0.0, left + w * s, h * s), Action::Toast));
         hits
     }
@@ -422,9 +564,65 @@ impl App {
         self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
         self.brush.SetOpacity((0.09 + 0.05 * self.hot(&Action::Toast)) * alpha);
         t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: head::TILE * s, radiusY: head::TILE * s }, brush);
-        let mut hits = self.draw_pop(t, brush, left + 12.0 * s, (top + 12.0) * s, alpha);
+        let mut hits = if self.pop_small() {
+            self.draw_pop_line(t, brush, r, alpha);
+            Vec::new()
+        } else {
+            self.draw_pop(t, brush, left + 12.0 * s, (top + 12.0) * s, alpha)
+        };
         hits.push((r, Action::Toast));
         hits
+    }
+
+    /// As a line in `r`: the app's icon, who it's from, and as much of what it says as fits. On two
+    /// lines where there's the room.
+    unsafe fn draw_pop_line(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, r: D2D_RECT_F, alpha: f32) {
+        let Some(pop) = &self.pop else { return };
+        let (now, s) = (&pop.now, self.dpi_scale);
+        let font = &self.gfx.fonts.closed_song;
+        let set = |hex: u32, a: f32| {
+            self.brush.SetColor(&rgb(hex, 1.0));
+            self.brush.SetOpacity(a);
+        };
+        // Each comes up into its place as the one before goes.
+        let new = self.fx_val(look::kept(("pop", now.id)), 1.0, 0.0).clamp(0.0, 1.0);
+        let was = desk::shifted(t, (1.0 - new) * 12.0 * s);
+        let alpha = alpha * new;
+        let mid = (r.top + r.bottom) / 2.0;
+        let icon = rect(r.left + 14.0 * s, mid - ICON / 2.0 * s, r.left + (14.0 + ICON) * s, mid + ICON / 2.0 * s);
+        match now.sign {
+            Some((sign, colour)) => {
+                set(colour, alpha);
+                self.gfx.icon(t, sign, (icon.left + icon.right) / 2.0, mid, 16.0 * s, brush);
+            }
+            None => self.draw_pic(t, brush, now.pic.as_deref().or(now.face.as_deref()), &now.app, icon, alpha),
+        }
+        let (left, mut right) = (r.left + LINE_X * s, r.right - 14.0 * s);
+        if !self.waiting.is_empty() {
+            let more = format!("+{}", self.waiting.len());
+            set(0x98989F, alpha);
+            self.gfx.text(t, &more, &self.gfx.fonts.time_right, rect(right - 30.0 * s, r.top, right, r.bottom), brush);
+            right -= self.gfx.measure(&more, &self.gfx.fonts.time_right) + 8.0 * s;
+        }
+        let (title, line) = (if now.title.is_empty() { &now.app } else { &now.title }, pop.line());
+        if r.bottom - r.top > 44.0 * s {
+            set(0xFFFFFF, alpha);
+            self.gfx.rich(t, title, font, rect(left, mid - 19.0 * s, right, mid - 1.0 * s), brush);
+            set(0xA1A1AA, alpha);
+            self.gfx.rich(t, &line, font, rect(left, mid + 0.0 * s, right, mid + 18.0 * s), brush);
+        } else {
+            // A long name leaves the message at least half.
+            let name = self.gfx.measure(title, font) + 1.0;
+            let name = if line.is_empty() { name } else { name.min((right - left) * 0.5) };
+            set(0xFFFFFF, alpha);
+            self.gfx.rich(t, title, font, rect(left, r.top, (left + name).min(right), r.bottom), brush);
+            let from = left + name + 6.0 * s;
+            if right - from > 16.0 * s {
+                set(0xA1A1AA, alpha);
+                self.gfx.rich(t, &line, font, rect(from, r.top, right, r.bottom), brush);
+            }
+        }
+        t.SetTransform(&was);
     }
 
     /// Who a notification is from, with the app's icon in the corner; or that alone.

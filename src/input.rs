@@ -82,6 +82,10 @@ impl App {
                 }
                 self.prefs.toggle(page);
                 self.prefs.save();
+                if page == Page::Claude {
+                    self.update_ai(); // nobody is asked any more, and the closed notch says nothing of it
+                    self.claude_resize();
+                }
                 self.update_key_catcher(); // Windows+V goes with the page
                 self.todo_tick(); // and reminders with theirs
                 return self.redraw();
@@ -128,9 +132,14 @@ impl App {
                 self.prefs.save();
                 return self.redraw();
             }
+            Action::Transparency => {
+                quick::set_transparency(!quick::transparency());
+                return self.prefs_changed();
+            }
             Action::ScreenTime => {
                 self.prefs.screen_time = !self.prefs.screen_time;
                 self.prefs.save();
+                self.update_usage();
                 if self.hovered {
                     self.set_expanded(true);
                 }
@@ -157,6 +166,11 @@ impl App {
                 }
                 return self.ai_chosen();
             }
+            Action::AiConnect(who) => {
+                connect::toggle(who, self.hwnd);
+                self.prefs_changed();
+                return self.redraw();
+            }
             Action::AiTabs(k) => {
                 self.prefs.ai_one = k == 1;
                 return self.ai_chosen();
@@ -176,6 +190,11 @@ impl App {
                 self.prefs.save();
                 return self.update_hiding();
             }
+            Action::DockStart => {
+                self.prefs.dock_start = !self.prefs.dock_start;
+                self.prefs.save();
+                return self.dock_changed();
+            }
             Action::Quit => return self.leave(),
             Action::Update => return update::click(self.hwnd),
             Action::EqStyle => {
@@ -191,7 +210,6 @@ impl App {
                 self.prefs.replace_flyouts = !self.prefs.replace_flyouts;
                 self.prefs.save();
                 self.update_key_catcher();
-                self.update_banner();
                 return self.redraw();
             }
             Action::Lyrics => {
@@ -201,6 +219,19 @@ impl App {
                 self.update_lyrics();
                 return self.redraw();
             }
+            Action::Notes(k) => {
+                self.prefs.notes_large = k == 1;
+                self.prefs.save();
+                self.settle_pop();
+                return self.redraw();
+            }
+            Action::GameMode => {
+                self.prefs.game_mode = !self.prefs.game_mode;
+                self.prefs.save();
+                self.update_rest();
+                self.update_key_catcher();
+                return self.redraw();
+            }
             Action::MusicFull => {
                 self.prefs.music_full = !self.prefs.music_full;
                 self.prefs.save();
@@ -208,6 +239,11 @@ impl App {
                 self.check_covered();
                 return self.redraw();
             }
+            Action::NoteOpen(id) => return self.note_open(id),
+            Action::NoteGone(id) => return self.note_gone(Some(id)),
+            Action::NoteStack(id) => return self.note_stack(id),
+            Action::NotesClear => return self.note_gone(None),
+            Action::NotesAllow => return apps::show("ms-settings:privacy-notifications"),
             Action::Clip(i) => return self.copy_clip(i),
             Action::ClipPin(i) => return self.pin_clip(i),
             Action::ClipFind => return self.focus_on(field::Focus::Find),
@@ -263,11 +299,18 @@ impl App {
                 return self.redraw();
             }
             Action::Material(k) => {
+                self.hold_look(k != self.prefs.material);
                 self.prefs.material = k;
+                if k != 0 && behind::blind() {
+                    behind::give_up(false); // it didn't work before: another try
+                    self.prefs.glass.clear();
+                }
                 self.prefs.save();
-                return self.follow_looks();
+                self.follow_looks();
+                return self.try_glass();
             }
             Action::Shape(k) => {
+                self.hold_look(self.prefs.pill != (k == 1));
                 self.prefs.pill = k == 1;
                 self.prefs.save();
                 if !self.fullscreen {
@@ -277,19 +320,18 @@ impl App {
                 }
                 return self.follow_looks();
             }
-            Action::Accent(k) => {
-                self.prefs.accent = k;
-                self.prefs.save();
-                return self.follow_looks();
-            }
+            Action::Part(part) => return self.switch_part(part),
             Action::Look(k) => {
+                self.hold_look(self.prefs.classic != (k == 1));
                 self.prefs.classic = k == 1;
                 self.prefs.save();
+                self.update_theme();
                 self.follow_looks();
                 self.update_banner();
                 self.update_key_catcher();
                 self.update_weather();
                 self.update_ai();
+                self.update_usage();
                 self.shadow_key = (-1, -1);
                 self.fx_enter(false);
                 return self.set_expanded(self.hovered);
@@ -498,7 +540,7 @@ impl App {
             return;
         }
         if let Action::TabGrip(i) = action {
-            let page = self.prefs.order.get(i).copied();
+            let page = self.card_pages().get(i).copied();
             let top = self.row_y.iter().find(|(p, _)| Some(*p) == page).map_or(0.0, |(_, sp)| sp.value);
             self.grab_offset = y / self.dpi_scale - top;
             self.reorder = Some(i);
@@ -543,8 +585,8 @@ impl App {
     /// Point every Settings row's animation at its slot (`snap` = jump there now).
     /// The grabbed row is left alone: it follows the pointer.
     pub(crate) fn sync_rows(&mut self, snap: bool) {
-        let grabbed = self.reorder.and_then(|i| self.prefs.order.get(i).copied());
-        let order = self.prefs.order.clone();
+        let order = self.card_pages();
+        let grabbed = self.reorder.and_then(|i| order.get(i).copied());
         self.row_y.retain(|(p, _)| order.contains(p));
         for (k, page) in order.iter().enumerate() {
             let slot = SETTINGS_TOP + (k + 1) as f32 * SETTINGS_ROW;
@@ -564,8 +606,9 @@ impl App {
     /// room for it, gliding into their new places.
     pub(crate) unsafe fn reorder_to(&mut self, y: f32) {
         let Some(from) = self.reorder else { return };
-        let Some(page) = self.prefs.order.get(from).copied() else { return };
-        let n = self.prefs.order.len();
+        let pages = self.card_pages();
+        let Some(page) = pages.get(from).copied() else { return };
+        let n = pages.len();
         let first = SETTINGS_TOP + SETTINGS_ROW;
         let last = SETTINGS_TOP + n as f32 * SETTINGS_ROW;
         let top = (y / self.dpi_scale - self.grab_offset).clamp(first - 8.0, last + 8.0);
@@ -576,7 +619,10 @@ impl App {
         let middle = top + SETTINGS_ROW / 2.0;
         let to = (((middle - first) / SETTINGS_ROW).floor().max(0.0) as usize).min(n.saturating_sub(1));
         if to != from {
-            self.prefs.reorder(from, to);
+            // By their places among all pages, of which some aren't in this list.
+            let place = |i: usize| self.prefs.order.iter().position(|p| *p == pages[i]).unwrap_or(0);
+            let (from, among) = (place(from), place(to));
+            self.prefs.reorder(from, among);
             self.reorder = Some(to);
             self.sync_rows(false);
         }
@@ -638,6 +684,7 @@ impl App {
                 self.bt.refresh();
             }
             Page::System => self.usage_icons(),
+            Page::Notes => self.notes_shown(),
             Page::Controls => {
                 self.dark = quick::dark_mode();
                 self.audio.reload(); // the microphone may have been muted elsewhere

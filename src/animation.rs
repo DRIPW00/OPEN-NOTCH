@@ -87,6 +87,12 @@ impl App {
         }
     }
 
+    /// Something opens or closes, and getting it ready took a moment: that's no time it moved in.
+    pub(crate) fn start_afresh(&mut self) {
+        self.start_animation();
+        self.last_frame = None;
+    }
+
     /// Mouse wheel / touchpad on the open notch: one page per step.
     pub(crate) unsafe fn on_scroll(&mut self, delta: i32) {
         if !self.hovered || self.in_settings || self.page_count() < 2 {
@@ -112,6 +118,7 @@ impl App {
         }
         self.hover_action = action.clone();
         self.fx_hover();
+        self.hold_pop();
         match action {
             Some(Action::Privacy(flag)) => {
                 if let Some(r) = self.hits.iter().find(|(_, a)| a == &Action::Privacy(flag)).map(|(r, _)| *r) {
@@ -173,6 +180,7 @@ impl App {
         let first = self.last_frame.replace(now).is_none();
         let dt = dt * settings::SPEEDS[self.prefs.speed].1; // Settings > Motion > Animation speed
 
+        let fading = self.step_theme(dt) | glass::step(dt);
         // Other windows are often all that moves.
         let draw = std::mem::take(&mut self.stale) || !self.still();
         self.width.step(dt);
@@ -194,7 +202,7 @@ impl App {
         let bar_moving = self.step_bar(dt) | self.step_dock(dt) | self.step_peek(dt) | self.step_menu(dt) | self.step_start(dt) | self.step_prefs(dt) | self.step_grab(dt);
 
         self.card_out &= self.hovered || self.dropping || self.in_settings || !(self.width.is_settled() && self.height.is_settled());
-        if !bar_moving && !self.stale && self.still() {
+        if !bar_moving && !fading && !self.stale && self.still() {
             if self.bubble.target == 0.0 {
                 self.bubble_flag = None;
             }

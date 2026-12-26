@@ -1,15 +1,29 @@
-//! Screen time: how long each app was in front, today and the days before, on the System page.
+//! Screen time: how long each app was open while you were there, today and the days before, on the
+//! System page. (The user, 26 Dec 2026: all open apps count, not only the one in front.)
 //! Counted only once it's switched on (Settings > Extras), and kept on this PC only, for two
 //! weeks: apps and minutes, never what was in them.
+//!
+//! Open is what has a window, minimised or not; what only sits in the tray has none. Those that are
+//! open together are a `Session`, until one comes or goes, the PC is locked or it goes to sleep. The
+//! day's total is the time you were there, not theirs added up. Every five seconds it's all counted
+//! up to the last sign of you:
+//! the mouse or keyboard, or something that plays or keeps the screen on, like a film or a call.
+//! After two minutes without any you're away, and the session ended at the last of them: those two
+//! minutes don't count either. It goes on with your next move.
 
 use super::*;
 use std::sync::Arc;
+use windows::Win32::System::Power::{CallNtPowerInformation, SystemExecutionState, ES_DISPLAY_REQUIRED};
+use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::System::SystemInformation::GetTickCount;
 
-/// Without mouse or keyboard for so long you're away, unless there's sound.
-const AWAY_MS: u32 = 120_000;
-/// A longer step than this: the PC slept.
-const GAP: f32 = 10.0;
+pub(crate) const USAGE_TIMER: usize = 26;
+const BEAT_MS: u32 = 5_000;
+/// Without a sign of you for so long, s, you're away; less than this after one you're back.
+const AWAY: f64 = 120.0;
+const BACK: f64 = 5.0;
+/// No beat for this long, s: the PC slept, or the clock was set.
+const GAP: f64 = 20.0;
 const KEEP: usize = 14;
 const SAVE: Duration = Duration::from_secs(300);
 /// Apps in the list.
@@ -30,16 +44,132 @@ struct Use {
 struct Day {
     /// Counted from the first day of year 1.
     day: i64,
+    /// With any app open, s.
+    total: f32,
     apps: Vec<Use>,
 }
+
+/// An app: its ID or program, and its name.
+type Known = (String, String);
+
+/// The apps open for a while, each once. Times are local, in seconds, as for the days.
+#[derive(Clone, PartialEq, Debug)]
+struct Session {
+    apps: Vec<Known>,
+    start: f64,
+    end: f64,
+}
+
+/// Follows what's open and whether you're there. It has no clock of its own: it's told.
+#[derive(Default, Debug)]
+struct Tracker {
+    /// What's open, also while you're away.
+    apps: Vec<Known>,
+    /// None while you're away, or nothing is open.
+    open: Option<Session>,
+    away: bool,
+    /// Locked, or asleep.
+    shut: bool,
+    /// When something last played or kept the screen on, and the last beat.
+    kept: f64,
+    beat: f64,
+}
+
+impl Tracker {
+    /// These are open now. What's returned is over, or as far as it goes.
+    fn opened(&mut self, now: f64, mut apps: Vec<Known>) -> Option<Session> {
+        apps.sort();
+        apps.dedup_by(|a, b| a.0 == b.0);
+        if apps == self.apps {
+            return None;
+        }
+        let over = self.end(now);
+        self.apps = apps;
+        self.begin(now);
+        over
+    }
+
+    fn begin(&mut self, from: f64) {
+        if !self.away && !self.shut && !self.apps.is_empty() {
+            self.open = Some(Session { apps: self.apps.clone(), start: from, end: from });
+        }
+    }
+
+    /// The session ends at `at`, but never before it began.
+    fn end(&mut self, at: f64) -> Option<Session> {
+        self.open.take().map(|s| Session { end: at.max(s.start), ..s })
+    }
+
+    /// Every five seconds: nothing was touched for `idle` seconds, and something `keeps` you here.
+    fn beat(&mut self, now: f64, idle: f64, keeps: bool) -> Option<Session> {
+        let last = std::mem::replace(&mut self.beat, now);
+        if last > 0.0 && !(0.0..GAP).contains(&(now - last)) {
+            // Nobody told us that it slept: what was open, was so until the last beat.
+            let over = self.end(last);
+            self.kept = 0.0;
+            self.begin(now);
+            return over;
+        }
+        if keeps {
+            self.kept = now;
+        }
+        let there = (now - idle).max(self.kept).min(now); // the last sign of you
+        if self.away {
+            if now - there < BACK {
+                self.away = false;
+                self.begin(there);
+            }
+            return None;
+        }
+        if now - there >= AWAY {
+            self.away = true;
+            return self.end(there);
+        }
+        // It goes on from there: counted up to now, a pause could turn out to be one too many.
+        let s = self.open.as_mut()?;
+        let done = Session { end: there.max(s.start), ..s.clone() };
+        s.start = done.end;
+        Some(done)
+    }
+
+    /// Locked or put to sleep, or that's over.
+    fn shut(&mut self, now: f64, on: bool) -> Option<Session> {
+        if self.shut == on {
+            return None;
+        }
+        self.shut = on;
+        self.beat = 0.0; // however long it takes
+        if on {
+            return self.end(now);
+        }
+        (self.away, self.kept) = (false, 0.0);
+        self.begin(now);
+        None
+    }
+}
+
+/// The parts of a session on each day it was on: (day, seconds).
+fn by_day(start: f64, end: f64) -> Vec<(i64, f32)> {
+    let mut parts = Vec::new();
+    let (mut from, end) = (start, end.max(start));
+    while from < end {
+        let day = (from / DAY_S).floor();
+        let to = end.min((day + 1.0) * DAY_S);
+        parts.push((day as i64, (to - from).max(0.0) as f32));
+        from = to;
+    }
+    parts
+}
+const DAY_S: f64 = when::DAY as f64;
 
 #[derive(Default)]
 pub(crate) struct Usage {
     /// Today last.
     days: Vec<Day>,
-    /// The window in front, and its app: looked up once.
-    front: (isize, Option<(String, String)>),
-    last: Option<Instant>,
+    now: Tracker,
+    /// The windows there are: whose each is, is looked up once. None: nobody's that counts.
+    windows: HashMap<isize, Option<Known>>,
+    on: bool,
     saved: Option<Instant>,
     /// The list is open.
     pub(crate) open: bool,
@@ -48,7 +178,7 @@ pub(crate) struct Usage {
 
 fn text(days: &[Day]) -> String {
     let clean = |t: &str| t.replace(['\t', '\n', '\r'], " ");
-    days.iter().map(|d| format!("D\t{}\n{}", d.day, d.apps.iter().map(|a| format!("{}\t{}\t{}\n", a.secs.round() as u32, clean(&a.key), clean(&a.name))).collect::<String>())).collect()
+    days.iter().map(|d| format!("D\t{}\t{}\n{}", d.day, d.total.round() as u32, d.apps.iter().map(|a| format!("{}\t{}\t{}\n", a.secs.round() as u32, clean(&a.key), clean(&a.name))).collect::<String>())).collect()
 }
 
 fn parse(text: &str) -> Vec<Day> {
@@ -57,10 +187,14 @@ fn parse(text: &str) -> Vec<Day> {
         let mut parts = line.splitn(3, '\t');
         let (Some(a), Some(b)) = (parts.next(), parts.next()) else { continue };
         if let ("D", Ok(day)) = (a, b.parse()) {
-            days.push(Day { day, apps: Vec::new() });
+            // Up to 1.08 only the app in front counted, and the total was all of them.
+            days.push(Day { day, total: parts.next().and_then(|t| t.parse::<u32>().ok()).map_or(f32::NAN, |t| t as f32), apps: Vec::new() });
         } else if let (Some(day), Ok(secs), Some(name)) = (days.last_mut(), a.parse::<u32>(), parts.next()) {
             day.apps.push(Use { key: b.to_string(), name: name.to_string(), secs: secs as f32 });
         }
+    }
+    for day in days.iter_mut().filter(|d| d.total.is_nan()) {
+        day.total = day.apps.iter().map(|a| a.secs).sum();
     }
     days
 }
@@ -88,21 +222,31 @@ impl Usage {
         self.days.len() < before
     }
 
-    /// `secs` more of that app, today.
-    fn add(&mut self, today: i64, (key, name): &(String, String), secs: f32) {
+    fn count(&mut self, s: Option<Session>) {
+        let Some(s) = s else { return };
+        for (day, secs) in by_day(s.start, s.end) {
+            self.add(day, &s.apps, secs);
+        }
+    }
+
+    /// `secs` more with those apps open, today.
+    fn add(&mut self, today: i64, apps: &[Known], secs: f32) {
         if self.days.last().is_none_or(|d| d.day != today) {
-            self.days.push(Day { day: today, apps: Vec::new() });
+            self.days.push(Day { day: today, total: 0.0, apps: Vec::new() });
             self.forget_old(today);
         }
         let Some(day) = self.days.last_mut() else { return };
-        match day.apps.iter_mut().find(|a| a.key == *key) {
-            Some(a) => a.secs += secs,
-            None => day.apps.push(Use { key: key.clone(), name: name.clone(), secs }),
+        day.total += secs;
+        for (key, name) in apps {
+            match day.apps.iter_mut().find(|a| a.key == *key) {
+                Some(a) => a.secs += secs,
+                None => day.apps.push(Use { key: key.clone(), name: name.clone(), secs }),
+            }
         }
     }
 
     fn total(&self, day: i64) -> f32 {
-        self.days.iter().find(|d| d.day == day).map_or(0.0, |d| d.apps.iter().map(|a| a.secs).sum())
+        self.days.iter().find(|d| d.day == day).map_or(0.0, |d| d.total)
     }
 
     /// Today's, the most used first.
@@ -135,40 +279,102 @@ pub(crate) fn is_lock(path: &str) -> bool {
 }
 
 fn today() -> i64 {
-    when::from_system(&sysinfo::now()).div_euclid(when::DAY)
+    (local_now() / DAY_S).floor() as i64
+}
+
+fn local_now() -> f64 {
+    let t = sysinfo::now();
+    when::from_system(&t) as f64 + t.wMilliseconds as f64 / 1000.0
+}
+
+/// How long nobody has touched the mouse or keyboard, s.
+unsafe fn idle() -> f64 {
+    let mut input = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    if GetLastInputInfo(&mut input).as_bool() { GetTickCount().wrapping_sub(input.dwTime) as f64 / 1000.0 } else { 0.0 }
+}
+
+/// Has a program asked Windows to keep the screen on, as for a film or a call?
+unsafe fn screen_held() -> bool {
+    let mut state = 0u32;
+    CallNtPowerInformation(SystemExecutionState, None, 0, Some((&raw mut state).cast()), 4).is_ok() && state & ES_DISPLAY_REQUIRED.0 != 0
 }
 
 impl App {
-    /// Every two seconds: that much more for the app in front, unless you're away.
-    pub(crate) unsafe fn usage_tick(&mut self) {
-        if !self.prefs.screen_time || !self.fancy() {
-            self.usage.last = None;
+    /// Settings > Extras > Screen time, or the look, may have changed.
+    pub(crate) unsafe fn update_usage(&mut self) {
+        let on = self.prefs.screen_time && self.fancy();
+        if self.usage.on == on {
             return;
         }
-        let step = self.usage.last.replace(Instant::now()).map_or(0.0, |l| l.elapsed().as_secs_f32());
-        if step <= 0.0 || step > GAP {
+        self.usage.on = on;
+        if on {
+            let _ = WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION); // again: fails harmlessly
+            (self.usage.now, self.usage.windows) = Default::default();
+            SetTimer(Some(self.hwnd), USAGE_TIMER, BEAT_MS, None);
+            self.usage_open();
+        } else {
+            let _ = KillTimer(Some(self.hwnd), USAGE_TIMER);
+            let over = self.usage.now.end(local_now());
+            self.usage.count(over);
+            self.usage.save();
+        }
+    }
+
+    /// See which apps are open. A window's title is only for one without a name of its own.
+    unsafe fn usage_open(&mut self) {
+        let there = dock::listed();
+        let windows = &mut self.usage.windows;
+        windows.retain(|h, _| there.iter().any(|t| t.0 .0 as isize == *h));
+        for (h, title) in there {
+            windows.entry(h.0 as isize).or_insert_with(|| {
+                let w = dock::who(h)?;
+                let name = label(&w.app, &w.path, &title);
+                Some((if w.app.is_empty() { w.path } else { w.app }, name))
+            });
+        }
+        let apps = windows.values().flatten().cloned().collect();
+        let over = self.usage.now.opened(local_now(), apps);
+        self.usage.count(over);
+    }
+
+    /// Every five seconds.
+    pub(crate) unsafe fn usage_beat(&mut self) {
+        if !self.usage.on {
             return;
         }
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_invalid() {
-            return; // locked
-        }
-        if self.usage.front.0 != hwnd.0 as isize {
-            let who = dock::who(hwnd).filter(|w| !is_lock(&w.path));
-            self.usage.front = (hwnd.0 as isize, who.map(|w| (if w.app.is_empty() { w.path.clone() } else { w.app.clone() }, label(&w.app, &w.path, &w.title))));
-        }
-        let Some(app) = self.usage.front.1.clone() else { return };
-        let mut input = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-        let idle = if GetLastInputInfo(&mut input).as_bool() { GetTickCount().wrapping_sub(input.dwTime) } else { 0 };
-        if idle > AWAY_MS && !audio::sounding() {
-            return;
-        }
-        self.usage.add(today(), &app, step);
+        self.usage_open();
+        let idle = idle();
+        // Only asked once it matters. Our own Keep awake says nothing about you.
+        let keeps = idle >= BACK && (audio::sounding() || !self.awake && screen_held());
+        let more = self.usage.now.beat(local_now(), idle, keeps);
+        self.usage.count(more);
         let saved = *self.usage.saved.get_or_insert_with(Instant::now);
         if saved.elapsed() > SAVE {
             self.usage.save();
             self.usage.saved = Some(Instant::now());
         }
+    }
+
+    /// The PC is locked, goes to sleep or changes hands; or it's yours again.
+    pub(crate) unsafe fn usage_shut(&mut self, on: bool) {
+        if !self.usage.on {
+            return;
+        }
+        let over = self.usage.now.shut(local_now(), on);
+        self.usage.count(over);
+        if on {
+            self.usage.saved.get_or_insert_with(Instant::now);
+            self.usage.save(); // it may not come back from it
+        } else {
+            self.usage_open();
+        }
+    }
+
+    /// We're closing.
+    pub(crate) unsafe fn usage_end(&mut self) {
+        let over = self.usage.now.end(local_now());
+        self.usage.count(over);
+        self.usage.save();
     }
 
     /// Icons for those it shows.
@@ -217,7 +423,7 @@ impl App {
             self.gfx.text(t, two, &fonts.time, rect(at(48.0), y(mid), at(w_box - 130.0), y(mid + 16.0)), brush);
         };
         if !on {
-            words("Screen time", "See how long you use each app. It stays on this PC.");
+            words("Screen time", "See how long your apps are open. It stays on this PC.");
             let r = rect(at(w_box - 88.0), y(mid - 14.0), at(w_box - 12.0), y(mid + 14.0));
             set(0xFFFFFF, 0.14 + 0.1 * self.hot(&action));
             round(r, 14.0);

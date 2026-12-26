@@ -126,6 +126,93 @@ pub(crate) fn paint_shadow(pixels: &mut [u32], width: usize, height: usize, notc
     y1
 }
 
+thread_local! {
+    static ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Do the new look's panels have one?
+pub(crate) fn on() -> bool {
+    ON.get()
+}
+
+/// The new look's: under what's open, softer and further down than Classic's, `on` of the way
+/// there. It fits in the room there is around a panel.
+pub(crate) fn soft(s: f32, on: f32) -> ShadowLook {
+    ShadowLook { sigma: 5.0 * s, peak: 0.5 * on.clamp(0.0, 1.0), drop: 3.0 * s, from: 0 }
+}
+
+/// Lay a shadow around a shape that's drawn on these pixels. `up`: the shape stands on the bottom
+/// of a sheet this tall. `glass`: it's to stay clear of the shape's soft edge, which something
+/// below shows through.
+pub(crate) fn cast(pixels: &mut [u32], width: usize, shape: &Outline, up: Option<f32>, look: &ShadowLook, glass: bool) {
+    if look.peak <= 0.0 || shape.w <= 0.0 || width == 0 {
+        return;
+    }
+    // Worked out once, a quarter of a pixel apart: there are a hundred thousand pixels to do.
+    const STEPS: f32 = 4.0;
+    let reach = look.reach();
+    let fade: Vec<f32> = (0..(2.0 * reach * STEPS) as usize + 2).map(|i| look.alpha(i as f32 / STEPS - reach) * 255.0).collect();
+    let at = |d: f32| {
+        let x = ((d + reach) * STEPS).clamp(0.0, (fade.len() - 2) as f32);
+        let i = x as usize;
+        fade[i] + (fade[i + 1] - fade[i]) * (x - i as f32)
+    };
+    let side = shape.w / 2.0 + shape.shoulder + reach;
+    let (x0, x1) = ((shape.cx - side).floor().max(0.0) as usize, ((shape.cx + side).ceil().max(0.0) as usize).min(width));
+    let (skip0, skip1) = ((shape.cx - shape.w / 2.0 + 2.0).ceil().max(0.0) as usize, (shape.cx + shape.w / 2.0 - 2.0).floor().max(0.0) as usize);
+    let turn = |y: f32| up.map_or(y, |tall| tall - y);
+    // How dark it is there, `there` being the row as the shadow has it, moved down.
+    let ink = |x: usize, here: f32, there: f32| {
+        let fx = x as f32 + 0.5;
+        let out = shape.distance(fx, here) + 0.5; // 0: the pixel is all the shape's own
+        if out <= 0.0 { -1.0 } else { at(shape.distance(fx, there)) * if glass { out.min(1.0) } else { 1.0 } }
+    };
+    // Between the round corners a row beside it is like the next, and above and below it each
+    // pixel like its neighbour: only the corners are worked out one by one.
+    let round = shape.r.max(1.0) + 1.0;
+    let (low, high) = (shape.top.map_or(shape.shoulder, |t| t + shape.r) + 1.0, shape.h - shape.r - 1.0);
+    let (flat0, flat1) = ((shape.cx - shape.w / 2.0 + round).ceil().max(0.0) as usize, (shape.cx + shape.w / 2.0 - round).floor().max(0.0) as usize);
+    let mut sides: Vec<f32> = Vec::new();
+    for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+        let mid = y as f32 + 0.5;
+        let here = turn(mid);
+        if here > shape.h + reach || here < shape.top.unwrap_or(0.0) - reach {
+            continue;
+        }
+        // Where it flares out into an edge the shadow begins as wide as the shape.
+        let ease = if shape.top.is_some() { 1.0 } else { (here / (shape.shoulder + 2.0 * look.sigma)).clamp(0.0, 1.0) };
+        let there = turn(mid - look.drop * ease * ease * (3.0 - 2.0 * ease));
+        // Rows between the round corners are only its own in the middle.
+        let straight = here < shape.h - shape.r && here > shape.top.map_or(0.0, |t| t + shape.r);
+        let same = here > low && here < high && there > low && there < high;
+        if same && sides.is_empty() {
+            sides = (x0..x1).map(|x| if x >= skip0 && x < skip1 { -1.0 } else { ink(x, here, there) }).collect();
+        }
+        let flat = if straight || flat0 >= flat1 { -1.0 } else { ink((flat0 + flat1) / 2, here, there) };
+        let mut put = |x: usize, a: f32| {
+            if a > 0.0 {
+                let p = row[x];
+                let own = p >> 24;
+                let a = (own as f32 + (255 - own) as f32 * a / 255.0 + dither(x + look.from, y)) as u32;
+                row[x] = p & 0xFF_FFFF | a.clamp(own, 255) << 24;
+            }
+        };
+        let mut x = x0;
+        while x < x1 {
+            if straight && x >= skip0 && x < skip1 {
+                x = skip1;
+                continue;
+            }
+            if !straight && x == flat0 && flat < 0.0 && flat0 < flat1 {
+                x = flat1; // all its own
+                continue;
+            }
+            put(x, if same { sides[x - x0] } else if !straight && x >= flat0 && x < flat1 { flat } else { ink(x, here, there) });
+            x += 1;
+        }
+    }
+}
+
 /// A fixed pseudo-random value in [0, 1) for each pixel (a hash, so it doesn't flicker).
 pub(crate) fn dither(x: usize, y: usize) -> f32 {
     let mut n = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
@@ -136,14 +223,21 @@ pub(crate) fn dither(x: usize, y: usize) -> f32 {
 }
 
 impl App {
+    /// Settings > Appearance > Soft shadows.
+    pub(crate) fn follow_shadows(&mut self) {
+        ON.set(self.fancy() && self.prefs.has(Part::Shadow));
+        self.shadow_key = (-1, -1);
+    }
+
     /// The soft shadow under the notch, drawn into the click-through shadow window. Only
     /// redrawn when the notch's size changes (not for every waveform frame).
     pub(crate) unsafe fn render_shadow(&mut self) {
         if self.shadow_hwnd.is_invalid() {
             return;
         }
-        // The new look has none: cleared once, and nothing kept for it.
-        let none = self.fancy();
+        // The new look has one only under the open card: else it's cleared once, and nothing kept.
+        let fancy = self.fancy();
+        let none = fancy && self.halo() <= 0.0;
         let key = if none { (0, 0) } else { ((self.width.value * 2.0).round() as i32, (self.height.value * 2.0).round() as i32) };
         if key == self.shadow_key {
             return;
@@ -195,7 +289,15 @@ impl App {
             drop: (1.0 + 1.5 * open) * s,
             from: (edge.along_depth_px(self.canvas()).0 as usize).saturating_sub(width) / 2,
         };
-        let rows = paint_shadow(pixels, width, height, &notch, &look);
+        let rows = if fancy {
+            pixels.fill(0);
+            let (along, depth, gap) = self.shape_now();
+            let notch = Outline { w: along, h: gap + depth, r: notch.r, top: self.pill().then_some(gap), shoulder: (self.shoulder() * s).min(depth / 2.0), ..notch };
+            cast(pixels, width, &notch, None, &ShadowLook { from: look.from, ..soft(s, strength) }, false);
+            height
+        } else {
+            paint_shadow(pixels, width, height, &notch, &look)
+        };
         if edge != Edge::Top {
             // Turn just the painted band (the rest of the canvas is clear).
             let window = std::slice::from_raw_parts_mut(self.shadow_bits, win_w * win_h);

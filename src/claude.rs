@@ -40,6 +40,8 @@ pub enum State {
     Error,
     /// Signed in, but the account has no session or weekly limits to show.
     NoLimits,
+    /// Asked too often before there were any numbers: it's asked again later.
+    Busy,
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -59,7 +61,10 @@ pub struct Monitor {
     fast: Arc<AtomicBool>,
     /// Settings > AI.
     on: Arc<AtomicBool>,
-    wake: Sender<()>,
+    /// Game mode: nothing is asked until it's over.
+    rests: Arc<AtomicBool>,
+    /// True: only if its time has come.
+    wake: Sender<bool>,
 }
 
 impl Monitor {
@@ -68,12 +73,13 @@ impl Monitor {
         let usage = Arc::new(Mutex::new(Usage::default()));
         let fast = Arc::new(AtomicBool::new(false));
         let (wake, wakeup) = channel();
-        let (u, f, o) = (usage.clone(), fast.clone(), on.clone());
+        let rests = Arc::new(AtomicBool::new(false));
+        let (u, f, o, r) = (usage.clone(), fast.clone(), on.clone(), rests.clone());
         let notify = notify.0 as isize;
         if ENABLED {
-            let _ = std::thread::Builder::new().name("claude".into()).spawn(move || run(u, f, o, wakeup, notify));
+            let _ = std::thread::Builder::new().name("claude".into()).spawn(move || run(u, f, o, r, wakeup, notify));
         }
-        Monitor { usage, fast, on, wake }
+        Monitor { usage, fast, on, rests, wake }
     }
 
     pub fn get(&self) -> Usage {
@@ -83,14 +89,35 @@ impl Monitor {
     /// Switched off, nothing is asked.
     pub fn set_on(&self, on: bool) {
         if self.on.swap(on, Ordering::SeqCst) != on && on {
-            let _ = self.wake.send(());
+            let _ = self.wake.send(false);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_on(&self) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
+
+    /// After it, it's asked again when it would have been anyway: game mode can come and go often.
+    pub fn rest(&self, on: bool) {
+        self.rests.store(on, Ordering::SeqCst);
+        if !on {
+            let _ = self.wake.send(true);
+        }
+    }
+
+    /// There's a new sign-in: ask with it now.
+    pub fn again(&self) {
+        if let Ok(mut u) = self.usage.lock() {
+            u.state = State::Loading;
+        }
+        let _ = self.wake.send(false);
     }
 
     /// Poll more often while the Claude page shows (and right away when it opens).
     pub fn set_fast(&self, fast: bool) {
         if self.fast.swap(fast, Ordering::SeqCst) != fast && fast {
-            let _ = self.wake.send(());
+            let _ = self.wake.send(false);
         }
     }
 }
@@ -120,11 +147,11 @@ pub fn present() -> bool {
     ENABLED && creds_path().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| t.contains("\"claudeAiOauth\""))
 }
 
-fn creds_path() -> Option<PathBuf> {
+pub(crate) fn creds_path() -> Option<PathBuf> {
     Some(Path::new(&std::env::var_os("USERPROFILE")?).join(".claude").join(".credentials.json"))
 }
 
-fn run(usage: Arc<Mutex<Usage>>, fast: Arc<AtomicBool>, on: Arc<AtomicBool>, wakeup: Receiver<()>, notify: isize) {
+fn run(usage: Arc<Mutex<Usage>>, fast: Arc<AtomicBool>, on: Arc<AtomicBool>, rests: Arc<AtomicBool>, wakeup: Receiver<bool>, notify: isize) {
     let Some(path) = creds_path() else { return };
     let mut account = Account { path, unsaved: None, used: None };
     let mut last: Option<Instant> = None;
@@ -132,10 +159,12 @@ fn run(usage: Arc<Mutex<Usage>>, fast: Arc<AtomicBool>, on: Arc<AtomicBool>, wak
     // The sign-in that was refused (Some(None): there was none). The same one isn't tried again
     // and again, and a new one is noticed at once, also one that came during the poll.
     let mut refused: Option<Option<SignIn>> = None;
+    let mut calm = false;
     loop {
         let period = poll_every(fast.load(Ordering::SeqCst), strikes);
         // Opening the page again soon after a poll doesn't poll again (nor while backing off).
-        if on.load(Ordering::SeqCst) && due(last.map(|l| l.elapsed()), refused.as_ref().map(|r| *r == account.sign_in()), strikes) {
+        let early = calm && last.is_some_and(|l| l.elapsed() < period);
+        if on.load(Ordering::SeqCst) && !rests.load(Ordering::SeqCst) && !early && due(last.map(|l| l.elapsed()), refused.as_ref().map(|r| *r == account.sign_in()), strikes) {
             let old = usage.lock().map(|u| u.clone()).unwrap_or_default();
             let (new, limited) = poll(&old, &mut account);
             strikes = if limited { (strikes + 1).min(4) } else { 0 };
@@ -148,7 +177,7 @@ fn run(usage: Arc<Mutex<Usage>>, fast: Arc<AtomicBool>, on: Arc<AtomicBool>, wak
                 let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_CLAUDE_UPDATE, WPARAM(0), LPARAM(0));
             }
         }
-        let wait = if !on.load(Ordering::SeqCst) { Duration::from_secs(60 * 60) } else if refused.is_some() { SIGN_IN_LOOK } else { period.saturating_sub(last.map_or(Duration::ZERO, |l| l.elapsed())) };
+        let wait = if !on.load(Ordering::SeqCst) || rests.load(Ordering::SeqCst) { Duration::from_secs(60 * 60) } else if refused.is_some() { SIGN_IN_LOOK } else { period.saturating_sub(last.map_or(Duration::ZERO, |l| l.elapsed())) };
         let until = Instant::now() + wait;
         loop {
             account.save(); // if it couldn't be before
@@ -156,7 +185,14 @@ fn run(usage: Arc<Mutex<Usage>>, fast: Arc<AtomicBool>, on: Arc<AtomicBool>, wak
             let nap = if account.unsaved.is_some() { left.min(SIGN_IN_LOOK) } else { left };
             match wakeup.recv_timeout(nap) {
                 Err(RecvTimeoutError::Timeout) if nap < left => {} // only woke to save
-                Ok(()) | Err(RecvTimeoutError::Timeout) => break,
+                Ok(woken) => {
+                    calm = woken;
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    calm = false;
+                    break;
+                }
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
@@ -196,6 +232,9 @@ fn now_ms() -> i64 {
 fn poll(old: &Usage, account: &mut Account) -> (Usage, bool) {
     // Rate-limited: keep the numbers we fetched ourselves.
     let (mut usage, limited) = fetch(old, account, &https).map_or_else(|| (old.clone(), true), |usage| (usage, false));
+    if limited && usage.updated == 0 {
+        usage.state = State::Busy; // or it'd say that it's loading, for a quarter of an hour
+    }
     if let Ok(text) = std::fs::read_to_string(&account.path) {
         if let Some(at) = text.find("\"claudeAiOauth\"") {
             let o = &text[at..];
@@ -443,12 +482,9 @@ fn civil(y: i64, mo: i64, d: i64) -> i64 {
     (era * 146097 + doe - 719468) * 86400
 }
 
-/// Seconds the local clock is ahead of UTC (for "resets Mon 14:00").
-pub fn local_offset() -> i64 {
-    use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
-    let secs = |t: windows::Win32::Foundation::SYSTEMTIME| civil(t.wYear as i64, t.wMonth as i64, t.wDay as i64) + t.wHour as i64 * 3600 + t.wMinute as i64 * 60;
-    let (local, utc) = unsafe { (GetLocalTime(), GetSystemTime()) };
-    secs(local) - secs(utc)
+/// Seconds the local clock (or `zone`'s) is ahead of UTC at `at`: clocks may change before a reset.
+pub(crate) fn local_offset(at: i64, zone: Option<&windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION>) -> i64 {
+    crate::when::local_of(at, zone) - crate::when::local(1970, 1, 1, 0) - at
 }
 
 /// A small HTTPS request; (status, body) or None when the network fails.
@@ -705,7 +741,8 @@ pub(crate) fn should_warn(usage: &Usage, warned: &mut (i64, i64)) -> bool {
     let mut warn = false;
     for (window, seen) in [(usage.session, &mut warned.0), (usage.weekly, &mut warned.1)] {
         if let Some((used, reset)) = window {
-            if used >= 0.9 && *seen != reset {
+            // The same one can be said to end a little sooner or later each time.
+            if used >= 0.9 && (*seen - reset).abs() > 600 {
                 *seen = reset;
                 warn = true;
             }

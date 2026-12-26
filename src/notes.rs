@@ -1,6 +1,6 @@
-//! Your notifications, for the top bar's bell: the ones waiting in Windows' notification centre,
+//! Your notifications, for the top bar's bell and the notch's tab (notes_view.rs): the ones waiting in Windows' notification centre,
 //! read through Windows' own listener. A program that isn't from the Store gets no word of new
-//! ones, so while the bell is there it looks every few seconds at which numbers are in Windows'
+//! ones, so while the bell is there, or the card is open, it looks every few seconds at which numbers are in Windows'
 //! records (banner.rs). Only when those change is the listener asked, by a copy of us (helper.rs):
 //! it takes more than a megabyte that never comes back. Nothing is kept or sent.
 
@@ -50,15 +50,20 @@ enum Say {
 pub(crate) struct Notes {
     list: Arc<Mutex<List>>,
     wanted: Arc<AtomicBool>,
-    say: Sender<Say>,
+    /// Its thread, once it was wanted for the first time.
+    say: Option<Sender<Say>>,
+    tell: (isize, u32),
 }
 
 impl Notes {
     /// `tell` gets `msg` when the list changes.
-    pub(crate) fn start(tell: HWND, msg: u32) -> Notes {
-        let (list, wanted) = (Arc::new(Mutex::new(Some(Vec::new()))), Arc::new(AtomicBool::new(false)));
+    pub(crate) fn new(tell: HWND, msg: u32) -> Notes {
+        Notes { list: Arc::new(Mutex::new(Some(Vec::new()))), wanted: Default::default(), say: None, tell: (tell.0 as isize, msg) }
+    }
+
+    fn start(&self) -> Sender<Say> {
         let (say, said) = channel();
-        let (ours, on, tell) = (list.clone(), wanted.clone(), tell.0 as isize);
+        let (ours, on, (tell, msg)) = (self.list.clone(), self.wanted.clone(), self.tell);
         let _ = std::thread::Builder::new().name("notes".into()).spawn(move || {
             // SAFETY: COM for this thread, and plain messages.
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -90,7 +95,13 @@ impl Notes {
                 }
             }
         });
-        Notes { list, wanted, say }
+        say
+    }
+
+    fn say(&self, what: Say) {
+        if let Some(say) = &self.say {
+            let _ = say.send(what);
+        }
     }
 
     pub(crate) fn list(&self) -> List {
@@ -100,7 +111,7 @@ impl Notes {
     /// Something new came: look now.
     pub(crate) fn look(&self) {
         if self.wanted.load(Ordering::SeqCst) {
-            let _ = self.say.send(Say::Look);
+            self.say(Say::Look);
         }
     }
 
@@ -109,10 +120,13 @@ impl Notes {
         self.list.lock().ok().and_then(|l| l.as_ref()?.first().map(|n| n.at)).unwrap_or(0)
     }
 
-    /// Look only while the bell is there.
-    pub(crate) fn set_wanted(&self, wanted: bool) {
+    /// Look only while someone may see it.
+    pub(crate) fn set_wanted(&mut self, wanted: bool) {
         if self.wanted.swap(wanted, Ordering::SeqCst) != wanted && wanted {
-            let _ = self.say.send(Say::Look);
+            if self.say.is_none() {
+                self.say = Some(self.start());
+            }
+            self.say(Say::Look);
         }
     }
 
@@ -121,7 +135,7 @@ impl Notes {
         if let Ok(mut l) = self.list.lock() {
             l.iter_mut().for_each(|l| l.retain(|n| !ids.contains(&n.id)));
         }
-        let _ = self.say.send(Say::Remove(ids));
+        self.say(Say::Remove(ids));
     }
 }
 
@@ -129,16 +143,25 @@ impl Notes {
 /// read them.
 type Sign = (Vec<i64>, [String; 2]);
 
-/// None: the records can't be read.
-fn sign() -> Option<Sign> {
-    let allowed = |key: PCWSTR| {
+/// What Windows' settings say of reading them: for all programs, and for those like ours.
+fn access() -> [String; 2] {
+    let said = |key: PCWSTR| {
         let (mut text, mut size) = ([0u16; 16], 32);
         // SAFETY: only read, into a buffer whose size it's given.
         let _ = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, w!("Value"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut size)) };
         String::from_utf16_lossy(&text)
     };
-    let ids = crate::banner::listed()?;
-    Some((ids, [allowed(w!("Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\userNotificationListener")), allowed(w!("Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\userNotificationListener\\NonPackaged"))]))
+    [said(w!("Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\userNotificationListener")), said(w!("Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\userNotificationListener\\NonPackaged"))]
+}
+
+/// We may read them already: nobody is asked.
+pub(crate) fn allowed() -> bool {
+    access().iter().all(|a| a.trim_end_matches('\0') == "Allow")
+}
+
+/// None: the records can't be read.
+fn sign() -> Option<Sign> {
+    Some((crate::banner::listed()?, access()))
 }
 
 struct Reader {

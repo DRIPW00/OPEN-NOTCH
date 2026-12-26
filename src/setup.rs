@@ -160,9 +160,9 @@ unsafe fn remove(keep_settings: bool) -> std::result::Result<(), &'static str> {
     let _ = RegDeleteTreeW(HKEY_CURRENT_USER, LISTED);
     if !keep_settings {
         if let Some(settings) = folder("APPDATA", r"OpenNotch\settings.ini") {
-            let _ = std::fs::remove_file(&settings);
-            for name in crate::store::ALL {
+            for name in crate::store::ALL.into_iter().chain(["settings.ini"]) {
                 let _ = std::fs::remove_file(settings.with_file_name(name));
+                let _ = std::fs::remove_file(settings.with_file_name(format!("{name}.bak"))); // `settings::put_aside`
             }
             let _ = settings.parent().map(std::fs::remove_dir); // only if there's nothing else in it
         }
@@ -202,6 +202,8 @@ pub(crate) fn note_version() {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Step {
+    /// This Windows is too old for it.
+    Unfit,
     /// Is this their first time?
     Before,
     /// It isn't: looking for the copies they have...
@@ -340,10 +342,19 @@ pub(crate) fn run() -> Result<bool> {
     }
 }
 
+/// What it begins with. Removing it works on every Windows.
+fn first_step(job: Job, again: bool, build: u32) -> Step {
+    match job {
+        Job::Install if (1..sysinfo::WINDOWS_11).contains(&build) => Step::Unfit,
+        Job::Install if !again => Step::Before,
+        _ => Step::Ask,
+    }
+}
+
 /// How tall the notch is for a step, design px.
 fn tall(job: Job, step: Step, copies: usize) -> f32 {
     match step {
-        Step::Before | Step::Looking => QUESTION,
+        Step::Unfit | Step::Before | Step::Looking => QUESTION,
         Step::Copies => QUESTION + 6.0 + copies.min(COPIES) as f32 * COPY,
         _ if job == Job::Remove => OPEN.1 - LESS,
         _ => OPEN.1,
@@ -377,7 +388,7 @@ impl View {
         let (target, brush) = create_render_target(&factory)?;
         let on = job == Job::Remove || startup::enabled();
         let again = home().is_some_and(|h| h.exists());
-        let step = if job == Job::Install && !again { Step::Before } else { Step::Ask };
+        let step = first_step(job, again, sysinfo::windows_build().0);
         let from = |v: f32, to: f32, how| {
             let mut spring = Spring::new(v);
             spring.set_target(to, how);
@@ -529,7 +540,11 @@ impl View {
             };
             let olds = self.olds.as_deref().unwrap_or_default();
             let mut close_at = None;
-            if self.step == Step::Before {
+            if self.step == Step::Unfit {
+                say("OpenNotch needs Windows 11", &fonts.ring_big, at(x0, 88.0, x1, 112.0), 0xFFFFFF, 0.95);
+                say("This PC has an older one. Nothing was installed or changed.", &fonts.small_center, at(x0, 116.0, x1, 134.0), 0x98989F, 1.0);
+                close_at = Some(());
+            } else if self.step == Step::Before {
                 say("Have you used OpenNotch before?", &fonts.ring_big, at(x0, 82.0, x1, 106.0), 0xFFFFFF, 0.95);
                 answers(116.0, "No, it's my first time", "Yes, I have", false);
                 close_at = Some(());

@@ -258,10 +258,14 @@ impl App {
         }
         self.close_menu(false);
         self.peek.want(None);
-        self.start = None;
-        let Ok(start) = self.new_start(search) else { return };
-        let hwnd = start.sheet.hwnd;
-        self.start = Some(start);
+        let front = self.start_over();
+        if let Some(start) = &mut self.start {
+            start.back(search, front); // it was closing
+        } else {
+            let Ok(start) = self.new_start(search, front) else { return };
+            self.start = Some(start);
+        }
+        let Some(hwnd) = self.start.as_ref().map(|s| s.sheet.hwnd) else { return };
         self.in_use();
         if let Some(desk) = &self.desk {
             apps::load(&desk.apps, self.pins(), true, desk.sheet.hwnd, WM_MENU);
@@ -273,19 +277,38 @@ impl App {
         // Windows lets the program that sent the last input take the keyboard.
         keys::nudge();
         let _ = SetForegroundWindow(hwnd);
-        if self.covered_whole() {
-            self.show_over();
+        if self.covered_whole() && self.over_full != Some(true) {
+            self.show_over(); // the bar and the dock are there already if it only turned round
         }
-        self.start_animation();
+        self.start_afresh();
+    }
+
+    /// The app you're in. Windows' taskbar isn't one, nor its box of icons: then it's the one before.
+    pub(crate) unsafe fn front_app(&self) -> HWND {
+        let front = self.front_window();
+        self.desk.as_ref().filter(|_| missing::theirs(front)).map_or(front, |d| HWND(d.front.0 as *mut _))
     }
 
     /// The window in front, or the one Start is open over.
-    pub(crate) unsafe fn front_app(&self) -> HWND {
+    pub(crate) unsafe fn front_window(&self) -> HWND {
         let front = GetForegroundWindow();
         self.start.as_ref().filter(|s| s.sheet.hwnd == front).map_or(front, |s| s.front)
     }
 
-    unsafe fn new_start(&self, search: bool) -> Result<Start> {
+    /// The window Start opens over, to go back to.
+    unsafe fn start_over(&self) -> HWND {
+        let front = GetForegroundWindow();
+        let ours = self.start.as_ref().is_some_and(|s| s.sheet.hwnd == front);
+        if !ours && !missing::theirs(front) && !winstart::is(front) {
+            return front;
+        }
+        if let Some(start) = &self.start {
+            return start.front;
+        }
+        HWND(if self.covered_whole() { self.full_app } else { self.desk.as_ref().map_or(0, |d| d.front.0) } as *mut _)
+    }
+
+    unsafe fn new_start(&self, search: bool, front: HWND) -> Result<Start> {
         let desk = self.desk.as_ref().ok_or(E_FAIL)?;
         let s = self.dpi_scale;
         let mut sheet = Sheet::new(w!("OpenNotchStart"), start_proc, WINDOW_EX_STYLE(0))?;
@@ -300,7 +323,7 @@ impl App {
             sheet,
             search,
             pour: Pour::new(),
-            front: Some(GetForegroundWindow()).filter(|f| dock::taskbar() != Some(*f) && !winstart::is(*f)).unwrap_or(HWND(desk.front.0 as *mut _)),
+            front,
             typed: String::new(),
             entries: Vec::new(),
             heads: Vec::new(),
@@ -318,7 +341,7 @@ impl App {
             best: None,
             note: None,
             spots: Vec::new(),
-            _floor: if self.covered_whole() { self.floor(m).ok() } else { None },
+            _floor: if self.covered_whole() && !self.game { self.floor(m).ok() } else { None },
             files: Finder::start(desk.sheet.hwnd, WM_MENU),
             user: std::env::var("USERNAME").unwrap_or_default(),
             face: face(),
@@ -351,7 +374,7 @@ impl App {
         if back && !start.front.is_invalid() {
             let _ = SetForegroundWindow(start.front);
         }
-        self.start_animation();
+        self.start_afresh();
     }
 
     /// The apps or the files found changed.
@@ -485,7 +508,7 @@ impl App {
         true
     }
 
-    unsafe fn draw_start(&mut self) -> Result<()> {
+    pub(crate) unsafe fn draw_start(&mut self) -> Result<()> {
         let Some(mut start) = self.start.take() else { return Ok(()) };
         let drawn = self.paint_start(&mut start);
         self.start = Some(start);
@@ -851,6 +874,18 @@ fn deeds(id: &str, known: &jump::Found, in_start: bool, docked: bool) -> Vec<Ent
 }
 
 impl Start {
+    /// Opened again while it was closing: it turns round where it is, as empty as a new one. It may have
+    /// been Start and be a search now, or the other way.
+    fn back(&mut self, search: bool, front: HWND) {
+        self.pour.back();
+        (self.search, self.front) = (search, front);
+        self.typed.clear();
+        (self.best, self.note, self.hover, self.pressed) = (None, None, None, None);
+        (self.sure, self.unsure) = (Asked::default(), Asked::default());
+        self.scroll = Spring::new(0.0);
+        self.tall.set_target(if search { TOP + 34.0 } else { H }, MOVE);
+    }
+
     /// Where the scrolling part ends.
     fn bottom(&self) -> f32 {
         if self.search { H - 8.0 } else { H - FOOT }
@@ -884,7 +919,7 @@ impl Start {
     }
 
     pub(crate) unsafe fn left_for(&self, now: HWND) -> bool {
-        !now.is_invalid() && now != self.sheet.hwnd && now != self.front && dock::taskbar() != Some(now)
+        !now.is_invalid() && now != self.sheet.hwnd && now != self.front && !missing::theirs(now)
     }
 }
 

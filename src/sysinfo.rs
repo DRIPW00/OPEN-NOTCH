@@ -145,6 +145,33 @@ pub fn uses_fahrenheit() -> bool {
     text(&buffer, n) == "1"
 }
 
+/// The first Windows 11. OpenNotch isn't for older ones.
+pub const WINDOWS_11: u32 = 22_000;
+
+/// Which Windows this is: 26100, and how far it's updated.
+pub fn windows_build() -> (u32, u32) {
+    use windows::Win32::System::Registry::*;
+    const HERE: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let (mut build, mut long, mut more, mut four) = ([0u16; 16], 32u32, 0u32, 4u32);
+    // SAFETY: each is read into what's as large as it's said to be.
+    unsafe {
+        let _ = RegGetValueW(HKEY_LOCAL_MACHINE, HERE, w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(build.as_mut_ptr().cast()), Some(&mut long));
+        let _ = RegGetValueW(HKEY_LOCAL_MACHINE, HERE, w!("UBR"), RRF_RT_REG_DWORD, None, Some((&raw mut more).cast()), Some(&mut four));
+    }
+    (String::from_utf16_lossy(build.split(|c| *c == 0).next().unwrap_or_default()).parse().unwrap_or(0), more)
+}
+
+/// How times and dates are written here: with am and pm, and with the month first.
+pub fn writes() -> (bool, bool) {
+    let ask = |what| {
+        let mut buffer = [0u16; 80];
+        // SAFETY: fills the buffer it's given.
+        let n = unsafe { GetLocaleInfoEx(PCWSTR::null(), what, Some(&mut buffer)) };
+        text(&buffer, n)
+    };
+    (ask(LOCALE_STIMEFORMAT).contains('t'), ask(LOCALE_SSHORTDATE).to_lowercase().starts_with('m'))
+}
+
 /// Windows' first day of the week, 0 = Sunday.
 pub fn first_weekday() -> i32 {
     let mut buffer = [0u16; 4];

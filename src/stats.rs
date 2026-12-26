@@ -6,17 +6,19 @@
 //! - RAM: GlobalMemoryStatusEx.
 //! - GPU: the "GPU Engine" performance counters (3D engine utilisation),
 //!   per graphics card; we show the busiest card.
-//! - SSD: free and total space on the Windows drive (C:).
+//! - SSD: free and total space on the Windows drive; and on the others, partitions and USB drives
+//!   too, which are looked at less often. No network drives: one that isn't there keeps us waiting.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows::core::{w, GUID, PCWSTR};
+use windows::core::{w, GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, QueryDosDeviceW};
+use windows::Win32::System::Diagnostics::Debug::{SetThreadErrorMode, SEM_FAILCRITICALERRORS};
 use windows::Win32::System::Performance::*;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
@@ -34,10 +36,73 @@ pub struct Stats {
     /// 0–1 for the busiest graphics card, and its name.
     pub gpu: Option<f32>,
     pub gpu_name: String,
+    /// The Windows drive, and its letter.
     pub disk_free: u64,
     pub disk_total: u64,
+    pub letter: char,
+    /// The others, by letter.
+    pub drives: Vec<Drive>,
     /// e.g. "Core i7-13650HX"
     pub cpu_name: String,
+}
+
+/// A drive or partition beside the one Windows is on.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Drive {
+    pub letter: char,
+    pub name: String,
+    pub free: u64,
+    pub total: u64,
+}
+
+impl Drive {
+    /// How full it is, 0 to 1.
+    pub fn used(&self) -> f32 {
+        1.0 - self.free as f32 / self.total.max(1) as f32
+    }
+}
+
+/// The others are looked at every so many samples.
+const DRIVES_EVERY: u32 = 10;
+
+/// 320 GB, 1.8 TB; of little a decimal.
+pub fn room(bytes: u64) -> String {
+    let gb = bytes as f64 / 1024f64.powi(3);
+    match gb {
+        ..9.95 => format!("{gb:.1} GB"),
+        ..999.5 => format!("{gb:.0} GB"),
+        _ => format!("{:.1} TB", gb / 1024.0),
+    }
+}
+
+/// Free and total bytes. None: nothing is in it, or it's locked.
+unsafe fn space(letter: char) -> Option<(u64, u64)> {
+    let (mut free, mut total) = (0u64, 0u64);
+    GetDiskFreeSpaceExW(&HSTRING::from(format!("{letter}:\\")), None, Some(&mut total), Some(&mut free)).ok()?;
+    (total > 0).then_some((free, total))
+}
+
+/// Every drive of this PC but `windows`.
+unsafe fn others(windows: char) -> Vec<Drive> {
+    const REMOVABLE: u32 = 2;
+    const FIXED: u32 = 3;
+    let there = GetLogicalDrives();
+    ('A'..='Z').enumerate().filter(|(i, letter)| there >> i & 1 == 1 && *letter != windows).filter_map(|(_, letter)| {
+        let root = HSTRING::from(format!("{letter}:\\"));
+        let kind = GetDriveTypeW(&root);
+        // A folder that was given a letter (subst) is on a drive that's here already.
+        let mut target = [0u16; 300];
+        let n = QueryDosDeviceW(&HSTRING::from(format!("{letter}:")), Some(&mut target)) as usize;
+        if !matches!(kind, REMOVABLE | FIXED) || String::from_utf16_lossy(&target[..n]).starts_with("\\??\\") {
+            return None;
+        }
+        let (free, total) = space(letter)?;
+        let mut name = [0u16; 64];
+        let _ = GetVolumeInformationW(&root, Some(&mut name), None, None, None, None);
+        let name = String::from_utf16_lossy(name.split(|c| *c == 0).next().unwrap_or_default()).trim().to_string();
+        let name = if !name.is_empty() { name } else if kind == REMOVABLE { "USB drive".into() } else { "Local disk".into() };
+        Some(Drive { letter, name, free, total })
+    }).collect()
 }
 
 pub struct Monitor {
@@ -82,6 +147,9 @@ unsafe fn run(stats: &Mutex<Stats>, off: &Receiver<()>, notify: isize) {
     let mut last_cpu: Option<(u64, u64)> = None; // (idle, total)
     let mut gpu: Option<Gpu> = None;
     let cpu_name = cpu_name();
+    let windows = std::env::var("SystemDrive").ok().and_then(|d| d.chars().next()).unwrap_or('C').to_ascii_uppercase();
+    let mut samples = 0;
+    let _ = SetThreadErrorMode(SEM_FAILCRITICALERRORS, None); // no "insert a disk" for a card reader
     loop {
         // CPU
         let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
@@ -102,8 +170,7 @@ unsafe fn run(stats: &Mutex<Stats>, off: &Receiver<()>, notify: isize) {
         let _ = GlobalMemoryStatusEx(&mut memory);
 
         // SSD (the Windows drive)
-        let (mut free, mut total) = (0u64, 0u64);
-        let _ = GetDiskFreeSpaceExW(w!("C:\\"), None, Some(&mut total), Some(&mut free));
+        let (free, total) = space(windows).unwrap_or_default();
 
         let gpu_now = gpu.as_mut().map(|g| g.sample());
 
@@ -115,6 +182,7 @@ unsafe fn run(stats: &Mutex<Stats>, off: &Receiver<()>, notify: isize) {
             s.ram_used = memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys);
             s.disk_free = free;
             s.disk_total = total;
+            s.letter = windows;
             if let Some((used, name)) = gpu_now {
                 s.gpu = used;
                 s.gpu_name = name.unwrap_or_default();
@@ -127,6 +195,14 @@ unsafe fn run(stats: &Mutex<Stats>, off: &Receiver<()>, notify: isize) {
         if gpu.is_none() {
             gpu = Some(Gpu::new());
         }
+        // So may a disk that's asleep.
+        if samples % DRIVES_EVERY == 0 {
+            let drives = others(windows);
+            if let Ok(mut s) = stats.lock() {
+                s.drives = drives;
+            }
+        }
+        samples += 1;
         if off.recv_timeout(Duration::from_millis(if cpu.is_none() { 250 } else { 1000 })) != Err(RecvTimeoutError::Timeout) {
             return;
         }

@@ -36,6 +36,8 @@ use crate::pics::{Pic, Pics};
 const IDLE: Duration = Duration::from_secs(3);
 /// Make sure this often that Explorer hasn't brought its taskbar back.
 const HOLD: Duration = Duration::from_millis(300);
+/// In game mode only that the taskbar stays out of sight.
+const HOLD_AT_REST: Duration = Duration::from_secs(2);
 /// After something happened: straight away, and as the buttons slide into place.
 const LOOKS_MS: [u64; 5] = [0, 150, 400, 1000, 1900];
 /// An app without a picture is asked for it again after this long, then twice as long, and so on.
@@ -48,6 +50,8 @@ const GUARD: &str = "--guard-taskbar";
 const CLEAR: u8 = 1;
 /// The button for the apps that don't fit.
 pub(crate) const MORE: &str = "more";
+/// Our own Start button.
+pub(crate) const START: &str = "start";
 
 const APP_ID: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 };
 /// What knows the pins of Windows' taskbar. Not documented; Chrome and Firefox use it as well.
@@ -68,6 +72,12 @@ unsafe trait IPinnedList3: IUnknown {
 
 /// The taskbar we've hidden (0: none), for putting it back if we crash.
 static HIDDEN: AtomicIsize = AtomicIsize::new(0);
+/// Ours is in its place (Settings > Dock and Start); without it Windows' own can be seen.
+static WANT: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn stand_in(on: bool) {
+    WANT.store(on, Ordering::SeqCst);
+}
 
 /// The dock hides: windows may use the space the invisible taskbar takes.
 static WIDE: AtomicBool = AtomicBool::new(false);
@@ -166,6 +176,21 @@ fn has(list: &[String], id: &str) -> bool {
     list.iter().any(|p| p.eq_ignore_ascii_case(id))
 }
 
+/// From one button to the next. Some may be wider, with their names on them.
+fn step(buttons: &[Button]) -> i32 {
+    let wide = buttons[0].rect.right - buttons[0].rect.left;
+    buttons.windows(2).map(|w| w[1].rect.left - w[0].rect.left).filter(|d| *d > 0).min().unwrap_or(wide)
+}
+
+/// ...with our Start button before them. Windows' own is there, so there's room.
+pub(crate) fn with_start(mut buttons: Vec<Button>) -> Vec<Button> {
+    if let Some(first) = buttons.first().map(|b| b.rect) {
+        let rect = RECT { left: first.left - step(&buttons), right: first.left, ..first };
+        buttons.insert(0, Button { id: START.into(), name: "Start".into(), rect, ..Default::default() });
+    }
+    buttons
+}
+
 /// The dock's own order: what Windows has pinned, less what you took off, then what you pinned
 /// (`mine`, ready made), then the others that run. The same places as Windows' while you've
 /// changed nothing.
@@ -173,8 +198,7 @@ fn arrange(found: Vec<Button>, mine: Vec<Button>, fewer: &[String]) -> Vec<Butto
     if found.is_empty() || mine.is_empty() && !found.iter().any(|b| b.pinned && has(fewer, &b.id)) {
         return found;
     }
-    let (first, wide) = (found[0].rect, found[0].rect.right - found[0].rect.left);
-    let step = found.windows(2).map(|w| w[1].rect.left - w[0].rect.left).filter(|d| *d > 0).min().unwrap_or(wide);
+    let (first, wide, step) = (found[0].rect, found[0].rect.right - found[0].rect.left, step(&found));
     let (theirs, others): (Vec<Button>, Vec<Button>) = found.into_iter().partition(|b| b.pinned);
     let mine: Vec<Button> = mine.into_iter().filter(|m| !theirs.iter().any(|t| t.id.eq_ignore_ascii_case(&m.id))).collect();
     let mut out: Vec<Button> = Vec::new();
@@ -293,6 +317,7 @@ pub(crate) fn end_guard() {
 
 /// We're crashing: give the taskbar back.
 pub(crate) fn emergency() {
+    crate::missing::restore();
     let bar = HIDDEN.swap(0, Ordering::SeqCst);
     if bar != 0 {
         // SAFETY: plain calls; a window that's gone just fails.
@@ -323,7 +348,9 @@ pub(crate) fn guarding() -> bool {
             }
             fit_windows(false);
             crate::banner::restore_any();
+            crate::osd::restore_any();
             crate::winstart::restore();
+            crate::missing::restore();
         }
     }
     true
@@ -407,7 +434,9 @@ unsafe fn run(said: Receiver<Say>, now: &Mutex<Taskbar>, pins: &Mutex<Pins>, tel
     let mut looked = Instant::now();
     loop {
         let t = Instant::now();
-        let wait = due.iter().min().map_or(HOLD, |d| d.saturating_duration_since(t)).min(HOLD);
+        let resting = crate::games::resting();
+        let hold = if resting { HOLD_AT_REST } else { HOLD };
+        let wait = due.iter().min().map_or(hold, |d| d.saturating_duration_since(t)).min(hold);
         match said.recv_timeout(wait) {
             Ok(Say::Stop) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(Say::Look) => due = LOOKS_MS.map(|ms| Instant::now() + Duration::from_millis(ms)).to_vec(),
@@ -428,7 +457,7 @@ unsafe fn run(said: Receiver<Say>, now: &Mutex<Taskbar>, pins: &Mutex<Pins>, tel
             Err(RecvTimeoutError::Timeout) => {}
         }
         let t = Instant::now();
-        if due.iter().all(|d| *d > t) && looked.elapsed() < IDLE {
+        if due.iter().all(|d| *d > t) && (resting || looked.elapsed() < IDLE) {
             if let Some(bar) = taskbar().filter(|b| b.0 as isize == HIDDEN.load(Ordering::SeqCst)) {
                 hide(bar);
                 if WIDE.load(Ordering::SeqCst) {
@@ -460,7 +489,7 @@ unsafe fn run(said: Receiver<Say>, now: &Mutex<Taskbar>, pins: &Mutex<Pins>, tel
         if changed {
             tell();
         }
-        if !empty {
+        if !empty && WANT.load(Ordering::SeqCst) {
             hide(bar);
         } else if is_changed(bar) {
             give_back(bar);
@@ -740,10 +769,10 @@ pub(crate) unsafe fn who(h: HWND) -> Option<Open> {
     Some(Open { hwnd: h.0 as isize, title: String::from_utf16_lossy(&title[..n]), app: app_of(h, pid), path })
 }
 
-/// The windows Alt+Tab would show, in front first.
-pub(crate) unsafe fn open_windows() -> Vec<Open> {
+/// The windows Alt+Tab would show, in front first, and their titles.
+pub(crate) unsafe fn listed() -> Vec<(HWND, String)> {
     unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
-        let out = &mut *(out.0 as *mut Vec<Open>);
+        let out = &mut *(out.0 as *mut Vec<(HWND, String)>);
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
         // Ours aren't listed. Nor asked for their names: as we close, the thread they're on waits
@@ -756,18 +785,28 @@ pub(crate) unsafe fn open_windows() -> Vec<Open> {
         let mut cloaked = 0u32;
         let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
         let listed = ex.contains(WS_EX_APPWINDOW) || !owned && !ex.contains(WS_EX_TOOLWINDOW);
-        let mut title = [0u16; 200];
-        let n = GetWindowTextW(h, &mut title).max(0) as usize;
-        if !IsWindowVisible(h).as_bool() || cloaked != 0 || !listed || n == 0 {
+        if !listed || cloaked != 0 || !IsWindowVisible(h).as_bool() {
             return true.into();
         }
-        let app = app_of(h, pid);
-        out.push(Open { hwnd: h.0 as isize, title: String::from_utf16_lossy(&title[..n]), app, path: crate::privacy::process_path(pid).unwrap_or_default() });
+        let mut title = [0u16; 200];
+        let n = GetWindowTextW(h, &mut title).max(0) as usize;
+        if n > 0 {
+            out.push((h, String::from_utf16_lossy(&title[..n])));
+        }
         true.into()
     }
     let mut out = Vec::new();
-    let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut Vec<Open> as isize));
+    let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut Vec<(HWND, String)> as isize));
     out
+}
+
+/// ...and whose they are, which takes longer.
+pub(crate) unsafe fn open_windows() -> Vec<Open> {
+    listed().into_iter().map(|(h, title)| {
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        Open { hwnd: h.0 as isize, title, app: app_of(h, pid), path: crate::privacy::process_path(pid).unwrap_or_default() }
+    }).collect()
 }
 
 #[cfg(test)]

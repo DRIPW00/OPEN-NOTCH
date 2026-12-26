@@ -254,6 +254,7 @@ impl App {
                 Page::Clipboard => self.draw_clips(t, brush, alpha),
                 Page::Timer => self.draw_timer(t, brush, alpha),
                 Page::Todo => self.draw_todo(t, brush, alpha),
+                Page::Notes => self.draw_notes(t, brush, alpha),
             } };
             if ring_offset(i, pos, count).abs() < 0.001 {
                 // Only the settled page is clickable.
@@ -715,11 +716,12 @@ impl App {
 
         let ram = (sys.ram_total > 0).then(|| sys.ram_used as f32 / sys.ram_total as f32);
         let ssd_used = (sys.disk_total > 0).then(|| 1.0 - sys.disk_free as f32 / sys.disk_total as f32);
+        let ssd = self.drive_label();
         let columns: [(&str, u32, Option<f32>, String); 4] = [
             ("CPU", CPU_PINK, sys.cpu, if sys.cpu_name.is_empty() { "Processor".to_string() } else { sys.cpu_name.clone() }),
             ("RAM", RAM_LIME, ram, if sys.ram_total > 0 { format!("{:.1} / {:.0} GB", gb(sys.ram_used), gb(sys.ram_total)) } else { String::new() }),
             ("GPU", GPU_PURPLE, sys.gpu, if sys.gpu_name.is_empty() { "Graphics".to_string() } else { sys.gpu_name.clone() }),
-            ("SSD", SSD_CYAN, ssd_used, if sys.disk_total > 0 { format!("{:.0} GB free", gb(sys.disk_free)) } else { String::new() }),
+            (&ssd, SSD_CYAN, ssd_used, if sys.disk_total > 0 { format!("{:.0} GB free", gb(sys.disk_free)) } else { String::new() }),
         ];
         // Four across, or one per row down the narrow side card: ring, then name and detail.
         if self.prefs.edge.sideways() {
@@ -780,7 +782,66 @@ impl App {
             self.brush.SetColor(&rgb(0x98989F, 1.0));
             self.gfx.text(t, detail, &self.gfx.fonts.small_center, rect(at(x - col_w / 2.0 + 8.0), y(92.0), at(x + col_w / 2.0 - 8.0), y(107.0)), brush);
         }
-        if tiles { self.draw_usage(t, brush, 116.0 + head::GAP, alpha) } else { Vec::new() }
+        if !tiles {
+            return Vec::new();
+        }
+        self.draw_drives(t, brush, 116.0 + head::GAP, alpha);
+        self.draw_usage(t, brush, 116.0 + head::GAP + self.drives_h(), alpha)
+    }
+
+    /// The drives beside the one Windows is on, as many as there's room for. Classic has only that one.
+    pub(crate) fn drives(&self) -> &[stats::Drive] {
+        let most = if !self.fancy() || !self.prefs.has(Part::Drives) { 0 } else if self.prefs.edge.sideways() { 6 } else { 10 };
+        &self.sys.drives[..self.sys.drives.len().min(most)]
+    }
+
+    /// What the Windows drive is called: with others below it, its letter.
+    pub(crate) fn drive_label(&self) -> String {
+        if self.drives().is_empty() { "SSD".into() } else { format!("{}:", self.sys.letter) }
+    }
+
+    /// The box with the other drives, and the space over it.
+    pub(crate) fn drives_h(&self) -> f32 {
+        match self.drives().len() {
+            0 => 0.0,
+            n => head::GAP + n as f32 * DRIVE_H + 2.0 * DRIVE_PAD,
+        }
+    }
+
+    /// One row each: letter, name, how full it is, and what's free. In line with the screen time's.
+    unsafe fn draw_drives(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, top: f32, alpha: f32) {
+        if self.drives().is_empty() {
+            return;
+        }
+        let (s, w_box) = (self.dpi_scale, self.w_box());
+        let ox = self.px_w as f32 / 2.0 - w_box / 2.0 * s;
+        let (at, y) = (|x: f32| ox + x * s, |v: f32| (top + v) * s);
+        let fonts = &self.gfx.fonts;
+        let set = |hex: u32, a: f32| {
+            self.brush.SetColor(&rgb(hex, 1.0));
+            self.brush.SetOpacity(a * alpha);
+        };
+        let round = |r: D2D_RECT_F, by: f32| t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: by * s, radiusY: by * s }, brush);
+        self.stagger(t, 4);
+        let whole = rect(at(0.0), y(0.0), at(w_box), y(self.drives_h() - head::GAP));
+        set(0xFFFFFF, 0.06 + 0.05 * self.over("drives", &whole));
+        round(whole, head::TILE);
+        for (i, d) in self.drives().iter().enumerate() {
+            let row = DRIVE_PAD + i as f32 * DRIVE_H;
+            let mid = row + DRIVE_H / 2.0;
+            set(SSD_CYAN, 1.0);
+            self.gfx.text(t, &format!("{}:", d.letter), &fonts.pill, rect(at(17.0), y(row), at(46.0), y(row + DRIVE_H)), brush);
+            set(0xFFFFFF, 1.0);
+            self.gfx.text(t, &d.name, &fonts.bubble_text, rect(at(48.0), y(row), at(200.0), y(row + DRIVE_H)), brush);
+            let (x0, x1) = (210.0, w_box - 104.0);
+            set(0xFFFFFF, 0.1);
+            round(rect(at(x0), y(mid - 3.0), at(x1), y(mid + 3.0)), 3.0);
+            let used = self.fx_val(look::fx_id(("drive", d.letter)), d.used(), 0.0).clamp(0.02, 1.0);
+            set(SSD_CYAN, 1.0);
+            round(rect(at(x0), y(mid - 3.0), at(x0 + (x1 - x0) * used), y(mid + 3.0)), 3.0);
+            set(0x98989F, 1.0);
+            self.gfx.text(t, &format!("{} free", stats::room(d.free)), &fonts.time_right, rect(at(x1), y(row), at(w_box - 14.0), y(row + DRIVE_H)), brush);
+        }
     }
 
     /// Slide to another page (wraps around), resizing the card to fit it.
@@ -835,6 +896,10 @@ impl App {
         }
     }
 }
+
+/// A row of the System page's other drives, and the space over and under them.
+const DRIVE_H: f32 = 27.0;
+const DRIVE_PAD: f32 = 8.0;
 
 /// Width of the "+N" pill for source tabs that don't fit, gap included (design pixels).
 const MORE_TABS_W: f32 = 36.0;
