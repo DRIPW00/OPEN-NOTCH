@@ -58,7 +58,8 @@ unsafe fn is_it(hwnd: HWND, shell: u32) -> bool {
         return false;
     }
     let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    let its_own = || if want == OLD_CLASS { FindWindowExW(Some(hwnd), None, w!("DirectUIHWND"), PCWSTR::null()).is_ok_and(|h| !h.is_invalid()) } else { thread_name(thread).starts_with("HardwareConfirmator") };
+    // By its letters: the same text may be at two places in the program.
+    let its_own = || if want.as_wide() == OLD_CLASS.as_wide() { FindWindowExW(Some(hwnd), None, w!("DirectUIHWND"), PCWSTR::null()).is_ok_and(|h| !h.is_invalid()) } else { thread_name(thread).starts_with("HardwareConfirmator") };
     thread != 0 && pid == shell && its_own()
 }
 
