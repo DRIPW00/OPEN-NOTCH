@@ -381,7 +381,7 @@ impl App {
             Tab::Controls => parts(Place::Controls).collect(),
             Tab::Bar => part(Part::Bar).into_iter().chain([switch("Hide the top bar", "It comes out when the pointer reaches the top edge", p.bar_hides, Action::BarHides)]).chain(BAR_ITEMS.iter().map(|(item, _, name, note)| switch(name, note, p.bar.contains(item), Action::InBar(*item)))).collect(),
             Tab::Dock => {
-                let mut rows: Vec<Row> = [Part::Dock, Part::Start, Part::Tidy, Part::Previews, Part::Strips].into_iter().filter_map(part).collect();
+                let mut rows: Vec<Row> = [Part::Dock, Part::Start, Part::Tidy, Part::Often, Part::Previews, Part::Strips].into_iter().filter_map(part).collect();
                 rows.splice(1..1, [
                     switch("Hide the dock", if p.their_hiding == dock::Hides::Held { "Windows' taskbar hides too; that's off while the dock is here" } else { "It comes out when the pointer reaches the bottom edge" }, p.dock_hides, Action::DockHides),
                     switch("Show the whole window", "Rest on a window's picture to see the window itself", p.peeks, Action::Peeks),
@@ -392,7 +392,7 @@ impl App {
                 if p.has(Part::Start) {
                     rows.insert(tidy, pills("Start layout", "Or click its name in Start", &start::LOOKS, p.start_look, Action::StartLook));
                 } else {
-                    rows.remove(tidy);
+                    rows.drain(tidy..tidy + 2);
                 }
                 if p.has(Part::Dock) && p.has(Part::Start) {
                     rows.insert(2, switch("Start button", "In the dock, left of the apps", p.dock_start, Action::DockStart));

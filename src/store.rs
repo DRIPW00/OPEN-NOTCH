@@ -13,8 +13,10 @@ pub(crate) const TASKS: &str = "tasks.dat";
 pub(crate) const PINS: &str = "pins.dat";
 pub(crate) const LAYOUTS: &str = "layouts.dat";
 pub(crate) const TIMES: &str = "screentime.dat";
+/// Which apps there are, and how much you use them (often.rs).
+pub(crate) const APPS: &str = "apps.dat";
 /// All of them, for setup to take away.
-pub(crate) const ALL: [&str; 4] = [TASKS, PINS, LAYOUTS, TIMES];
+pub(crate) const ALL: [&str; 5] = [TASKS, PINS, LAYOUTS, TIMES, APPS];
 
 fn path(name: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("OpenNotch").join(name))

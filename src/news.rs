@@ -3,9 +3,10 @@
 //! theirs, and with a new version all of it starts afresh.
 
 /// (what, and a little more)
-pub(crate) const NEW: [(&str, &str); 14] = [
+pub(crate) const NEW: [(&str, &str); 15] = [
     ("Start is tidy", "Only your apps. No manuals, no uninstallers"),
     ("Start has layouts", "Icons, List, Groups or Two sides. You pick"),
+    ("New apps say New", "They're in Start with the apps you use most"),
     ("What's new", "This page. It tells you what changed"),
     ("The new desktop is on", "Our own bar, dock and Start. You can turn it off in General"),
     ("Limits for more AI apps", "Codex, Copilot and Antigravity, not only Claude"),

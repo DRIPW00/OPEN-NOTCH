@@ -19,8 +19,11 @@ use crate::audio::take_string;
 use crate::gfx::Icon;
 use crate::helper::Helper;
 use crate::jump;
+use crate::often;
 use crate::sorting;
 use crate::start::Show;
+use crate::store;
+use crate::when;
 use crate::pics::{Pic, Pics};
 
 /// Big enough for the dock's icons when they swell.
@@ -49,19 +52,22 @@ pub(crate) struct Sort {
     pub(crate) group: usize,
     /// Not an app, but a manual, a website, an uninstaller.
     pub(crate) aside: bool,
+    /// How much you use it, s, and whether it has just been installed (often.rs).
+    pub(crate) used: u32,
+    pub(crate) new: bool,
 }
 
 impl InstalledApp {
     /// A line of the copy's answer.
     pub(crate) fn line(&self) -> String {
         let s = &self.sort;
-        format!("{}\t{}\t{}\t{}\t{}\n", self.id, self.name, s.folder, s.group, s.aside as u8)
+        format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n", self.id, self.name, s.folder, s.group, s.aside as u8, s.used, s.new as u8)
     }
 
     fn from_line(line: &str) -> Option<InstalledApp> {
-        let [id, name, folder, group, aside] = line.split('\t').collect::<Vec<_>>()[..] else { return None };
+        let [id, name, folder, group, aside, used, new] = line.split('\t').collect::<Vec<_>>()[..] else { return None };
         let group = group.parse().ok().filter(|g| *g < sorting::GROUPS.len()).unwrap_or(sorting::OTHER);
-        Some(InstalledApp { name: name.into(), id: id.into(), sort: Sort { folder: folder.into(), group, aside: aside == "1" }, pic: None })
+        Some(InstalledApp { name: name.into(), id: id.into(), sort: Sort { folder: folder.into(), group, aside: aside == "1", used: used.parse().unwrap_or(0), new: new == "1" }, pic: None })
     }
 }
 
@@ -191,7 +197,15 @@ fn names(apps: &Apps, show: &Show, all: bool, helper: &mut Helper) -> VecDeque<(
     if list.is_empty() {
         [list] = helper.ask('L', ""); // from another copy
     }
-    let found: Vec<InstalledApp> = String::from_utf8_lossy(&list).lines().filter_map(InstalledApp::from_line).collect();
+    let mut found: Vec<InstalledApp> = String::from_utf8_lossy(&list).lines().filter_map(InstalledApp::from_line).collect();
+    if !show.often {
+        often::forget(&mut found);
+    } else if !found.is_empty() {
+        let mut known = often::Known::parse(&store::read_text(store::APPS));
+        if known.weigh(&mut found, when::unix_now()) {
+            store::write(store::APPS, known.text().as_bytes());
+        }
+    }
     let Ok(mut apps) = apps.lock() else { return VecDeque::new() };
     // No answer: what we know stays.
     if found.is_empty() {
@@ -226,6 +240,8 @@ pub(crate) unsafe fn list() -> windows::core::Result<Vec<(InstalledApp, IShellIt
     }
 }
 
+const LINK_ARGUMENTS: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x436F2667_14E2_4FEB_B30A_146C53B5B674), pid: 100 };
+
 /// The same by name, each with where it goes in Start. Only for the copy.
 pub(crate) unsafe fn sorted() -> windows::core::Result<Vec<InstalledApp>> {
     let mut found = list()?;
@@ -233,11 +249,15 @@ pub(crate) unsafe fn sorted() -> windows::core::Result<Vec<InstalledApp>> {
     // An app's own ID, or what comes before the "!" in a Store app's.
     let key = |id: &str| id.split('!').next().unwrap_or(id).to_lowercase();
     let theirs = sorting::theirs(&found.iter().map(|(a, _)| key(&a.id)).collect());
+    let uses = often::uses();
     Ok(found.into_iter().map(|(app, item)| {
         let target = target_of(&item).unwrap_or_default();
         let folder = shortcut_of(&item).map(|s| sorting::folder(&s)).unwrap_or_default();
         let group = sorting::group(&app.name, &target, &folder, theirs.get(&key(&app.id)).copied(), || crate::games::known(&target));
-        InstalledApp { sort: Sort { aside: sorting::aside(&app.name, &app.id, &target, &folder), group, folder }, ..app }
+        let with = || item.cast::<IShellItem2>().ok().and_then(|i| take_string(i.GetString(&LINK_ARGUMENTS).ok()?)).unwrap_or_default();
+        let aside = sorting::aside(&app.name, &app.id, &target, with, &folder);
+        let (used, was) = uses.get(&app.id.to_lowercase()).copied().unwrap_or_default();
+        InstalledApp { sort: Sort { aside, group, folder, used, new: !was }, ..app }
     }).collect())
 }
 

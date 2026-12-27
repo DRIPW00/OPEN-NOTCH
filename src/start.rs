@@ -40,6 +40,8 @@ const LEFT: f32 = 236.0;
 const SIDE_COLS: usize = 4;
 /// Icons on a folder.
 const MINIS: usize = 4;
+/// An app you've used for less than this isn't one you use often, s.
+const USED: u32 = 60;
 /// What can be done with the best match: two in a row, this tall and this far in.
 const DEED_H: f32 = 34.0;
 const DEED_IN: f32 = 44.0;
@@ -104,6 +106,8 @@ pub(crate) struct Show {
     pub(crate) look: usize,
     /// Without manuals and the like, and what belongs together in a folder.
     pub(crate) tidy: bool,
+    /// With a row of new apps and those used most.
+    pub(crate) often: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -183,6 +187,8 @@ struct Entry {
     at: (f32, f32, f32, f32),
     /// It isn't scrolled.
     still: bool,
+    /// Just installed, or there's one in it that is.
+    new: bool,
     /// A folder's: the first of its apps.
     minis: Vec<(String, Option<Arc<pics::Pic>>)>,
 }
@@ -341,6 +347,15 @@ fn things(all: &[apps::InstalledApp], there: &[usize], tidy: bool) -> Vec<What> 
     out.into_iter().map(|o| o.1).collect()
 }
 
+/// New apps, then those you use most; not the ones that are pinned right above.
+fn often(all: &[apps::InstalledApp], there: &[usize], pinned: &[usize]) -> Vec<usize> {
+    let sort = |i: &usize| &all[*i].sort;
+    let mut some: Vec<usize> = there.iter().copied().filter(|i| !pinned.contains(i) && (sort(i).new || sort(i).used >= USED)).collect();
+    some.sort_by_key(|i| (!sort(i).new, std::cmp::Reverse(sort(i).used)));
+    // One or two would look lost.
+    if some.len() < 3 && !some.iter().any(|i| sort(i).new) { Vec::new() } else { some }
+}
+
 fn called<'a>(all: &'a [apps::InstalledApp], what: &'a What) -> &'a str {
     match what {
         What::App(i) => &all[*i].name,
@@ -366,18 +381,38 @@ fn lay_out(all: &[apps::InstalledApp], show: &Show, inside: Option<&str>) -> Lai
         return laid;
     }
     let pinned: Vec<usize> = show.pins.iter().filter_map(|id| all.iter().position(|a| a.id.eq_ignore_ascii_case(id))).collect();
+    let often = if show.often { often(all, &there, &pinned) } else { Vec::new() };
+    let says = |shown: &[usize]| match shown.iter().filter(|i| all[**i].sort.new).count() {
+        0 => "Often used",
+        n if n == shown.len() => "New",
+        _ => "New and often used",
+    };
     let mut top = 0.0;
     if show.look == 3 {
         // They stay beside the list; the ones there's no room for are in it all the same.
         let left = PAD + LEFT + 16.0;
         let rows = ((H - FOOT - TOP - HEAD) / CELL_H) as usize;
         laid.heads.push(head("Pinned", (left + 8.0, 0.0), true, false));
-        let (cells, _) = cells(pinned.len().min(rows * SIDE_COLS), (left, HEAD), W - PAD - left, SIDE_COLS, CELL_H);
-        laid.things.extend(pinned.iter().map(|i| What::App(*i)).zip(cells).map(|(w, at)| (w, at, true)));
+        let (places, end) = cells(pinned.len().min(rows * SIDE_COLS), (left, HEAD), W - PAD - left, SIDE_COLS, CELL_H);
+        laid.things.extend(pinned.iter().map(|i| What::App(*i)).zip(places).map(|(w, at)| (w, at, true)));
+        // Under them, if there's room for it.
+        let often = &often[..often.len().min(SIDE_COLS)];
+        if !often.is_empty() && end + 6.0 + HEAD + CELL_H <= H - FOOT - TOP {
+            laid.heads.push(head(says(often), (left + 8.0, end + 6.0), true, false));
+            let (places, _) = cells(often.len(), (left, end + 6.0 + HEAD), W - PAD - left, SIDE_COLS, CELL_H);
+            laid.things.extend(often.iter().map(|i| What::App(*i)).zip(places).map(|(w, at)| (w, at, true)));
+        }
     } else if !pinned.is_empty() {
         laid.heads.push(head("Pinned", (PAD + 8.0, 0.0), false, false));
         let (cells, end) = grid(pinned.len(), HEAD);
         laid.things.extend(pinned.iter().map(|i| What::App(*i)).zip(cells).map(|(w, at)| (w, at, false)));
+        top = end + 6.0;
+    }
+    if show.look != 3 && !often.is_empty() {
+        let often = &often[..often.len().min(COLS)];
+        laid.heads.push(head(says(often), (PAD + 8.0, top), false, false));
+        let (cells, end) = grid(often.len(), top + HEAD);
+        laid.things.extend(often.iter().map(|i| What::App(*i)).zip(cells).map(|(w, at)| (w, at, false)));
         top = end + 6.0;
     }
     if there.is_empty() {
@@ -590,7 +625,7 @@ impl App {
 
     /// What Start shows with nothing typed, and how.
     pub(crate) fn show(&self) -> Show {
-        Show { pins: self.pins(), look: self.prefs.start_look, tidy: self.prefs.has(Part::Tidy) }
+        Show { pins: self.pins(), look: self.prefs.start_look, tidy: self.prefs.has(Part::Tidy), often: self.prefs.has(Part::Often) }
     }
 
     /// Another layout.
@@ -651,7 +686,7 @@ impl App {
             };
             let none = (0.0, 0.0, 0.0, 0.0);
             // What it comes to, before anything else: Enter copies it.
-            let answer = |name: String, detail: String, want| Entry { want, name, detail, pic: None, icon: None, at: none, still: false, minis: Vec::new() };
+            let answer = |name: String, detail: String, want| Entry { want, name, detail, pic: None, icon: None, at: none, still: false, new: false, minis: Vec::new() };
             let found = answers::answer(&start.typed, when::unix_now()).map(|a| answer(a.say, format!("{}  ·  Enter copies it", a.how), Want::Answer(Some(a.copy))));
             let found = found.or_else(|| {
                 let money = answers::money(&start.typed)?;
@@ -685,7 +720,7 @@ impl App {
                 _ => start.best = None,
             }
             put("Apps", found);
-            let page = |(name, page): (&str, &str)| Entry { want: Want::Page(page.to_string()), name: name.to_string(), detail: "Windows settings".into(), pic: None, icon: None, at: none, still: false, minis: Vec::new() };
+            let page = |(name, page): (&str, &str)| Entry { want: Want::Page(page.to_string()), name: name.to_string(), detail: "Windows settings".into(), pic: None, icon: None, at: none, still: false, new: false, minis: Vec::new() };
             let index = winsettings::all();
             // Until Windows' own index has been read, or without one: the most usual pages.
             let found: Vec<_> = if index.is_empty() {
@@ -694,7 +729,7 @@ impl App {
                 winsettings::find(&index, &start.typed).into_iter().take(PAGES).map(|i| (index[i].name, index[i].page)).collect()
             };
             put("Settings", found.into_iter().map(page).collect());
-            let file = |f: finder::Found| Entry { detail: f.path.rsplit_once('\\').map(|(folder, _)| folder.to_string()).unwrap_or_default(), want: Want::File(f.path), name: f.name, pic: f.pic, icon: None, at: none, still: false, minis: Vec::new() };
+            let file = |f: finder::Found| Entry { detail: f.path.rsplit_once('\\').map(|(folder, _)| folder.to_string()).unwrap_or_default(), want: Want::File(f.path), name: f.name, pic: f.pic, icon: None, at: none, still: false, new: false, minis: Vec::new() };
             put("Files", start.files.found(&start.typed).into_iter().map(file).collect());
         }
         start.long = top;
@@ -863,6 +898,18 @@ impl App {
                 } else {
                     self.draw_pic(t, brush, e.pic.as_deref(), &e.name, r, enter);
                 }
+                if e.new && matches!(h, CELL_H | SPOT_H) {
+                    // On its picture's corner.
+                    let wide = self.gfx.measure("New", &fonts.caption) + y(9.0);
+                    let r = rect((r.right + y(9.0) - wide).round(), (r.top - y(3.0)).round(), (r.right + y(9.0)).round(), (r.top + y(11.0)).round());
+                    self.ink(CAMERA_GREEN, enter);
+                    self.round_box(t, brush, r, 7.0);
+                    self.ink(0x000000, 0.9 * enter);
+                    self.gfx.text(t, "New", &fonts.caption, r, brush);
+                } else if e.new && h == LINE_H {
+                    self.ink(CAMERA_GREEN, 0.95 * enter);
+                    self.gfx.text(t, "New", &fonts.time_right, rect(y(x), y(top + dy), y(x + w - if e.minis.is_empty() { 8.0 } else { 50.0 }), y(top + dy + h)), brush);
+                }
                 self.ink(0xFFFFFF, 0.92 * enter);
                 if h == SPOT_H {
                     // Its name is said at the bottom, once it's pointed at.
@@ -873,7 +920,7 @@ impl App {
                     self.gfx.icon(t, Icon::ChevronRight, y(x + w - 16.0), y(top + h / 2.0 + 1.0), y(10.0), brush);
                 } else if h == LINE_H {
                     let folder = matches!(e.want, Want::Folder(_));
-                    self.gfx.text(t, &e.name, &fonts.bubble_text, rect(y(x + 42.0), y(top + dy), y(x + w - if folder { 48.0 } else { 8.0 }), y(top + dy + h)), brush);
+                    self.gfx.text(t, &e.name, &fonts.bubble_text, rect(y(x + 42.0), y(top + dy), y(x + w - if folder { 48.0 } else { 8.0 } - if e.new { 32.0 } else { 0.0 }), y(top + dy + h)), brush);
                     if folder {
                         self.ink(0xFFFFFF, 0.45 * enter);
                         self.gfx.text(t, &e.detail, &fonts.time_right, rect(y(x + w - 60.0), y(top + dy), y(x + w - 26.0), y(top + dy + h)), brush);
@@ -1155,7 +1202,7 @@ impl App {
 
 /// What can be done with an app besides opening it.
 fn deeds(id: &str, known: &jump::Found, in_start: bool, docked: bool) -> Vec<Entry> {
-    let one = |deed, icon, name: &str| Entry { want: Want::Deed(id.to_string(), deed), name: name.to_string(), detail: String::new(), pic: None, icon: Some(icon), at: (0.0, 0.0, 0.0, 0.0), still: false, minis: Vec::new() };
+    let one = |deed, icon, name: &str| Entry { want: Want::Deed(id.to_string(), deed), name: name.to_string(), detail: String::new(), pic: None, icon: Some(icon), at: (0.0, 0.0, 0.0, 0.0), still: false, new: false, minis: Vec::new() };
     let verb = |v: Verb| known.verbs.contains(&v).then(|| one(Deed::Verb(v), menu::verb_name(v).0, menu::verb_name(v).1));
     let mut out: Vec<Entry> = known.lines.iter().filter_map(|l| Some(Entry { pic: l.pic.clone(), icon: l.pic.is_none().then_some(Icon::ChevronRight), ..one(Deed::Own(l.at?), Icon::Clip, &l.name) })).take(OWN).collect();
     out.extend([Verb::Admin, Verb::Folder].into_iter().filter_map(verb));
@@ -1166,7 +1213,7 @@ fn deeds(id: &str, known: &jump::Found, in_start: bool, docked: bool) -> Vec<Ent
 }
 
 fn an_app(app: &apps::InstalledApp, pic: Option<Arc<pics::Pic>>, at: (f32, f32, f32, f32)) -> Entry {
-    Entry { want: Want::App(app.id.clone()), name: app.name.clone(), detail: String::new(), pic, icon: None, at, still: false, minis: Vec::new() }
+    Entry { want: Want::App(app.id.clone()), name: app.name.clone(), detail: String::new(), pic, icon: None, at, still: false, new: app.sort.new, minis: Vec::new() }
 }
 
 impl Start {
@@ -1176,9 +1223,9 @@ impl Start {
             What::App(i) => Entry { still, ..an_app(&all[i], pic(i), at) },
             What::Folder(name, within) => {
                 let minis = within.iter().take(MINIS).map(|i| (all[*i].id.clone(), pic(*i))).collect();
-                Entry { want: Want::Folder(name.clone()), name, detail: within.len().to_string(), pic: None, icon: None, at, still, minis }
+                Entry { want: Want::Folder(name.clone()), name, detail: within.len().to_string(), pic: None, icon: None, at, still, new: within.iter().any(|i| all[*i].sort.new), minis }
             }
-            What::Back(name) => Entry { want: Want::Back, name, detail: "Esc goes back".into(), pic: None, icon: Some(Icon::ChevronLeft), at, still, minis: Vec::new() },
+            What::Back(name) => Entry { want: Want::Back, name, detail: "Esc goes back".into(), pic: None, icon: Some(Icon::ChevronLeft), at, still, new: false, minis: Vec::new() },
         }).collect();
         (self.heads, self.boxes) = (laid.heads, laid.boxes);
         if laid.left_out > 0 {

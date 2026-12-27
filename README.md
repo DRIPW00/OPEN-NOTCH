@@ -118,7 +118,7 @@ its left or right edge); the pages go round in a loop, and it opens on the page 
   screen, +P picks a colour, +M switches the microphone; Windows+V opens the Clipboard page. Switch off any you don't want.
 - **Top bar** and **Dock and Start** (with Redesigned desktop on): switch the bar, the dock, or Start and search off by
   themselves; hide either until the pointer comes to its
-  edge; how tall and long the dock is; whether it has a Start button; how Start is laid out, and whether it's tidied; whether a middle click in it closes an app; and what the top bar holds. The app in front, Start, search, tray
+  edge; how tall and long the dock is; whether it has a Start button; how Start is laid out, whether it's tidied, and its row of new and often used apps; whether a middle click in it closes an app; and what the top bar holds. The app in front, Start, search, tray
   icons, notifications, keyboard language, battery, date and time, and the power menu.
 - **Windows** (with Redesigned desktop on): the layout bar that comes out when you drag a window to the top of the
   screen, in place of Windows' own; the gap between windows; and layouts of your own.
@@ -129,7 +129,7 @@ stand in a dock at the bottom. Point at an icon for its name or live pictures of
 and rest on a picture to see the whole window where it is; right-click an icon for the app's tasks and
 recent files, and to pin it to the dock or unpin it; Ctrl+click goes through its windows, Shift+click opens another, and a middle click closes it. The Windows key opens Start in the middle of the screen: your pins and all
 your apps, as Icons, a List, Groups (games, chat, work…) or Two sides; click the layout's name for the next one. Manuals,
-websites and uninstallers are left out, and apps that belong together are in a folder. Type
+websites and uninstallers are left out, and apps that belong together are in a folder. Under your pins are apps you've just installed, and those you use most. Type
 to find apps, Windows settings and files, those left out too. Under the best match, and in any app's right-click menu, is what else can be
 done with it: its own tasks, run as administrator, open file location, pin, uninstall. Windows+S opens
 the search alone. Every other Windows shortcut works as before, but for those in Settings > Shortcuts. Turn it off or quit and everything is
@@ -184,8 +184,10 @@ volume keys over a video. **Maximised apps**: it shrinks to a thin bar that open
 - With Redesigned desktop on, OpenNotch notes the tray icons apps show (picture, name) to list them
   in the top bar, and passes everything on to Windows unchanged. It watches for the Windows key to
   open Start, and looks up files and settings in Windows' own indexes on your PC. An app's recent
-  files, for its menu in the dock, are the ones Windows notes itself. Only the apps you pin are
-  saved.
+  files, for its menu in the dock, are the ones Windows notes itself. Which apps you use most, for Start,
+  is what Windows counts for its own. Saved are the apps you pin; and, for that row, which apps there are
+  and how long each was used, as numbers without names, encrypted like the rest. Switch off New and often
+  used (Settings > Dock and Start), and it isn't looked at.
 - Clipboard history stays in memory and is gone when OpenNotch closes, except what you pin. It skips anything an app
   marks private, as password managers do. Turn off the Clipboard page in Settings > Pages and
   nothing is read.

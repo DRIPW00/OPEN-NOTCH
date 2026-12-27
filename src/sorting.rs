@@ -81,7 +81,9 @@ fn program(target: &str) -> String {
 /// Not an app: a manual, a website, an uninstaller, a helper that nobody starts by hand. It's found by
 /// typing, but isn't in the way before that. Never a Store app, and never Windows' own. When in doubt it's an
 /// app: one too many does less harm than a missing one ("Google Docs", "Data Recovery", "Driver Updater").
-pub(crate) fn aside(name: &str, id: &str, target: &str, folder: &str) -> bool {
+/// Windows had rules like these for its earlier Starts, by a program's name or a word in the shortcut's; those
+/// by program and by file work in every language, the words only in English.
+pub(crate) fn aside(name: &str, id: &str, target: &str, with: impl Fn() -> String, folder: &str) -> bool {
     if target.is_empty() && !id.contains("://") || folder == TOOLS_FOLDER {
         return false;
     }
@@ -90,10 +92,24 @@ pub(crate) fn aside(name: &str, id: &str, target: &str, folder: &str) -> bool {
         return true;
     }
     let file = target.rsplit('\\').next().unwrap_or_default().to_lowercase();
-    if file.rsplit_once('.').is_some_and(|(_, e)| ["txt", "pdf", "chm", "hlp", "htm", "html", "rtf", "doc", "docx", "md", "ini", "xml", "url"].contains(&e)) || file.starts_with("unins") {
+    if file.rsplit_once('.').is_some_and(|(_, e)| ["txt", "pdf", "chm", "hlp", "htm", "html", "rtf", "doc", "docx", "md", "ini", "xml", "url"].contains(&e)) {
         return true;
     }
+    // Uninstallers as Windows' own list has them, less setup.exe and install.exe: the first is Visual Studio's
+    // Installer, for one. unins000, uninstall64…
+    let program = file.strip_suffix(".exe").unwrap_or(&file).trim_end_matches(|c: char| c.is_ascii_digit());
+    match program {
+        "unins" | "uninst" | "uninstal" | "uninstall" | "uninstaller" | "unwise" | "isuninst" | "isun" | "iun" | "st5unst" | "desinstalar" | "desinstalador" | "eauninstall" => return true,
+        // What shows a manual.
+        "hh" | "winhlp" => return true,
+        "msiexec" => return with().to_lowercase().contains("/x"),
+        "notepad" | "wordpad" | "write" if !with().trim().is_empty() => return true,
+        _ => {}
+    }
     let name = name.to_lowercase();
+    if name == "uninstall tool" {
+        return false; // which is an app
+    }
     ["uninstall", "setup - ", "readme", "read me", "about ", "visit ", "check for "].iter().any(|w| name.starts_with(w))
         || ["samples", "setup", "more..."].contains(&name.as_str())
         || name.starts_with("sample ") && name.ends_with(" apps")

@@ -7,6 +7,7 @@
   - Only apps are shown. Manuals, websites, uninstallers and helper tools are left out, and still found by typing.
   - Apps that belong together are in a folder, and so are Windows' own tools.
   - Four layouts: **Icons**, **List** (by letter), **Groups** (Games, Chat, Music and video, Pictures, Internet, Work, Coding, Tools, Windows) and **Two sides** (all apps on the left, your pins on the right). Click the layout's name in Start, or pick one in Settings > Dock and Start. Tidy Start there switches the tidying off.
+  - **New and often used**: a row under your pins with apps you've just installed, marked New until you open them, and those you use most. It goes by Windows' own count on your PC, and what's long ago counts less every week. It has its switch there too.
 - **What's new** in Settings: what this version brought and fixed, in a few plain words.
 - **Limits in place of the clock for every AI service** (new look): Codex, Copilot and Antigravity too, while their app is in front. With several open it's the one you're in. Each has its switch under Settings > On the notch, there while the service has a tab.
 - **OpenNotch tells you when there's a new version**: a dot on the gear, and a line in Settings > About. It looks each time it starts, and never installs anything by itself. Settings > About > Look for updates switches it off.

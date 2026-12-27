@@ -205,7 +205,7 @@ pub enum Part {
     Notes, Song, Brightness, Caps, Battery, Device, Download, Limits,
     Colours, Shadow, Wave, Dots, Chip, ClaudeBar, CodexBar, CopilotBar, AntigravityBar, Calendar, Facts,
     Mixer, Mic, Awake, Dark, Lock, ScreenOff, Shot, Desktop, GrabText, GrabColour, Mirror, Layouts,
-    Bar, Dock, Start, Tidy, Previews, Strips, Tiles,
+    Bar, Dock, Start, Tidy, Often, Previews, Strips, Tiles,
     Forecast, Drives,
     Updates,
 }
@@ -215,7 +215,7 @@ pub enum Part {
 pub enum Place { PopUps, Looks, Closed, Home, Controls, Desk, Extras, About }
 
 /// (part, name in the file, where it is, label, note), as listed in Settings.
-pub const PARTS: [(Part, &str, Place, &str, &str); 41] = [
+pub const PARTS: [(Part, &str, Place, &str, &str); 42] = [
     (Part::Notes, "notes", Place::PopUps, "Notifications", "In the notch instead of Windows' own pop-ups"),
     (Part::Song, "song", Place::PopUps, "New song", "Its cover, title and artist as it starts; not in the top bar"),
     (Part::Brightness, "brightness", Place::PopUps, "Brightness", "The notch's slider as you change it"),
@@ -251,6 +251,7 @@ pub const PARTS: [(Part, &str, Place, &str, &str); 41] = [
     (Part::Dock, "dock", Place::Desk, "Dock", "Without it Windows' own taskbar is back"),
     (Part::Start, "start", Place::Desk, "Start and search", "Without it the Windows key opens Windows' own"),
     (Part::Tidy, "tidy", Place::Desk, "Tidy Start", "Without manuals and uninstallers; what belongs together is in a folder"),
+    (Part::Often, "often", Place::Desk, "New and often used", "A row in Start with new apps and those you use most"),
     (Part::Previews, "previews", Place::Desk, "Live pictures", "Of an app's windows, when you point at it in the dock"),
     (Part::Strips, "strips", Place::Desk, "Window colours", "The bar and the dock take those of a maximised window"),
     (Part::Tiles, "tiles", Place::Desk, "Layout bar", "Drag a window to the top and drop it on a part of a layout"),
