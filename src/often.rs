@@ -3,6 +3,8 @@
 //! kept on this PC). It counts what's started from ours too, only not when that was. So:
 //! - Most used goes by that time, but what was before this week counts half, the week before that a quarter…:
 //!   else what you did last year would stay there for ever.
+//! - Many shortcuts open a starter, and what you then use is another program beside or below it, counted under
+//!   its path (the app used most of all had 17 minutes of 1387 under its ID): `Uses::of` puts them together.
 //! - New is an app that wasn't there before, for a week or until it was in front once. That's remembered here,
 //!   as nothing on the PC says it: shortcuts are made anew by updates (found on 27 Dec 2026: a browser that had
 //!   been there for months had one four days old). An installer's own mark for what isn't to be shown as new is
@@ -17,9 +19,35 @@ use crate::apps::InstalledApp;
 
 const WEEK: i64 = 7 * 86_400;
 
-/// By app ID in small letters: how long it was in front in all, ms, and whether it ever was.
-pub(crate) fn uses() -> HashMap<String, (u32, bool)> {
-    let mut found = HashMap::new();
+/// How long something was in front in all, ms, and whether it ever was: by app ID, and by program, both in
+/// small letters.
+#[derive(Default)]
+pub(crate) struct Uses {
+    ids: HashMap<String, (u32, bool)>,
+    programs: HashMap<String, (u32, bool)>,
+}
+
+impl Uses {
+    /// An app's. `target`: its program. `alone`: no other app is in that one's folder; else nobody knows whose
+    /// the time was.
+    pub(crate) fn of(&self, id: &str, target: &str, alone: bool) -> (u32, bool) {
+        let mine = self.ids.get(&id.to_lowercase()).copied().unwrap_or_default();
+        let Some(folder) = folder_of(target).filter(|_| alone) else { return mine };
+        // The ID may be a program's path itself: that's one count, not two.
+        // SAFETY: asks where a known folder is.
+        let own = unsafe { crate::apps::real_path(id) }.unwrap_or_default().to_lowercase();
+        let more = self.programs.iter().filter(|p| p.0.starts_with(&folder) && *p.0 != own);
+        more.fold(mine, |(ms, was), (_, p)| (ms.saturating_add(p.0), was || p.1))
+    }
+}
+
+/// In small letters, with its last "\\". None for one that isn't an app's own, like a drive.
+pub(crate) fn folder_of(program: &str) -> Option<String> {
+    program.rfind('\\').map(|i| program[..=i].to_lowercase()).filter(|f| f.matches('\\').count() > 1)
+}
+
+pub(crate) fn uses() -> Uses {
+    let mut found = Uses::default();
     let mut key = HKEY::default();
     // SAFETY: reads the registry into buffers whose size it's told.
     unsafe {
@@ -35,7 +63,11 @@ pub(crate) fn uses() -> HashMap<String, (u32, bool)> {
                 break;
             }
             if done.is_ok() && size >= 16 {
-                found.insert(plain(&String::from_utf16_lossy(&name[..n as usize])), count(&data));
+                let name = plain(&String::from_utf16_lossy(&name[..n as usize]));
+                if let Some(program) = crate::apps::real_path(&name) {
+                    found.programs.insert(program.to_lowercase(), count(&data));
+                }
+                found.ids.insert(name, count(&data));
             }
         }
         let _ = RegCloseKey(key);
@@ -53,11 +85,6 @@ fn plain(name: &str) -> String {
 fn count(data: &[u8; 72]) -> (u32, bool) {
     let at = |i: usize| u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
     (at(12), at(4) > 0 || at(8) > 0)
-}
-
-/// It's switched off: Windows' counts by themselves would call everything new that was never opened.
-pub(crate) fn forget(apps: &mut [InstalledApp]) {
-    apps.iter_mut().for_each(|a| (a.sort.used, a.sort.new) = (0, false));
 }
 
 /// What's remembered of an app: since when it's known (Unix time; 0: from the start), what it had before this

@@ -193,13 +193,15 @@ fn read(apps: &Apps, show: &Show, asked: Option<Receiver<Ask>>, done: impl Fn())
 
 /// The names, and which pictures are missing.
 fn names(apps: &Apps, show: &Show, all: bool, helper: &mut Helper) -> VecDeque<(usize, String)> {
-    let [mut list] = helper.ask('L', "");
+    // With how much each is used only if you want to see that.
+    let what = if show.often { "uses" } else { "" };
+    let [mut list] = helper.ask('L', what);
     if list.is_empty() {
-        [list] = helper.ask('L', ""); // from another copy
+        [list] = helper.ask('L', what); // from another copy
     }
     let mut found: Vec<InstalledApp> = String::from_utf8_lossy(&list).lines().filter_map(InstalledApp::from_line).collect();
     if !show.often {
-        often::forget(&mut found);
+        store::write(store::APPS, b""); // nor is what was remembered kept
     } else if !found.is_empty() {
         let mut known = often::Known::parse(&store::read_text(store::APPS));
         if known.weigh(&mut found, when::unix_now()) {
@@ -242,23 +244,32 @@ pub(crate) unsafe fn list() -> windows::core::Result<Vec<(InstalledApp, IShellIt
 
 const LINK_ARGUMENTS: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x436F2667_14E2_4FEB_B30A_146C53B5B674), pid: 100 };
 
-/// The same by name, each with where it goes in Start. Only for the copy.
-pub(crate) unsafe fn sorted() -> windows::core::Result<Vec<InstalledApp>> {
+/// The same by name, each with where it goes in Start; `often`: and how much it's used. Only for the copy.
+pub(crate) unsafe fn sorted(often: bool) -> windows::core::Result<Vec<InstalledApp>> {
     let mut found = list()?;
     found.sort_by_cached_key(|(app, _)| app.name.to_lowercase());
     // An app's own ID, or what comes before the "!" in a Store app's.
     let key = |id: &str| id.split('!').next().unwrap_or(id).to_lowercase();
     let theirs = sorting::theirs(&found.iter().map(|(a, _)| key(&a.id)).collect());
-    let uses = often::uses();
-    Ok(found.into_iter().map(|(app, item)| {
+    let uses = often.then(often::uses);
+    // First what each is, then how much it's used: for that it matters which others are apps.
+    let mut all: Vec<(InstalledApp, String)> = found.into_iter().map(|(app, item)| {
         let target = target_of(&item).unwrap_or_default();
         let folder = shortcut_of(&item).map(|s| sorting::folder(&s)).unwrap_or_default();
         let group = sorting::group(&app.name, &target, &folder, theirs.get(&key(&app.id)).copied(), || crate::games::known(&target));
         let with = || item.cast::<IShellItem2>().ok().and_then(|i| take_string(i.GetString(&LINK_ARGUMENTS).ok()?)).unwrap_or_default();
         let aside = sorting::aside(&app.name, &app.id, &target, with, &folder);
-        let (used, was) = uses.get(&app.id.to_lowercase()).copied().unwrap_or_default();
-        InstalledApp { sort: Sort { aside, group, folder, used, new: !was }, ..app }
-    }).collect())
+        (InstalledApp { sort: Sort { aside, group, folder, ..Default::default() }, ..app }, target)
+    }).collect();
+    if let Some(uses) = uses {
+        let apps: Vec<String> = all.iter().filter(|a| !a.0.sort.aside).map(|a| a.1.to_lowercase()).collect();
+        for (app, target) in &mut all {
+            let near = often::folder_of(target).map_or(0, |f| apps.iter().filter(|t| t.starts_with(&f)).count());
+            let (used, was) = uses.of(&app.id, target, near == 1 && !app.sort.aside);
+            (app.sort.used, app.sort.new) = (used, !was);
+        }
+    }
+    Ok(all.into_iter().map(|a| a.0).collect())
 }
 
 /// The shortcut Windows has chosen for an app.

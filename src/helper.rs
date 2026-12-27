@@ -196,7 +196,7 @@ impl Desk {
                 }
                 // The installed apps.
                 'L' => {
-                    vec![apps::sorted().unwrap_or_default().iter().map(apps::InstalledApp::line).collect::<String>().into()]
+                    vec![apps::sorted(about == "uses").unwrap_or_default().iter().map(apps::InstalledApp::line).collect::<String>().into()]
                 }
                 // What can be done with one: its ID and, if it's known, its program.
                 'J' => about.split_once('\t').map(|(id, target)| vec![crate::jump::look(id, Some(target).filter(|t| !t.is_empty()))]).unwrap_or_default(),
