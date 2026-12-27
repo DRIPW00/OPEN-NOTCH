@@ -16,7 +16,7 @@ pub(crate) fn announce(last: &mut Option<String>, now: Option<String>) -> bool {
     }
 }
 
-/// Settings > Paused music: paused this long, the closed notch goes back to the clock.
+/// Settings > Music > Hide when paused: paused this long, the closed notch goes back to the clock.
 pub(crate) fn paused_out(paused_for: Option<Duration>, limit_secs: Option<u32>) -> bool {
     matches!((paused_for, limit_secs), (Some(d), Some(limit)) if d >= Duration::from_secs(limit as u64))
 }
@@ -290,7 +290,7 @@ impl App {
         self.ear.set_wanted(!self.rests && self.prefs.lyrics && self.sessions.iter().any(|s| s.id.contains("AppleMusic") && s.status == Status::Playing));
     }
 
-    /// The player Settings > Motion > Lyrics timing is for: the one showing.
+    /// The player Settings > Music > Timing is for: the one showing.
     pub(crate) fn nudge_app(&self) -> &str {
         self.current().map_or(settings::NUDGE_APP, |s| &s.app_name)
     }
@@ -324,7 +324,7 @@ impl App {
         self.lyrics.as_ref().map(|(_, lines)| lines).filter(|l| !l.is_empty())
     }
 
-    /// Music keeps the notch full size over maximised apps (Settings > Full size with music).
+    /// Music keeps the notch full size over maximised apps (Settings > Music > Full size during playback).
     pub(crate) fn music_holds(&self) -> bool {
         self.music && self.prefs.music_full
     }
@@ -352,7 +352,7 @@ impl App {
     pub(crate) unsafe fn update_ticker(&mut self) {
         let playing = self.current().is_some_and(|s| s.status == Status::Playing) && !self.rests;
         self.unstick_clocks();
-        // Paused music stays on the closed notch for Settings > Paused music's time, then the
+        // Paused music stays on the closed notch for Settings > Music > Hide when paused's time, then the
         // clock comes back (the Music page stays, so it can be resumed).
         let paused = self.current().filter(|s| s.status == Status::Paused).map(|s| s.id.clone());
         match (&paused, &self.paused_since) {

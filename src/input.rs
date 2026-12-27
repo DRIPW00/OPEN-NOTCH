@@ -137,6 +137,7 @@ impl App {
                 return self.prefs_changed();
             }
             Action::StartLook(look) => self.set_start_look(look),
+            Action::OverviewLook(look) => self.set_overview(look),
             Action::ScreenTime => {
                 self.prefs.screen_time = !self.prefs.screen_time;
                 self.prefs.save();
@@ -329,6 +330,15 @@ impl App {
                 return self.follow_looks();
             }
             Action::Part(part) => return self.switch_part(part),
+            Action::AiBars => {
+                let on = self.prefs.ai_bars();
+                for part in ai::ALL.map(|a| a.0.bar()) {
+                    if self.prefs.has(part) == on {
+                        self.switch_part(part);
+                    }
+                }
+                return;
+            }
             Action::Look(k) => {
                 self.hold_look(self.prefs.classic != (k == 1));
                 self.prefs.classic = k == 1;
@@ -693,6 +703,7 @@ impl App {
             }
             Page::System => self.usage_icons(),
             Page::Notes => self.notes_shown(),
+            Page::Clipboard => self.rings_opened(),
             Page::Controls => {
                 self.dark = quick::dark_mode();
                 self.audio.reload(); // the microphone may have been muted elsewhere
@@ -785,7 +796,7 @@ impl App {
         (x - m.M31, y - m.M32)
     }
 
-    /// Settings > General > Position (or the tray menu): move the notch to another edge.
+    /// Settings > Appearance > Position (or the tray menu): move the notch to another edge.
     pub(crate) unsafe fn set_edge(&mut self, edge: Edge) {
         if edge == self.prefs.edge {
             return;

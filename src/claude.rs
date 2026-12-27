@@ -59,7 +59,7 @@ pub struct Usage {
 pub struct Monitor {
     usage: Arc<Mutex<Usage>>,
     fast: Arc<AtomicBool>,
-    /// Settings > AI.
+    /// Settings > AI usage.
     on: Arc<AtomicBool>,
     /// Game mode: nothing is asked until it's over.
     rests: Arc<AtomicBool>,
@@ -705,7 +705,7 @@ pub(crate) fn pace(used: f32, reset: i64, len: i64, now: i64) -> Option<(f32, Pa
     Some((elapsed, pace))
 }
 
-/// "3 min ago" for the last good update; empty before the first.
+/// "3 min ago"; empty if it isn't known.
 pub(crate) fn ago_text(now: i64, updated: i64) -> String {
     if updated <= 0 {
         return String::new();
@@ -713,7 +713,8 @@ pub(crate) fn ago_text(now: i64, updated: i64) -> String {
     match (now - updated).max(0) {
         d if d < 60 => "just now".to_string(),
         d if d < 3600 => format!("{} min ago", d / 60),
-        d => format!("{} h ago", d / 3600),
+        d if d < 172_800 => format!("{} h ago", d / 3600),
+        d => format!("{} days ago", d / 86_400),
     }
 }
 

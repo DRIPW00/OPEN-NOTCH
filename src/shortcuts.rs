@@ -1,5 +1,5 @@
 //! Shortcut keys: what each does, and going about the open card with the keyboard. keys.rs
-//! catches them; Settings > Shortcuts switches them off one by one. In the new look only.
+//! catches them; Settings > General switches them off one by one. In the new look only.
 
 use super::*;
 use field::Focus;
@@ -44,7 +44,7 @@ impl App {
             5 => {
                 self.open_by_key(Some(Page::Clipboard), Focus::Find);
                 self.clip_paste = self.focus.is_some();
-                self.first_clip();
+                self.ring_moved();
             }
             _ => {}
         }
@@ -111,6 +111,9 @@ impl App {
 
     /// The arrow keys: along a slider, to the next button, or to the next page.
     pub(crate) unsafe fn card_key(&mut self, key: VIRTUAL_KEY) {
+        if let (VK_DELETE, Some(Focus::Find), "", Some(i)) = (key, self.focus, self.clip_find.text.as_str(), self.ring_chosen()) {
+            return self.drop_clips(Some(i));
+        }
         let (dx, dy) = match key {
             VK_LEFT => (-1, 0),
             VK_RIGHT => (1, 0),
@@ -119,8 +122,11 @@ impl App {
             VK_TAB => (1, 0),
             _ => return,
         };
+        let on_rings = self.page_kind() == Page::Clipboard && (self.focus == Some(Focus::Find) || matches!(self.key_at, Some(Action::Clip(_))));
+        if on_rings && self.ring_step(dx, dy) {
+            return;
+        }
         match self.focus {
-            Some(Focus::Find) if dy != 0 => return self.find_step(dy),
             Some(Focus::Card) => {}
             Some(Focus::Timer) => {
                 if self.timer_key(dx, dy) {

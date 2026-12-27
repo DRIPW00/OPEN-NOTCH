@@ -1,5 +1,5 @@
 //! Windows' own pop-up for the volume, the brightness and the like, while the notch shows its slider
-//! instead (Settings > Pop-ups > Volume). The volume keys never get that far (keys.rs), but the
+//! instead (Settings > Notifications > Volume). The volume keys never get that far (keys.rs), but the
 //! buttons on earphones and speakers do: they aren't keys, Windows is told the volume itself.
 //!
 //! It's one small window of Explorer's for all of them, made at its first use and only hidden in
@@ -27,7 +27,7 @@ const JUDGE_MS: u32 = 100;
 /// It's about a change this long ago at most. The first time, Explorer has to make it.
 const TOLD: Duration = Duration::from_secs(1);
 
-const CLASS: PCWSTR = w!("XamlExplorerHostIslandWindow");
+pub(crate) const CLASS: PCWSTR = w!("XamlExplorerHostIslandWindow");
 const OLD_CLASS: PCWSTR = w!("NativeHWNDHost");
 /// The first Windows with the new one.
 const NEW_SINCE: u32 = 22_621;
@@ -40,7 +40,7 @@ fn class_of(build: u32) -> PCWSTR {
 /// The one we've made clear, for giving it back if we crash.
 static HIDDEN: AtomicIsize = AtomicIsize::new(0);
 
-unsafe fn thread_name(thread: u32) -> String {
+pub(crate) unsafe fn thread_name(thread: u32) -> String {
     let Ok(open) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, thread) else { return String::new() };
     let name = GetThreadDescription(open);
     let _ = CloseHandle(open);

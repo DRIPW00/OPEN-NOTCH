@@ -122,7 +122,7 @@ impl App {
                 Page::Shelf => (12.0, 314.0),
                 Page::Claude if self.ai_together() => (PAD, self.ai_h()),
                 Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity => (8.0, 168.0),
-                Page::Clipboard => (8.0, self.clip_page_h() - 36.0),
+                Page::Clipboard => (8.0, self.rings_h()),
             };
         }
         match page {
@@ -139,7 +139,7 @@ impl App {
             Page::Shelf => (12.0, 102.0),
             Page::Claude if self.ai_together() => (0.0, self.ai_h()),
             Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity => (8.0, 168.0),
-            Page::Clipboard => (8.0, self.clip_page_h() - 36.0),
+            Page::Clipboard => (8.0, self.rings_h()),
         }
     }
 

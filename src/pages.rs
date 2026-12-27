@@ -252,6 +252,7 @@ impl App {
                 Page::Codex => self.draw_limits(ai::Who::Codex, t, brush, alpha),
                 Page::Copilot => self.draw_limits(ai::Who::Copilot, t, brush, alpha),
                 Page::Antigravity => self.draw_limits(ai::Who::Antigravity, t, brush, alpha),
+                Page::Clipboard if self.fancy() => self.draw_rings(t, brush, alpha),
                 Page::Clipboard => self.draw_clips(t, brush, alpha),
                 Page::Timer => self.draw_timer(t, brush, alpha),
                 Page::Todo => self.draw_todo(t, brush, alpha),

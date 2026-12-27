@@ -2,7 +2,7 @@
 //! (dock.rs, dock_view.rs), and Start with search (start.rs).
 //!
 //! The bar is no bar: two pieces shaped like the notch, in the screen's top corners, with the
-//! wallpaper between them. They hold what Settings > Bar says. The strip they hang in is ours,
+//! wallpaper between them. They hold what Settings > Top bar says. The strip they hang in is ours,
 //! so windows start below it; over a maximised window it takes on that window's colour, which
 //! then seems to reach up around the notch.
 
@@ -103,7 +103,7 @@ pub(crate) struct Desk {
     known: HashMap<isize, [Colours; 2]>,
     /// Since when a minimised window has been in front.
     gone: Option<Instant>,
-    /// Settings > Top bar > Hide it.
+    /// Settings > Top bar > Hide automatically.
     pub(crate) hiding: Hiding,
     /// Our strip of the screen is taken.
     strip_taken: bool,
@@ -596,10 +596,11 @@ impl App {
         let (all, any) = windows_on(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY));
         // Nor is there over a full-screen app: that shows between them.
         let over = self.over_full.is_some();
+        let dark = self.wall.is_some() || self.overview.is_some(); // Alt+Tab's wall or the overview is over the windows: those aren't their colours
         let (bar_hides, dock_hides) = (self.prefs.no_bar() || over, self.prefs.no_dock() || over);
         let Some(desk) = &mut self.desk else { return false };
-        // The dock comes out over an empty desktop, and goes again when something opens.
-        let came = std::mem::replace(&mut desk.dock.alone, !any) == any && dock_hides;
+        // The bar and the dock come out over an empty desktop, and go again when something opens.
+        let came = std::mem::replace(&mut desk.dock.alone, !any) == any && (bar_hides || dock_hides);
         // Behind something that hides there is no strip to fill, nor one to leave behind.
         let plain = !self.prefs.has(Part::Strips);
         let (bar_hides, dock_hides) = (bar_hides || plain, dock_hides || plain);
@@ -632,7 +633,7 @@ impl App {
         }
         desk.there = all;
         let due = !desk.taken || now < desk.watch || desk.tone.due(!bar_hides, TONE_EVERY) || desk.dock.tone.due(!dock_hides, TONE_EVERY);
-        if below != 0 && now >= desk.ready && due {
+        if below != 0 && now >= desk.ready && due && !dark {
             let mut bar = RECT::default();
             let _ = GetWindowRect(desk.sheet.hwnd, &mut bar);
             let (window, dock) = (HWND(below as *mut _), desk.dock.bar);
@@ -709,7 +710,7 @@ impl App {
             None => {}
         }
         // After one of its menus the taskbar itself is in front: that's no app.
-        if desk.front.0 != front.0 as isize && !front.is_invalid() && !missing::theirs(front) && !winstart::is(front) {
+        if desk.front.0 != front.0 as isize && !front.is_invalid() && !missing::theirs(front) && !winstart::is(front) && !switcher::is(front) {
             let mut pid = 0;
             GetWindowThreadProcessId(front, Some(&mut pid));
             if pid != std::process::id() {
@@ -997,7 +998,7 @@ impl App {
             let ends = (r.left + desk.reach[0].target.ceil() as i32, r.right - desk.reach[1].target.ceil() as i32);
             let hidden = desk.hiding.hidden();
             let there = on_bar(p, r, ends, hidden) && !(hidden && (on_notch || drags));
-            let keep = menu.is_some_and(|m| m != Kind::App) || !hidden && (open || drags);
+            let keep = bar_stays(menu.is_some_and(|m| m != Kind::App), hidden, open || drags, desk.dock.alone);
             moves |= desk.hiding.point(there, keep, delay, now);
             // It came out under a pointer that hasn't moved since, which nobody tells it of.
             let x = (p.x - r.left) as f32;
@@ -1054,6 +1055,12 @@ impl App {
 
 /// So far from the edge, px, the pointer still is at it.
 pub(crate) const EDGE: i32 = 2;
+
+/// Is the bar out wherever the pointer is? While one of its menus is open; while it's `used`, once it's out; and
+/// over an empty desktop (`alone`), as the dock: there's no window to make way for.
+fn bar_stays(menu: bool, hidden: bool, used: bool, alone: bool) -> bool {
+    menu || alone || !hidden && used
+}
 
 /// Is the pointer where the bar comes out, all along the top of its screen `r`? What brought it out keeps
 /// it there; so do its pieces, which reach in to `ends`, and a little below them, as with the notch's line.

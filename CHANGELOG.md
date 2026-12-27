@@ -1,5 +1,33 @@
 # Changelog
 
+## R2.2
+
+### New
+- **Settings has a new layout.** 12 pages instead of 16, in groups, with each setting in one place: everything about music is under Music, for example. Type anywhere in the window to search. Settings that depend on another one are indented below it and fold away when it's off. Appearance, Top bar and Dock have a preview that follows each change. All settings are kept.
+  - "What's new" is now "Release notes", under About.
+  - One switch covers the usage limits of all AI services in the closed notch.
+- **The clipboard is a set of rings.** Each kind of thing you copied has one: Pinned, Text, Images (with colours), Links and files. Left and right, or the wheel, spin the ring you're in; up and down change the ring. The one you're in opens up and shows the entry itself: a text, an image in its own shape, a colour, a link's site, a file with its type. The others stay slim, and each remembers where you left it.
+  - A long text shows more of itself when you stay on it for a moment.
+  - Every entry says which app it's from and when it was copied. Like the history itself, that's in memory only, except for what you pin.
+  - A click brings an entry to the middle, another one copies it (after Windows + V it's pasted). Delete removes it, Ctrl + P pins it, and typing searches all rings.
+- **The layout bar fills the rest of the screen too.** Drop a window on a part of a layout, or at a side or corner of the screen, and your other open windows are offered for what's left, as live pictures in the free area. Click one, or use the arrow keys and Enter, and it goes there; then the next free area is up. Esc or a click beside them ends it. Settings > Window management > Suggest windows for free areas switches it off.
+- **Windows + Tab shows all your windows at once** (OpenNotch desktop), live, with your desktops beside them. It has two layouts, in Settings > Window management:
+  - **Panorama** (from the start): your windows in rows on a wall that curves around you. Up to twelve are all in sight; with more the wall turns, and goes round without an end.
+  - **Spread**: each window glides from where it is to a place of its own, and back again when you're done. The notch grows into the strip with your desktops.
+  - Type to find a window. The arrow keys, Tab and Enter work, a click goes to a window, the cross, a middle click or Delete closes it, Esc goes back.
+  - The strip has a small live picture of each desktop: click one to go there, the plus makes a new one, and Xbox mode is there if Windows shows it in its own. In Spread, drag a window onto a desktop, or onto the plus, to move it there.
+  - It also comes up in place of Windows' own over apps that run as administrator, and when you open that by touchpad. Settings > Window management > Windows + Tab gives you Windows' own again.
+- **Alt + Tab is a wall of your windows** (OpenNotch desktop). Hold Alt and press Tab: your windows stand on a wall that curves around you, as live pictures, with the chosen one in the middle and its name below. Tab goes on, round and round without an end, Shift + Tab goes back, and so do the arrow keys, the wheel and the two buttons; let go of Alt to switch, press Esc to stay. Delete closes the window in the middle and the others move up; if it asks something first, let go of Alt to answer it. A click on a window goes straight there. What's behind the wall is frosted. A quick Alt + Tab only switches, without showing the wall. It also opens over Task Manager and other apps that run as administrator. In games Windows' own opens, and if you switch it off in Settings > Window management > Alt + Tab.
+
+### Changed
+- Windows in a layout sit edge to edge. The setting for a gap between them is gone.
+
+### Fixed
+- **Acrylic showed bands** where a soft change of colour lies behind it. It has a fine grain now, and is smooth.
+- **Settings shone through its own glass.** With Acrylic, switches and other bright parts had a faint shimmer around them.
+- **A top bar that hides stayed away on the empty desktop**, where the dock comes out. It comes out there too now, and goes again when you open a window.
+- **The notch, the top bar and the dock were gone over some maximised apps**, such as ChatGPT, when the bar and the dock hide by themselves. Apps that draw their own title bar were taken for a full-screen game or video, so everything paused.
+
 ## R2.1
 
 ### New

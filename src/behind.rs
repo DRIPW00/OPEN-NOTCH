@@ -13,8 +13,9 @@
 //!   something in it has changed (`watch`), another is made under it, and it goes when that's there.
 //! - Now and then it isn't there for a frame, whatever we do, mostly as its pane opens: what's right
 //!   behind shows sharp and bright. So there's a plain colour under it, about what it would be.
-//! - It has the windows that are named, or, if none are, all but those named the other way. Those
-//!   made clear, like Windows' taskbar under our dock, would be in it as if they weren't. The
+//! - It has the windows that are named, or, if none are, all but those named the other way. With only
+//!   those to show named, a window that isn't always on top was in its own glass (found 27 Dec 2026:
+//!   Settings' switches had a green shimmer around them): so both are always named. Those made clear, like Windows' taskbar under our dock, would be in it as if they weren't. The
 //!   desktop never is, and lies under it as a picture of its own.
 //! - Windows' documented ways (CreateHostBackdropBrush, DWMWA_SYSTEMBACKDROP_TYPE) are black or
 //!   plain grey for windows that never come to the front, whatever Transparency effects says.
@@ -52,6 +53,8 @@ const ASLEEP: u32 = 60_000;
 
 /// The blur, px; a picture goes this much further than what it's for, as the blur reaches there.
 const BLUR: f32 = 21.0;
+/// All of the screen needs more, or lines of text are left as stripes.
+const BLUR_ALL: f32 = 56.0;
 const AROUND: i32 = 64;
 /// This much further if its window is on the move.
 const AHEAD: i32 = 200;
@@ -176,7 +179,7 @@ impl Maker {
     }
 
     /// Hold bright places back, make colours stronger, blur.
-    unsafe fn frost(&self) -> Result<IDCompositionGaussianBlurEffect> {
+    unsafe fn frost(&self, blurred: f32) -> Result<IDCompositionGaussianBlurEffect> {
         let of = self.device.cast::<IDCompositionDevice3>()?;
         let table: Vec<f32> = (0..=16).map(|i| calm(i as f32 / 16.0)).collect();
         let held = of.CreateTableTransferEffect()?;
@@ -193,7 +196,7 @@ impl Maker {
         vivid.SetClampOutput(true)?;
         vivid.SetInput(0, &held, 0)?;
         let blur = of.CreateGaussianBlurEffect()?;
-        blur.SetStandardDeviation2(BLUR)?;
+        blur.SetStandardDeviation2(blurred)?;
         blur.SetBorderMode(windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD)?; // no dark rim at the screen's edge
         blur.SetInput(0, &vivid, 0)?;
         Ok(blur)
@@ -246,7 +249,7 @@ impl Drop for Layers {
 }
 
 impl Layers {
-    unsafe fn new(maker: &Maker, pane: HWND, window: HWND, of: RECT) -> Result<Layers> {
+    unsafe fn new(maker: &Maker, pane: HWND, window: HWND, of: RECT, blurred: f32) -> Result<Layers> {
         let calls = calls().ok_or(E_NOTIMPL)?;
         let (mut raw, mut windows) = (std::ptr::null_mut(), 0);
         (calls.many)(pane, maker.device.as_raw(), &mut raw, &mut windows).ok()?;
@@ -261,9 +264,60 @@ impl Layers {
         if !shell.is_invalid() && (calls.one)(pane, shell, 2, &desktop_part(shell, of), maker.device.as_raw(), &mut raw, &mut new.desktop).is_ok() {
             new.all.AddVisual(&IUnknown::from_raw(raw).cast::<IDCompositionVisual2>()?, false, &front)?;
         }
-        new.all.SetEffect(&maker.frost()?)?;
+        new.all.SetEffect(&maker.frost(blurred)?)?;
         new.all.cast::<IDCompositionVisual3>()?.SetOpacity2(ALMOST)?;
         Ok(new)
+    }
+}
+
+/// A live picture of one window, for wall.rs: `from` of it, `size` large. Its number is to be forgotten
+/// (DwmUnregisterThumbnail) when it goes.
+pub(crate) unsafe fn picture(maker: &Maker, on: HWND, window: HWND, from: RECT, size: (i32, i32)) -> Result<(Visual, isize)> {
+    let how = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY | DEEP,
+        rcDestination: RECT { left: 0, top: 0, right: size.0, bottom: size.1 },
+        rcSource: from,
+        opacity: 255,
+        fVisible: true.into(),
+        fSourceClientAreaOnly: false.into(),
+    };
+    let (mut raw, mut number) = (std::ptr::null_mut(), 0);
+    (calls().ok_or(E_NOTIMPL)?.one)(on, window, 2, &how, maker.device.as_raw(), &mut raw, &mut number).ok()?;
+    let around = maker.device.CreateVisual()?;
+    around.AddVisual(&IUnknown::from_raw(raw).cast::<IDCompositionVisual2>()?, true, None)?;
+    Ok((around.cast()?, number))
+}
+
+/// What a layered window of ours has drawn, to go on another as part of what's shown there: `part` of it.
+/// The window itself is cloaked, and only there to be drawn on.
+pub(crate) unsafe fn drawn_on(maker: &Maker, sheet: HWND, part: D2D_RECT_F) -> Result<Visual> {
+    let (all, around) = (maker.device.CreateVisual()?, maker.device.CreateVisual()?);
+    all.SetContent(&maker.device.CreateSurfaceFromHwnd(sheet)?)?;
+    all.SetClip2(&part)?;
+    all.SetOffsetX2(-part.left)?;
+    all.SetOffsetY2(-part.top)?;
+    around.AddVisual(&all, true, None)?;
+    around.cast()
+}
+
+/// All that's behind `pane`, which isn't there yet, frosted.
+pub(crate) struct Frost(Layers);
+
+impl Frost {
+    pub(crate) unsafe fn new(maker: &Maker, pane: HWND, of: RECT) -> Result<Frost> {
+        Ok(Frost(Layers::new(maker, pane, pane, of, BLUR_ALL)?))
+    }
+
+    pub(crate) fn visual(&self) -> Result<Visual> {
+        self.0.all.cast()
+    }
+}
+
+/// `pane` may have pictures on it.
+pub(crate) unsafe fn mark(pane: HWND) {
+    let mut yes = BOOL(1);
+    if let Some(calls) = calls() {
+        let _ = (calls.mark)(pane, &mut Attribute { what: NOT_IN_PREVIEWS, data: (&raw mut yes).cast(), size: 4 });
     }
 }
 
@@ -294,9 +348,8 @@ impl Drop for View {
 impl View {
     /// For `pane`, right behind our `window`, which is at `place`.
     pub(crate) unsafe fn new(maker: &Maker, pane: HWND, window: HWND, place: RECT) -> Result<View> {
-        let mut yes = BOOL(1);
-        let _ = (calls().ok_or(E_NOTIMPL)?.mark)(pane, &mut Attribute { what: NOT_IN_PREVIEWS, data: (&raw mut yes).cast(), size: 4 });
-        let layers = Layers::new(maker, pane, window, part(place, screen_of(place), AROUND))?;
+        mark(pane);
+        let layers = Layers::new(maker, pane, window, part(place, screen_of(place), AROUND), BLUR)?;
         let target = maker.c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(pane, false)?;
         let (root, dark) = (maker.c.CreateContainerVisual()?, maker.c.CreateSpriteVisual()?);
         dark.SetBrush(&maker.c.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: 0, G: 0, B: 0 })?)?;
@@ -359,7 +412,7 @@ impl View {
 
     /// Another picture, of this part of the screen, under the one there is.
     unsafe fn replace(&mut self, maker: &Maker, window: HWND, of: RECT) -> Result<()> {
-        let layers = Layers::new(maker, self.pane, window, of)?;
+        let layers = Layers::new(maker, self.pane, window, of, BLUR)?;
         self.root.Children()?.InsertAbove(&layers.all.cast::<Visual>()?, &self.base)?;
         self.before.push((std::mem::replace(&mut self.layers, layers), Instant::now()));
         self.watched(window);
@@ -464,11 +517,15 @@ unsafe fn desktop_part(shell: HWND, of: RECT) -> DWM_THUMBNAIL_PROPERTIES {
 /// It's to show these windows, of all there are.
 unsafe fn tell(calls: &Calls, picture: isize, these: &[Placed], all: &[Placed], of: RECT) -> HRESULT {
     let size = SIZE { cx: of.right - of.left, cy: of.bottom - of.top };
-    let names = |of: &[Placed]| of.iter().map(|w| HWND(w.0 as *mut _)).collect::<Vec<_>>();
-    // None would mean every one: then it's all but every one.
-    let (with, without) = (names(these), if these.is_empty() { names(all) } else { Vec::new() });
-    let list = |l: &Vec<HWND>| if l.is_empty() { std::ptr::null() } else { l.as_ptr() };
-    (calls.tell)(picture, list(&with), with.len() as u32, list(&without), without.len() as u32, &of, &size, 1)
+    let names = |of: &[Placed], these: &[Placed]| of.iter().filter(|w| these.iter().all(|t| t.0 != w.0)).map(|w| HWND(w.0 as *mut _)).collect::<Vec<_>>();
+    // All others are named as well: or the window over the pane is in it, where it isn't one that's always on top, and
+    // what's bright in it shimmers through.
+    let (with, without) = (names(these, &[]), names(all, these));
+    let list = |l: &[HWND]| if l.is_empty() { std::ptr::null() } else { l.as_ptr() };
+    let say = |with: &[HWND], without: &[HWND]| (calls.tell)(picture, list(with), with.len() as u32, list(without), without.len() as u32, &of, &size, 1);
+    let done = say(&with, &without);
+    // Should a Windows not take both. (None to show would mean every one: then it's all but every one.)
+    if done.is_err() && !with.is_empty() { say(&with, &[]) } else { done }
 }
 
 // ---- What moves back there

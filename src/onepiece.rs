@@ -3,7 +3,7 @@
 //! in it; what's taller than that, the open card or a pop-up, comes up from behind the dock's upper edge
 //! and goes back there. It never turns into the closed notch, which stays in the dock all the while: so its
 //! width doesn't move, and its sides keep off the dock's round corner (user, 27 Dec 2026).
-//! How large the dock is and where its apps stand is here too (Settings > Dock and Start).
+//! How large the dock is and where its apps stand is here too (Settings > Dock, Start menu).
 
 use super::*;
 use dock_view::{ICON, MARGIN};

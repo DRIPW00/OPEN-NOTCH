@@ -88,6 +88,7 @@ pub enum Icon {
     Star,
     Send,
     Todo,
+    Pad,
     Plus,
     Cloud,
     Rain,
@@ -107,11 +108,26 @@ pub enum Icon {
     Code,
     Pilot,
     Arch,
+    /// Settings' pages.
+    Half,
+    Drop,
+    Stack,
+    Gauge,
+    TopBar,
+    DockBar,
+    Panes,
 }
 
 /// Icons as 24×24 SVG-style paths (same shapes as the design).
 /// `true` = filled, `false` = drawn as a 2px line.
-const ICONS: [(Icon, bool, &str); 71] = [
+const ICONS: [(Icon, bool, &str); 79] = [
+    (Icon::Half, false, "M12 3 A9 9 0 1 1 12 21 A9 9 0 1 1 12 3 Z M12 3 V21 M14.2 3.8 V20.2 M16.4 5 V19 M18.6 7 V17"),
+    (Icon::Drop, false, "M3 5 H7 A2 2 0 0 1 9 7 A2.5 2.5 0 0 0 11.5 9.5 H12.5 A2.5 2.5 0 0 0 15 7 A2 2 0 0 1 17 5 H21 M12 14 V20.5 M9 17.5 L12 20.5 L15 17.5"),
+    (Icon::Stack, false, "M4 9 H20 V20 H4 Z M6.5 5 H17.5"),
+    (Icon::Gauge, false, "M4.6 17.5 A8.6 8.6 0 1 1 19.4 17.5 M12 14 L15.8 9.5"),
+    (Icon::TopBar, false, "M3.5 5 H20.5 V19 H3.5 Z M3.5 9.5 H20.5"),
+    (Icon::DockBar, false, "M3.5 5 H20.5 V19 H3.5 Z M8.5 15 H15.5"),
+    (Icon::Panes, false, "M3.5 9 H15 V20.5 H3.5 Z M8.5 4 H20.5 V15.5"),
     (Icon::Shield, false, "M12 3 L19 5.8 V11.5 A9.5 9.5 0 0 1 12 20.8 A9.5 9.5 0 0 1 5 11.5 V5.8 Z"),
     (Icon::Folder, false, "M3.5 7 A1.8 1.8 0 0 1 5.3 5.2 H9.2 L11.4 7.6 H18.7 A1.8 1.8 0 0 1 20.5 9.4 V17 A1.8 1.8 0 0 1 18.7 18.8 H5.3 A1.8 1.8 0 0 1 3.5 17 Z"),
     (Icon::Trash, false, "M4.5 7 H19.5 M9.5 7 V4.5 H14.5 V7 M6.5 7 L7.4 19.5 H16.6 L17.5 7 M10.2 10.5 V16 M13.8 10.5 V16"),
@@ -122,6 +138,7 @@ const ICONS: [(Icon, bool, &str); 71] = [
     (Icon::Equals, false, "M6 9.5 H18 M6 14.5 H18"),
     (Icon::Todo, false, "M3.5 6.5 L5.5 8.5 L8.5 4.5 M12 6.5 H21 M3.5 16.5 L5.5 18.5 L8.5 14.5 M12 16.5 H21"),
     (Icon::Plus, false, "M12 5 V19 M5 12 H19"),
+    (Icon::Pad, false, "M8 6 H16 A5 5 0 0 1 20.9 10 L21.9 15.5 A2.6 2.6 0 0 1 17.4 17.6 L15.5 15 H8.5 L6.6 17.6 A2.6 2.6 0 0 1 2.1 15.5 L3.1 10 A5 5 0 0 1 8 6 Z M8 9 V12 M6.5 10.5 H9.5 M15 11.5 V11.6 M17.5 9.5 V9.6"),
     (Icon::Cloud, false, "M7 18 H17 A4 4 0 0 0 17.6 10.1 A6 6 0 0 0 6.2 9.6 A4.3 4.3 0 0 0 7 18 Z"),
     (Icon::Rain, false, "M7 14 H17 A3.7 3.7 0 0 0 17.5 6.8 A5.8 5.8 0 0 0 6.4 6.4 A3.9 3.9 0 0 0 7 14 Z M8.5 17.5 L7.5 20.5 M12.5 17.5 L11.5 20.5 M16.5 17.5 L15.5 20.5"),
     (Icon::Snow, false, "M7 14 H17 A3.7 3.7 0 0 0 17.5 6.8 A5.8 5.8 0 0 0 6.4 6.4 A3.9 3.9 0 0 0 7 14 Z M8 18 V18.1 M12 20 V20.1 M16 18 V18.1"),
@@ -258,6 +275,13 @@ pub struct Fonts {
     pub ring_big: IDWriteTextFormat,
     pub label_center: IDWriteTextFormat,
     pub small_center: IDWriteTextFormat,
+    /// Settings: a page's name, a row's, its choices, and what a slider says.
+    pub heading: IDWriteTextFormat,
+    pub body: IDWriteTextFormat,
+    pub choice: IDWriteTextFormat,
+    pub value: IDWriteTextFormat,
+    /// Copied code.
+    pub code: IDWriteTextFormat,
 }
 
 /// A text, its font, and its size and colour.
@@ -356,6 +380,21 @@ impl Gfx {
         }
     }
 
+    /// A closed shape through `points`: filled, or a line so wide.
+    pub unsafe fn shape(&self, target: &ID2D1RenderTarget, points: &[Vector2], width: Option<f32>, brush: &ID2D1Brush) {
+        let ([start, rest @ ..], Ok(geometry)) = (points, self.factory.CreatePathGeometry()) else { return };
+        let Ok(sink) = geometry.Open() else { return };
+        sink.BeginFigure(*start, D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLines(rest);
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        if sink.Close().is_ok() {
+            match width {
+                Some(w) => target.DrawGeometry(&geometry, brush, w, &self.round),
+                None => target.FillGeometry(&geometry, brush, None),
+            }
+        }
+    }
+
     /// A dashed rounded outline (drop zones).
     pub unsafe fn dashed_round_rect(&self, target: &ID2D1RenderTarget, r: D2D_RECT_F, radius: f32, width: f32, brush: &ID2D1Brush) {
         let shape = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
@@ -439,6 +478,17 @@ impl Gfx {
         self.dwrite.CreateTextLayout(&wide, format, 10_000.0, height).ok()
     }
 
+    /// A text over several lines, as much of it as goes in that box.
+    pub unsafe fn para(&self, text: &str, format: &IDWriteTextFormat, w: f32, h: f32) -> Option<IDWriteTextLayout> {
+        /// More isn't seen in any of ours.
+        const MOST: usize = 900;
+        let wide: Vec<u16> = text.encode_utf16().take(MOST).collect();
+        let layout = self.dwrite.CreateTextLayout(&wide, format, w, h).ok()?;
+        layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK).ok()?;
+        layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR).ok()?;
+        Some(layout)
+    }
+
     /// Width a piece of text needs, in px.
     pub unsafe fn measure(&self, text: &str, format: &IDWriteTextFormat) -> f32 {
         let wide: Vec<u16> = text.encode_utf16().collect();
@@ -494,9 +544,9 @@ pub unsafe fn rounded_image(target: &ID2D1RenderTarget, image: &ID2D1Bitmap, x: 
 }
 
 unsafe fn make_fonts(dwrite: &IDWriteFactory, s: f32) -> Result<Fonts> {
-    let make = |size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Result<IDWriteTextFormat> {
+    let make_in = |family: windows::core::PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Result<IDWriteTextFormat> {
         let format = dwrite.CreateTextFormat(
-            w!("Segoe UI Variable Text"),
+            family,
             None,
             weight,
             DWRITE_FONT_STYLE_NORMAL,
@@ -513,6 +563,7 @@ unsafe fn make_fonts(dwrite: &IDWriteFactory, s: f32) -> Result<Fonts> {
         format.SetTrimming(&trimming, &sign)?;
         Ok(format)
     };
+    let make = |size, weight, align| make_in(w!("Segoe UI Variable Text"), size, weight, align);
     let leading = DWRITE_TEXT_ALIGNMENT_LEADING;
     Ok(Fonts {
         title: make(15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, leading)?,
@@ -545,6 +596,11 @@ unsafe fn make_fonts(dwrite: &IDWriteFactory, s: f32) -> Result<Fonts> {
         ring_big: make(19.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         label_center: make(11.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         small_center: make(11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+        heading: make(20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, leading)?,
+        body: make(14.0, DWRITE_FONT_WEIGHT_NORMAL, leading)?,
+        choice: make(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+        value: make(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+        code: make_in(w!("Cascadia Mono"), 11.5, DWRITE_FONT_WEIGHT_SEMI_LIGHT, leading)?,
     })
 }
 

@@ -2,7 +2,7 @@
 //
 // How it works:
 // - One borderless, always-on-top "layered" window sits at the centre of a screen edge (top by
-//   default; Settings > General > Position), drawn as a MacBook-style notch flush with it.
+//   default; Settings > Appearance > Position), drawn as a MacBook-style notch flush with it.
 //   Content is always upright; edge.rs places it and turns the shape for the chosen edge.
 // - We draw with Direct2D (anti-aliased) into an off-screen bitmap, then hand that bitmap to
 //   Windows with UpdateLayeredWindow. Fully transparent pixels let mouse clicks pass straight
@@ -32,6 +32,7 @@
 mod action;
 mod animation;
 mod ai;
+mod assist;
 mod apps;
 mod audio;
 mod bluetooth;
@@ -45,6 +46,7 @@ mod connect;
 mod claude_view;
 mod clip;
 mod desk;
+mod desks;
 mod helper;
 mod dock;
 mod dock_view;
@@ -65,11 +67,14 @@ mod look;
 mod lyrics;
 mod lyrics_view;
 mod media;
+mod mini;
 mod menu;
 mod meter;
 mod jump;
 mod missing;
+mod prefs_rows;
 mod prefs_view;
+mod rings;
 mod rest;
 mod music;
 mod notes;
@@ -130,6 +135,10 @@ mod tray;
 mod tray_host;
 mod typing;
 mod update;
+mod overview;
+mod pane;
+mod switcher;
+mod wall;
 mod wifi;
 mod winstart;
 
@@ -215,7 +224,7 @@ const TAB_GENERAL: usize = 0;
 const TAB_MOTION: usize = 1;
 const TAB_PAGES: usize = 2;
 /// Shown under About in Settings.
-const ABOUT_VERSION: &str = "V-R2.1";
+const ABOUT_VERSION: &str = "V-R2.2";
 const ABOUT_AUTHOR: &str = "DRIPWOO";
 /// The notch while files are dragged over it (the drop zone).
 const DROP: (f32, f32) = (CARD_W, 140.0);
@@ -267,7 +276,7 @@ const BRIGHT_YELLOW: u32 = 0xFFD60A;
 const HUD_TIMER: usize = 6;
 const HUD_MS: u32 = 1600;
 const TRACK_HUD_MS: u32 = 3000;
-/// Re-checks paused music when Settings > Paused music's time is up.
+/// Re-checks paused music when Settings > Music > Hide when paused's time is up.
 const PAUSED_TIMER: usize = 11;
 /// A pop-up that came while the notch was open still shows when it closes within this.
 const HELD_NOTE_FOR: Duration = Duration::from_secs(10);
@@ -281,7 +290,7 @@ const LYRICS_H: f32 = 96.0; // room for a two-row middle line between its neighb
 /// When the pointer leaves the open notch, wait this long before closing (it may come back).
 const LEAVE_TIMER: usize = 7;
 const LEAVE_MS: u32 = 450;
-/// Hover delay (Settings > Motion): opens the card if the pointer is still there.
+/// Hover delay (Settings > Behaviour): opens the card if the pointer is still there.
 const HOVER_TIMER: usize = 10;
 /// In bar mode (full-screen app) the bar lets clicks through, so we can't see the pointer
 /// arrive; instead we check where it is every 100 ms. Resting on the bar for 0.75 s opens it.
@@ -323,7 +332,7 @@ pub enum Page {
     Controls,
     Network,
     System,
-    /// Claude's limits; with "one tab" in Settings > AI, everyone's.
+    /// Claude's limits; with "one tab" in Settings > AI usage, everyone's.
     Claude,
     Codex,
     Copilot,
@@ -444,9 +453,11 @@ struct App {
     /// ...and the next hours and days of its weather (forecast.rs).
     sky_open: bool,
     /// Clipboard history (clip.rs), newest first; first row shown; the top row was just copied.
-    clips: Vec<clip::Clip>,
+    clips: Vec<clip::Copied>,
     clip_scroll: usize,
     clip_done: bool,
+    /// ...and as rings, in the new look (rings.rs).
+    rings: rings::Rings,
     /// Quick row (quick.rs): app volumes open, keeping the PC awake, Windows in dark mode.
     mixer: bool,
     awake: bool,
@@ -508,6 +519,14 @@ struct App {
     osd: Option<osd::Osd>,
     /// Windows dragged to the top or a side (tiles.rs).
     tiles: Option<tiles::Tiles>,
+    /// Alt+Tab.
+    wall: Option<wall::Wall>,
+    /// Windows+Tab.
+    overview: Option<overview::Overview>,
+    /// Windows for what's left of a layout (assist.rs).
+    assist: Option<assist::Assist>,
+    /// The window to go to once Windows' own switcher has closed, and how often we've looked.
+    going: Option<(isize, u32, u32)>,
     pop: Option<toast::Pop>,
     waiting: Vec<banner::Toast>,
     known: Vec<u32>,
@@ -537,7 +556,7 @@ struct App {
     told_low: HashMap<u64, u8>,
     /// Copied things that stay, what's searched for among them, and whether the chosen one is
     /// also pasted (Windows+V).
-    pins: Vec<clip::Clip>,
+    pins: Vec<clip::Copied>,
     clip_find: field::Field,
     clip_paste: bool,
     /// The card is open, or hasn't quite closed yet.
@@ -580,7 +599,7 @@ struct App {
     last_song: Option<String>,
     /// The first media snapshot sets `last_song` without a pop-up (no pop-up at launch).
     media_seen: bool,
-    /// The shown source and since when it has been paused (Settings > Paused music).
+    /// The shown source and since when it has been paused (Settings > Music > Hide when paused).
     paused_since: Option<(String, Instant)>,
     /// The pointer left the open notch; it closes when LEAVE_TIMER fires unless it returns.
     leaving: bool,
@@ -693,17 +712,23 @@ enum Cover {
     FullScreen,
 }
 
-/// Full screen = covers the whole monitor and isn't an ordinary maximised window (one
-/// with a title bar can cover it all when the taskbar auto-hides).
-fn cover_kind(window: RECT, monitor: RECT, zoomed: bool, caption: bool) -> Cover {
+/// Full screen = covers the whole monitor and isn't an ordinary maximised window (one that's
+/// `framed` can cover it all when the bar and the dock, or the taskbar, hide).
+fn cover_kind(window: RECT, monitor: RECT, zoomed: bool, framed: bool) -> Cover {
     let covers = window.left <= monitor.left && window.top <= monitor.top && window.right >= monitor.right && window.bottom >= monitor.bottom;
-    if covers && !(zoomed && caption) {
+    if covers && !(zoomed && framed) {
         Cover::FullScreen
     } else if zoomed || covers {
         Cover::Maximized
     } else {
         Cover::None
     }
+}
+
+/// Has it a title bar or a border to size it by? Apps that draw their own title bar (ChatGPT) only have the
+/// border; what goes full screen takes off both.
+fn framed(style: u32) -> bool {
+    style & WS_CAPTION.0 == WS_CAPTION.0 || style & WS_THICKFRAME.0 != 0
 }
 
 fn contains(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
@@ -766,6 +791,7 @@ impl App {
             clips: Vec::new(),
             clip_scroll: 0,
             clip_done: false,
+            rings: Default::default(),
             mixer: false,
             awake: false,
             dark: false,
@@ -804,6 +830,10 @@ impl App {
             banner: None,
             osd: None,
             tiles: None,
+            wall: None,
+            overview: None,
+            assist: None,
+            going: None,
             pop: None,
             waiting: Vec::new(),
             known: Vec::new(),
@@ -909,6 +939,7 @@ impl App {
         };
         glass::set_clear(app.prefs.clear);
         glass::choose(if app.fancy() { app.prefs.material } else { 0 });
+        app.judge_calls();
         app.try_glass();
         app.follow_shadows();
         dock::stand_in(app.prefs.has(Part::Dock));

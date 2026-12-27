@@ -87,6 +87,16 @@ impl Sheet {
         Ok(())
     }
 
+    /// Its pixels, to be set one by one: `each` says what's at a place.
+    pub(crate) unsafe fn dots(&self, mut each: impl FnMut(usize) -> u32) {
+        let _ = GdiFlush();
+        if !self.bitmap.get().is_invalid() {
+            // SAFETY: the bitmap that's there, this large.
+            let pixels = std::slice::from_raw_parts_mut(self.bits.get(), self.size.0 as usize * self.size.1 as usize);
+            pixels.iter_mut().enumerate().for_each(|(i, p)| *p = each(i));
+        }
+    }
+
     /// Draw on it, from empty.
     pub(crate) unsafe fn paint(&self, target: &ID2D1DCRenderTarget, draw: impl FnOnce(&ID2D1RenderTarget)) -> Result<()> {
         self.paint_part(target, &RECT { left: 0, top: 0, right: self.size.0, bottom: self.size.1 }, draw)
@@ -768,18 +778,34 @@ impl App {
     /// An icon as Direct2D draws it, `size` px large: made and handed over once, and kept while
     /// it's in use.
     pub(crate) unsafe fn image(&self, t: &ID2D1RenderTarget, pic: &pics::Pic, size: u32) -> Option<ID2D1Bitmap> {
+        self.kept(pic.id, size, || gfx::bitmap(t, &pic.at_size(size), size).ok())
+    }
+
+    /// The grain over glass (pane.rs), to be laid on it again and again. No icon has its number.
+    pub(crate) unsafe fn grain(&self, t: &ID2D1RenderTarget) -> Option<ID2D1BitmapBrush> {
+        let image = self.kept(0, pane::TILE as u32, || {
+            let mut next = pane::grain();
+            let px: Vec<u8> = (0..pane::TILE * pane::TILE).flat_map(|_| next().to_le_bytes()).collect();
+            gfx::bitmap(t, &px, pane::TILE as u32).ok()
+        })?;
+        let how = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_WRAP, extendModeY: D2D1_EXTEND_MODE_WRAP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
+        t.CreateBitmapBrush(&image, Some(&how), None).ok()
+    }
+
+    /// What `make` drew, kept while it's in use. It may not ask for another one.
+    pub(crate) unsafe fn kept(&self, id: u64, size: u32, make: impl FnOnce() -> Option<ID2D1Bitmap>) -> Option<ID2D1Bitmap> {
         /// Those not drawn for this many frames are let go, once there are many.
         const UNSEEN: u32 = 600;
         let mut all = self.pics.borrow_mut();
-        if let Some((image, seen)) = all.get_mut(&(pic.id, size)) {
+        if let Some((image, seen)) = all.get_mut(&(id, size)) {
             *seen = self.frames;
             return Some(image.clone());
         }
         if all.len() > 400 {
             all.retain(|_, (_, seen)| self.frames.wrapping_sub(*seen) < UNSEEN);
         }
-        let image = gfx::bitmap(t, &pic.at_size(size), size).ok()?;
-        all.insert((pic.id, size), (image.clone(), self.frames));
+        let image = make()?;
+        all.insert((id, size), (image.clone(), self.frames));
         Some(image)
     }
 

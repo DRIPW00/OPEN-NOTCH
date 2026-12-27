@@ -1,7 +1,7 @@
 //! The new look's motion toolkit: springs for values, hover and press, staggered entrances,
 //! and the highlight that glides between buttons. Drawing code asks for a value's animated state (`fx_val`, `hot`,
 //! `stagger`…) and everything moving is stepped in one place (`Fx::step`, from `tick`).
-//! With Settings > Motion > Look on Classic these return the plain end values, so the original
+//! With Settings > Appearance > Style on Classic these return the plain end values, so the original
 //! interface draws exactly as it always did.
 
 use super::*;
@@ -262,7 +262,7 @@ pub(crate) fn neighbour(c: [f32; 3]) -> [f32; 3] {
 }
 
 impl App {
-    /// The new look is on (Settings > Motion > Look).
+    /// The new look is on (Settings > Appearance > Style).
     pub(crate) fn fancy(&self) -> bool {
         !self.prefs.classic
     }
@@ -270,6 +270,16 @@ impl App {
     /// `target`, animated: the value to draw this frame. Starts from `from` when it appears.
     pub(crate) fn fx_val(&self, id: u64, target: f32, from: f32) -> f32 {
         if self.fancy() { self.fx.borrow_mut().value(id, target, from) } else { target }
+    }
+
+    /// Something isn't drawn yet: another frame.
+    pub(crate) fn fx_again(&self) {
+        self.fx.borrow_mut().wake = true;
+    }
+
+    /// The same by a spring of your choice.
+    pub(crate) fn fx_to(&self, id: u64, target: f32, from: f32, by: SpringConfig) -> f32 {
+        if self.fancy() { self.fx.borrow_mut().follow(id, target, from, by) } else { target }
     }
 
     /// The same for something that lights up where it is.
@@ -523,24 +533,33 @@ impl App {
     /// Windows it's on trial first: if we ended in the middle of that, we start in black. Choosing
     /// it again is another try.
     pub(crate) unsafe fn try_glass(&mut self) {
-        let (build, more) = sysinfo::windows_build();
-        let now = format!("{build}.{more}");
-        if !glass::on() || self.prefs.glass == now {
-            return;
+        if glass::on() {
+            self.try_calls();
         }
-        let trying = format!("?{now}");
-        if self.prefs.glass == trying {
-            return glass::go_blind();
+    }
+
+    /// Something is about to use them (the wall, too: wall.rs): on trial, unless they're known to work
+    /// or it's on already.
+    pub(crate) unsafe fn try_calls(&mut self) {
+        let (known, trying) = on_this_windows();
+        if self.prefs.glass != known && self.prefs.glass != trying {
+            self.prefs.glass = trying;
+            self.prefs.save();
+            SetTimer(Some(self.hwnd), GLASS_TIMER, 4000, None);
         }
-        self.prefs.glass = trying;
-        self.prefs.save();
-        SetTimer(Some(self.hwnd), GLASS_TIMER, 4000, None);
+    }
+
+    /// As we start: were they still on trial when we ended? Then that's what ended us.
+    pub(crate) unsafe fn judge_calls(&mut self) {
+        if self.prefs.glass == on_this_windows().1 {
+            glass::go_blind();
+        }
     }
 
     /// It has been there for a while, or we're ending as we should: it works here.
     pub(crate) unsafe fn glass_works(&mut self) {
         let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
-        if let Some(now) = self.prefs.glass.strip_prefix('?').filter(|_| glass::on()) {
+        if let Some(now) = self.prefs.glass.strip_prefix('?').filter(|_| !behind::blind()) {
             self.prefs.glass = now.to_string();
             self.prefs.save();
         }
@@ -571,6 +590,12 @@ impl App {
         let ch = |i: usize| self.fx_val(kept(("accent", i)), c[i], c[i]).clamp(0.0, 1.0);
         D2D1_COLOR_F { r: ch(0), g: ch(1), b: ch(2), a: 1.0 }
     }
+}
+
+/// What the settings say if such calls work on this version of Windows, and while they're on trial.
+fn on_this_windows() -> (String, String) {
+    let (build, more) = sysinfo::windows_build();
+    (format!("{build}.{more}"), format!("?{build}.{more}"))
 }
 
 #[cfg(test)]

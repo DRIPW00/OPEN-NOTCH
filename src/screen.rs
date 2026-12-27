@@ -198,6 +198,7 @@ impl App {
         if self.theirs.is_some() || self.desk.is_some() && winstart::which(GetForegroundWindow()).is_some() {
             return;
         }
+        self.assist_left();
         if let Some(menu) = &self.menu {
             // Our own menu is in front, so nothing has changed behind it; anything else closes it.
             if !missing::busy() && menu.left_for(GetForegroundWindow()) {
@@ -214,7 +215,7 @@ impl App {
         if self.peeking && GetForegroundWindow() == self.hwnd {
             return; // you're typing in the notch, over a film that's still there
         }
-        if window::overlay().is_some() {
+        if window::overlay().is_some() || self.wall.is_some() || self.overview.is_some() || self.assist.is_some() || switcher::is(GetForegroundWindow()) {
             return; // what's under it is as it was
         }
         let cover = app_covers_screen(self.hwnd);
@@ -289,8 +290,13 @@ impl App {
         keys::attach(!game); // no keyboard hook at all in a game
         let (desk, start) = (self.desk.is_some(), self.prefs.has(Part::Start));
         keys::take_start(desk && start, desk && self.prefs.has(Part::Bar) && self.prefs.bar.contains(&settings::BarItem::Bell), self.shortcuts_on());
+        keys::take_overview(desk && self.prefs.has(Part::Overview) && !behind::blind());
+        let news = keys::take_tab(desk && self.prefs.has(Part::Wall) && !behind::blind());
         keys::set_active(self.prefs.replace_flyouts && !game);
         if let Some(desk) = &self.desk {
+            if news {
+                desk.theirs.look_again();
+            }
             // Without the hook it's how our Start opens in a game.
             desk.theirs.stand_in(start && (!game || self.prefs.game_mode));
         }

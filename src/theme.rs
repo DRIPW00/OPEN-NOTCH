@@ -1,4 +1,4 @@
-//! Settings > Appearance > Music colours: while there's a song with a cover, everything of
+//! Settings > Music > Album art colours: while there's a song with a cover, everything of
 //! ours is in the cover's colours. What was black runs from one of its two main colours to the
 //! other, both deep enough to read white words on; boxes and buttons are a light tint of it, and
 //! what has the page's own colour gets the cover's bright one. It fades from song to song, and
@@ -38,7 +38,7 @@ fn between(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] {
 /// camera's green, the microphone's orange, a brand's) stay.
 pub(crate) fn instead(hex: u32) -> Option<[f32; 3]> {
     let now = NOW.get();
-    if now.on <= 0.0 || ![WIFI_BLUE, SHELF_BLUE, CPU_PINK, RAM_LIME, GPU_PURPLE, SSD_CYAN, timer::COLOUR, todo::COLOUR].contains(&hex) {
+    if now.on <= 0.0 || ![WIFI_BLUE, SHELF_BLUE, CPU_PINK, RAM_LIME, GPU_PURPLE, SSD_CYAN, timer::COLOUR, todo::COLOUR].contains(&hex) && prefs_rows::TABS.iter().all(|t| t.3 != hex) {
         return None;
     }
     Some(between([16, 8, 0].map(|s| (hex >> s & 0xFF) as f32 / 255.0), now.bright, now.on))
@@ -284,7 +284,10 @@ impl App {
     /// Fill a shape of ours, whose box is `r`: black, or in the cover's colours.
     pub(crate) unsafe fn fill_shape(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, what: &ID2D1Geometry, r: &D2D_RECT_F) {
         self.ink(0x000000, glass::tint());
-        t.FillGeometry(what, brush, None);
+        match glass::on().then(|| self.grain(t)).flatten() {
+            Some(grain) => t.FillGeometry(what, &grain, None),
+            None => t.FillGeometry(what, brush, None),
+        }
         let now = NOW.get();
         if now.on <= 0.0 {
             return;

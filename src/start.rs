@@ -95,8 +95,8 @@ const SETTINGS: [(&str, &str, &str); 40] = [
     ("Windows Update", "windowsupdate", "updates"),
 ];
 
-/// How it's laid out with nothing typed (Settings > Dock and Start, or a click on its name in Start).
-pub(crate) const LOOKS: [&str; 4] = ["Icons", "List", "Groups", "Two sides"];
+/// How it's laid out with nothing typed (Settings > Dock, Start menu, or a click on its name in Start).
+pub(crate) const LOOKS: [&str; 4] = ["Icons", "List", "Groups", "Split"];
 
 /// What Start shows, and how.
 #[derive(Clone, Default)]
@@ -156,7 +156,7 @@ enum Want {
     File(String),
     /// An answer, to be copied; None: there's none yet, or a reason why.
     Answer(Option<String>),
-    /// Settings > Extras, where currency rates are switched on.
+    /// Settings > Start menu, where currency rates are switched on.
     Extras,
 }
 
@@ -1130,7 +1130,7 @@ impl App {
                     self.show_note(Icon::Check, CAMERA_GREEN, format!("Copied {name}"), "Copied");
                 }
             }
-            Want::Extras => self.show_extras(),
+            Want::Extras => self.show_rates(),
             Want::Deed(..) | Want::Folder(_) | Want::Back => {}
             Want::App(id) => {
                 apps::start(&id);

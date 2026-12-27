@@ -1,5 +1,5 @@
 //! Synced lyrics from LRCLIB (lrclib.net), a free community library. Off by default
-//! (Settings > General > Synced lyrics). One to five requests per song (request), a moment after it starts,
+//! (Settings > Music > Synced lyrics). One to five requests per song (request), a moment after it starts,
 //! with its title, artist, album and length. Kept in memory for the song playing only; nothing is
 //! written to disk. No retries: a song LRCLIB doesn't know (or a refused request) just has
 //! no lyrics until it plays again.

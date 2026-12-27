@@ -102,6 +102,9 @@ pub(crate) unsafe extern "system" fn on_foreground_changed(
     _time: u32,
 ) {
     behind::stir();
+    if event == EVENT_SYSTEM_FOREGROUND {
+        wall::note(window);
+    }
     desk::note_minimised(window, event == EVENT_SYSTEM_MINIMIZESTART);
     let raw = NOTCH_HWND.with(|h| h.get());
     if raw != 0 {
@@ -153,8 +156,7 @@ pub(crate) unsafe fn app_covers_screen(notch: HWND) -> Cover {
     if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetWindowRect(fg, &mut r).is_err() {
         return Cover::None;
     }
-    let caption = GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
-    cover_kind(r, info.rcMonitor, IsZoomed(fg).as_bool(), caption)
+    cover_kind(r, info.rcMonitor, IsZoomed(fg).as_bool(), framed(GetWindowLongW(fg, GWL_STYLE) as u32))
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -396,7 +398,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         if !app.prefs.hover_opens() {
                             return; // Open on: Click
                         }
-                        // Settings > Motion > Hover delay: open only if it's still here then.
+                        // Settings > Behaviour > Hover delay: open only if it's still here then.
                         if !app.hover_pending {
                             app.hover_pending = true;
                             SetTimer(Some(hwnd), HOVER_TIMER, app.prefs.hover_ms, None);
@@ -409,7 +411,10 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
 
             WM_KEYDOWN => {
-                with_app(|app| app.card_key(VIRTUAL_KEY(wparam.0 as u16)));
+                // Held down, Delete would take one entry after the other.
+                if wparam.0 as u16 != VK_DELETE.0 || lparam.0 & 1 << 30 == 0 {
+                    with_app(|app| app.card_key(VIRTUAL_KEY(wparam.0 as u16)));
+                }
                 LRESULT(0)
             }
 
@@ -545,7 +550,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let _ = ScreenToClient(hwnd, &mut point);
                 let handled = with_app(|app| {
                     let (x, y) = app.content_point((point.x as f32, point.y as f32));
-                    (msg == WM_MOUSEWHEEL && app.wheel_slider(x, y, delta)) || app.wheel_shelf(x, y, delta) || (msg == WM_MOUSEWHEEL && (app.wheel_clips(x, y, delta) || app.wheel_cal(x, y, delta) || app.wheel_todo(x, y, delta) || app.wheel_notes(x, y, delta) || app.wheel_timer(x, y, delta)))
+                    (msg == WM_MOUSEWHEEL && app.wheel_slider(x, y, delta)) || app.wheel_shelf(x, y, delta) || app.fancy() && app.wheel_rings(x, y, if msg == WM_MOUSEWHEEL { delta } else { -delta }) || (msg == WM_MOUSEWHEEL && (app.wheel_clips(x, y, delta) || app.wheel_cal(x, y, delta) || app.wheel_todo(x, y, delta) || app.wheel_notes(x, y, delta) || app.wheel_timer(x, y, delta)))
                 })
                 .unwrap_or(false);
                 if !handled {
@@ -600,9 +605,13 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 LRESULT(0)
             }
             clip::WM_PICTURE => {
-                // SAFETY: clip.rs posts a Box<Clip> it gave up; we take it back once.
-                let clip = *Box::from_raw(lparam.0 as *mut clip::Clip);
+                // SAFETY: clip.rs posts a Box<Copied> it gave up; we take it back once.
+                let clip = *Box::from_raw(lparam.0 as *mut clip::Copied);
                 with_app(|app| app.keep_clip(clip));
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == rings::RING_TIMER => {
+                with_app(|app| app.ring_stays());
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == clip::PASTE_TIMER => {
@@ -615,11 +624,52 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
 
             keys::WM_START_KEY => {
-                with_app(|app| match wparam.0 {
-                    2 => app.notes_key(),
-                    n if n >= keys::SHORTCUT => app.on_shortcut(n - keys::SHORTCUT),
-                    n => app.toggle_start(n == 1),
+                with_app(|app| {
+                    app.close_overview(true); // you're in the window from before again
+                    match wparam.0 {
+                        2 => app.notes_key(),
+                        n if n >= keys::SHORTCUT => app.on_shortcut(n - keys::SHORTCUT),
+                        n => app.toggle_start(n == 1),
+                    }
                 });
+                LRESULT(0)
+            }
+
+            keys::WM_WALL_KEY => {
+                with_app(|app| match wparam.0 {
+                    keys::WALL_GO => app.wall_go(),
+                    keys::WALL_BACK => app.wall_back(),
+                    keys::WALL_SHUT => app.wall_shut(),
+                    what => app.wall_turn(lparam.0 as i32, what == keys::WALL_AGAIN),
+                });
+                LRESULT(0)
+            }
+
+            WM_TIMER if wparam.0 == wall::WALL_TIMER => {
+                with_app(|app| app.wall_tick());
+                LRESULT(0)
+            }
+
+            keys::WM_OVERVIEW_KEY => {
+                with_app(|app| match wparam.0 {
+                    2 => app.overview_moved(lparam.0),
+                    n => app.toggle_overview(n == 1),
+                });
+                LRESULT(0)
+            }
+
+            WM_TIMER if wparam.0 == assist::ASSIST_TIMER => {
+                with_app(|app| app.assist_tick());
+                LRESULT(0)
+            }
+
+            WM_TIMER if wparam.0 == overview::OVER_TIMER => {
+                with_app(|app| app.overview_tick());
+                LRESULT(0)
+            }
+
+            WM_TIMER if wparam.0 == wall::GOING_TIMER => {
+                with_app(|app| app.wall_goes_on());
                 LRESULT(0)
             }
 
@@ -762,7 +812,10 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 } else {
                     glass::again();
                 }
-                with_app(|app| app.follow_looks());
+                with_app(|app| {
+                    app.update_key_catcher(); // the wall is made with the same calls
+                    app.follow_looks();
+                });
                 LRESULT(0)
             }
 

@@ -1,7 +1,7 @@
 //! Drag a window to the top of the screen, and a bar with layouts comes out: let go over a part of
-//! one, and the window goes there. Instead of Windows' own bar, with more layouts, a gap between
-//! windows, yours (Settings > Windows) and the windows you kept (layouts.rs). The sides, corners
-//! and the very top work as Windows has them, with the same gap.
+//! one, and the window goes there. Instead of Windows' own bar, with more layouts,
+//! yours (Settings > Window management) and the windows you kept (layouts.rs). The sides, corners and the
+//! very top work as Windows has them. What's left free is then offered to the other windows (assist.rs).
 //!
 //! Windows' bar goes with SPI_SETDOCKMOVING, which Windows looks at as a drag begins; the setting
 //! made for it (EnableSnapBar) is only read as Explorer starts. It's never written down, so Windows is
@@ -23,7 +23,6 @@ const DRAG_MS: u32 = 15;
 /// A part of the screen, in thousandths of what's free of it: left, top, right, bottom.
 pub(crate) type Zone = [u16; 4];
 pub(crate) const ALL: Zone = [0, 0, 1000, 1000];
-pub(crate) const MOST_GAP: u32 = 32;
 /// So many layouts of your own, each with so many parts, none thinner than this.
 pub(crate) const MOST_OWN: usize = 3;
 const MOST_PARTS: usize = 8;
@@ -58,10 +57,30 @@ const FAR: f32 = 44.0;
 
 // ---- Zones
 
-/// Where that part is on the screen, with a gap around it: the same between two as at the edges.
-fn place(z: Zone, work: RECT, gap: i32) -> RECT {
-    let at = |from: i32, to: i32, v: u16| from + ((to - from - gap) as i64 * v as i64 / 1000) as i32;
-    RECT { left: at(work.left, work.right, z[0]) + gap, top: at(work.top, work.bottom, z[1]) + gap, right: at(work.left, work.right, z[2]), bottom: at(work.top, work.bottom, z[3]) }
+/// Where that part is on the screen.
+fn place(z: Zone, work: RECT) -> RECT {
+    let at = |from: i32, to: i32, v: u16| from + ((to - from) as i64 * v as i64 / 1000) as i32;
+    RECT { left: at(work.left, work.right, z[0]), top: at(work.top, work.bottom, z[1]), right: at(work.left, work.right, z[2]), bottom: at(work.top, work.bottom, z[3]) }
+}
+
+/// What's left of a layout with that part taken, one after the other.
+fn others(zones: &[Zone], taken: Zone, work: RECT) -> Vec<RECT> {
+    zones.iter().filter(|z| **z != taken).map(|z| place(*z, work)).collect()
+}
+
+/// A part is taken if in the middle of each of its quarters there's a window that has its place: one as large as the part,
+/// a larger one, or several. One that `new` lies over isn't in its place any more.
+fn taken(part: RECT, new: &[RECT], at: impl Fn(POINT) -> Option<(isize, RECT)>) -> Option<Vec<isize>> {
+    let (w, h) = (part.right - part.left, part.bottom - part.top);
+    let over = |a: &RECT, b: &RECT| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    [(1, 1), (3, 1), (1, 3), (3, 3)].into_iter().map(|(x, y)| {
+        at(POINT { x: part.left + w * x / 4, y: part.top + h * y / 4 }).filter(|(_, r)| !new.iter().any(|n| over(n, r))).map(|w| w.0)
+    }).collect()
+}
+
+/// The layout a part at the screen's side or corner is of: halves or quarters.
+fn around(z: Zone) -> &'static [Zone] {
+    if z == ALL { &[ALL] } else if z[3] - z[1] == 1000 { LAYOUTS[0] } else { LAYOUTS[7] }
 }
 
 /// On a screen that stands, side by side is one over the other.
@@ -263,6 +282,8 @@ struct Drag {
     /// It's moved, not sized.
     moves: bool,
     target: Option<Target>,
+    /// What would be left of the layout then.
+    rest: Vec<RECT>,
 }
 
 struct Bar {
@@ -306,6 +327,48 @@ impl Drop for Tiles {
         let _ = unsafe { UnhookWinEvent(self.hook) };
         restore();
     }
+}
+
+impl Tiles {
+    /// Put it there; `before`: how large it is again once it's taken away.
+    unsafe fn settle(&mut self, hwnd: HWND, to: RECT, before: Size) {
+        put(hwnd, to);
+        let mut there = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut there);
+        self.sizes.insert(hwnd.0 as isize, (size(&there), before));
+    }
+
+    /// The same for one that isn't being dragged, over all others.
+    pub(crate) unsafe fn fill(&mut self, hwnd: HWND, to: RECT) {
+        // One that was maximised and then minimised is maximised first.
+        for _ in 0..2 {
+            if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        let mut now = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut now);
+        let before = self.sizes.remove(&(hwnd.0 as isize)).filter(|s| s.0 == size(&now)).map_or(size(&now), |s| s.1);
+        self.settle(hwnd, to, before);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    /// Those we placed before that fill this part between them: nobody else is to go there. `new`: the windows it's
+    /// about now.
+    pub(crate) unsafe fn taken_by(&self, part: RECT, new: &[isize]) -> Option<Vec<isize>> {
+        let new: Vec<RECT> = new.iter().filter_map(|w| seen_at(HWND(*w as *mut _))).collect();
+        taken(part, &new, |p| {
+            let top = GetAncestor(WindowFromPoint(p), GA_ROOT);
+            self.sizes.contains_key(&(top.0 as isize)).then(|| seen_at(top)).flatten().map(|r| (top.0 as isize, r))
+        })
+    }
+}
+
+/// Where a window can be seen: its frame reaches a little further.
+unsafe fn seen_at(hwnd: HWND) -> Option<RECT> {
+    let mut seen = RECT::default();
+    DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut seen).cast(), std::mem::size_of::<RECT>() as u32).ok()?;
+    Some(seen)
 }
 
 fn size(r: &RECT) -> Size {
@@ -381,7 +444,7 @@ impl App {
         let sizes = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32).contains(WS_THICKFRAME);
         let mut r = RECT::default();
         if sizes && GetWindowRect(hwnd, &mut r).is_ok() {
-            tiles.drag = Some(Drag { hwnd, first: r, last: r, moves: false, target: None });
+            tiles.drag = Some(Drag { hwnd, first: r, last: r, moves: false, target: None, rest: Vec::new() });
             SetTimer(Some(self.hwnd), DRAG_TIMER, DRAG_MS, None);
         }
     }
@@ -409,10 +472,8 @@ impl App {
         let before = tiles.sizes.remove(&key).filter(|s| s.0 == size(&now)).map(|s| s.1);
         match drag.target {
             Some(Target::Place(to)) => {
-                put(hwnd, to);
-                let mut there = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut there);
-                tiles.sizes.insert(key, (size(&there), before.unwrap_or(size(&now))));
+                tiles.settle(hwnd, to, before.unwrap_or(size(&now)));
+                self.offer_windows(hwnd, drag.rest);
             }
             Some(Target::Whole(_)) => {
                 let _ = ShowWindow(hwnd, SW_MAXIMIZE);
@@ -435,7 +496,6 @@ impl App {
         // Below the notch or the bar, if one is at the top there.
         let ours = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
         let low = if self.prefs.edge == Edge::Top || self.prefs.has(Part::Bar) { (desk::BAR_H * s).round() as i32 } else { 0 };
-        let gap = (self.prefs.tile_gap as f32 * s).round() as i32;
         let Some(drag) = self.tiles.as_mut().and_then(|t| t.drag.as_mut()) else {
             let _ = KillTimer(Some(self.hwnd), DRAG_TIMER);
             return;
@@ -466,7 +526,7 @@ impl App {
             self.open_tiles(screen, low);
         }
         let Some(tiles) = &mut self.tiles else { return };
-        let mut target = None;
+        let (mut target, mut rest) = (None, Vec::new());
         if let Some(bar) = &mut tiles.bar {
             if !near {
                 bar.pour.close();
@@ -480,8 +540,11 @@ impl App {
                     Cell::Kept(_) => cell_box(i),
                 }));
                 target = bar.over.map(|(i, k)| match &bar.cells[i] {
-                    Cell::Parts(zones) if zones[k] == ALL && gap == 0 => Target::Whole(work),
-                    Cell::Parts(zones) => Target::Place(place(zones[k], work, gap)),
+                    Cell::Parts(zones) if zones[k] == ALL => Target::Whole(work),
+                    Cell::Parts(zones) => {
+                        rest = others(zones, zones[k], work);
+                        Target::Place(place(zones[k], work))
+                    }
                     Cell::Kept(n) => Target::Kept(*n),
                 });
             }
@@ -489,10 +552,13 @@ impl App {
         if target.is_none() && snaps() {
             let alone = |x: i32, y: i32| MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).is_invalid();
             let open = [alone(screen.left - 1, p.y), alone(p.x, screen.top - 1), alone(screen.right, p.y)];
-            target = at_edge(p, work, open).map(|z| if z == ALL { Target::Whole(work) } else { Target::Place(place(z, work, gap)) });
+            target = at_edge(p, work, open).map(|z| {
+                rest = others(around(z), z, work);
+                if z == ALL { Target::Whole(work) } else { Target::Place(place(z, work)) }
+            });
         }
         if let Some(drag) = &mut tiles.drag {
-            drag.target = target;
+            (drag.target, drag.rest) = (target, rest);
         }
         let to = match target {
             Some(Target::Place(r) | Target::Whole(r)) => Some(r),
@@ -656,4 +722,4 @@ const SPACE: f32 = 3.0;
 
 #[cfg(test)]
 #[path = "tests/tiles.rs"]
-mod tests;
+pub(crate) mod tests;

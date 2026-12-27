@@ -1,7 +1,7 @@
 //! The tab with your notifications: what's waiting in Windows' notification centre (notes.rs), as the
 //! bell in the top bar has it, for those without that too. One of an app's is shown, with how many
 //! more are under it. A dot on the tab says that something came since you last looked. New look only;
-//! Settings > Pages switches it off.
+//! Settings > Tabs switches it off.
 
 use super::*;
 use notes::Note;

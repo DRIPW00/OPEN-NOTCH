@@ -18,6 +18,8 @@ pub(crate) struct Open {
     pub(crate) settings: bool,
     pub(crate) start: bool,
     pub(crate) menu: bool,
+    /// All windows at once (Windows+Tab), or those for the rest of a layout.
+    pub(crate) overview: bool,
 }
 
 impl Open {
@@ -33,6 +35,7 @@ impl App {
             settings: self.hovered && self.in_settings || self.prefs_view.is_some(),
             start: self.start.is_some(),
             menu: self.menu.is_some(),
+            overview: self.overview.is_some() || self.assist.is_some(),
         }
     }
 

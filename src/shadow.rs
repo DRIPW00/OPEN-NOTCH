@@ -223,7 +223,7 @@ pub(crate) fn dither(x: usize, y: usize) -> f32 {
 }
 
 impl App {
-    /// Settings > Appearance > Soft shadows.
+    /// Settings > Appearance > Shadows.
     pub(crate) fn follow_shadows(&mut self) {
         ON.set(self.fancy() && self.prefs.has(Part::Shadow));
         self.shadow_key = (-1, -1);

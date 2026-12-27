@@ -42,7 +42,7 @@ impl Drop for Peek {
 }
 
 /// Where a window is, or would be if it weren't minimised, from `corner` on.
-unsafe fn place(window: HWND, screen: &MONITORINFO) -> Option<D2D_RECT_F> {
+pub(crate) unsafe fn place(window: HWND, screen: &MONITORINFO) -> Option<D2D_RECT_F> {
     let mut r = RECT::default();
     if IsIconic(window).as_bool() {
         let mut how = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };

@@ -34,18 +34,18 @@ pub struct Prefs {
     pub open_mode: usize,
     /// How long paused music stays on the closed notch: index into PAUSED_HIDE.
     pub paused_hide: usize,
-    /// Settings > General > Replace Windows pop-ups: the notch's slider instead of Windows'.
+    /// Settings > Notifications > Volume: the notch's slider instead of Windows'.
     pub replace_flyouts: bool,
-    /// Settings > General > Notifications: a large pop-up at once, instead of a line in the notch.
+    /// Settings > Notifications > Display: a large pop-up at once, instead of a line in the notch.
     pub notes_large: bool,
-    /// Settings > General > Synced lyrics (asks lrclib.net; off until you turn it on).
+    /// Settings > Music > Synced lyrics (asks lrclib.net; off until you turn it on).
     pub lyrics: bool,
-    /// Settings > General > Full size with music: music keeps the notch out of the thin bar
+    /// Settings > Music > Full size during playback: music keeps the notch out of the thin bar
     /// over maximised apps (on by default).
     pub music_full: bool,
     /// Settings > General > Game mode: nothing works while something is full screen.
     pub game_mode: bool,
-    /// Settings > Motion > Look: the original interface instead of the new, animated one.
+    /// Settings > Appearance > Style: the original interface instead of the new, animated one.
     pub classic: bool,
     /// Settings > Appearance > Material: index into glass::MATERIALS.
     pub material: usize,
@@ -55,10 +55,10 @@ pub struct Prefs {
     pub clear: u32,
     /// The parts that are switched off.
     pub off: Vec<Part>,
-    /// Settings > General > Redesigned desktop: our own top bar, dock, Start and search.
+    /// Settings > General > OpenNotch desktop: our own top bar, dock, Start and search.
     /// ("mac" in the file, from its first name.)
     pub redesigned: bool,
-    /// Settings > Bar: what the top bar shows.
+    /// Settings > Top bar: what the top bar shows.
     pub bar: Vec<BarItem>,
     /// The top bar, and the dock, come out only when the pointer reaches their edge.
     pub bar_hides: bool,
@@ -72,7 +72,7 @@ pub struct Prefs {
     pub dock_h: u32,
     pub dock_len: u32,
     /// Between windows put into a layout, design px; and layouts of your own (tiles.rs).
-    pub tile_gap: u32,
+    /// Layouts of your own (tiles.rs).
     pub own_tiles: Vec<Vec<crate::tiles::Zone>>,
     /// The apps pinned in Start, by ID; until you change them, those on the taskbar.
     pub pins: Option<Vec<String>>,
@@ -88,20 +88,23 @@ pub struct Prefs {
     pub nudges: Vec<(String, i32)>,
     /// The same for single songs, by song_code.
     pub song_nudges: Vec<(String, i32)>,
-    /// Settings > Extras: the weather on Home, where, and currency rates in search. All off until
+    /// Settings > Tabs > Home, and Start menu: the weather on Home, where, and currency rates in search. All off until
     /// you turn them on: they ask the internet (online.rs).
     pub weather: bool,
     pub city: Option<crate::online::Place>,
     pub rates: bool,
-    /// Settings > Extras: how long each app is used (usage.rs).
+    /// Settings > General > Screen time: how long each app is used (usage.rs).
     pub screen_time: bool,
     /// Which of `start::LOOKS`.
     pub start_look: usize,
-    /// The Windows on which Acrylic works; "?" before it: it was being tried (look.rs, `try_glass`).
+    /// Which of `overview::LOOKS`.
+    pub overview: usize,
+    /// The Windows on which Acrylic and Alt + Tab's wall work; "?" before it: they were being tried
+    /// (look.rs, `try_calls`).
     pub glass: String,
-    /// Settings > Shortcuts: those switched off, by their place in shortcuts::SHORTCUTS.
+    /// Settings > General: those switched off, by their place in shortcuts::SHORTCUTS.
     pub keys_off: Vec<usize>,
-    /// Settings > AI: whose limits are shown, and whether all of them are on one tab.
+    /// Settings > AI usage: whose limits are shown, and whether all of them are on one tab.
     pub ai: Vec<Who>,
     pub ai_one: bool,
     /// What the timer was set to last, s.
@@ -138,7 +141,7 @@ const CLEAR: u32 = 50;
 /// Waveform styles (click it on the Music page).
 pub const EQ_STYLES: usize = 3;
 /// How a notification comes up: a line in the closed notch, or large, out of it.
-pub const NOTES: [&str; 2] = ["In the notch", "Pop out"];
+pub const NOTES: [&str; 2] = ["Compact", "Expanded"];
 /// What opens the notch: resting the pointer on it, clicking it, or either.
 pub const OPEN_MODES: [&str; 3] = ["Hover", "Click", "Both"];
 const OPEN_HOVER: usize = 0;
@@ -186,17 +189,17 @@ pub enum BarItem {
     Settings,
 }
 
-/// (item, name in the file, label, note), as listed in Settings.
-pub const BAR_ITEMS: [(BarItem, &str, &str, &str); 9] = [
-    (BarItem::App, "app", "App name", "The app you're in"),
-    (BarItem::Start, "start", "Start button", "The Windows key opens it too"),
-    (BarItem::Search, "search", "Search", "Windows key + S opens it too"),
-    (BarItem::Tray, "tray", "Tray icons", "Every icon from Windows' own tray"),
-    (BarItem::Bell, "bell", "Notifications", "What's waiting in Windows' notification centre"),
-    (BarItem::Lang, "lang", "Keyboard language", "Shows when you have more than one"),
-    (BarItem::Battery, "battery", "Battery", "On laptops"),
-    (BarItem::Clock, "clock", "Date and time", "The closed notch shows the time too"),
-    (BarItem::Power, "power", "Power", "Lock, sleep, sign out, restart, shut down"),
+/// (item, name in the file, label).
+pub const BAR_ITEMS: [(BarItem, &str, &str); 9] = [
+    (BarItem::App, "app", "App name"),
+    (BarItem::Start, "start", "Start button"),
+    (BarItem::Search, "search", "Search"),
+    (BarItem::Tray, "tray", "Tray icons"),
+    (BarItem::Bell, "bell", "Notifications"),
+    (BarItem::Lang, "lang", "Input language"),
+    (BarItem::Battery, "battery", "Battery"),
+    (BarItem::Clock, "clock", "Date and time"),
+    (BarItem::Power, "power", "Power"),
 ];
 /// What can be switched off by itself, beside the pages, the shortcuts and what's in the bar. All of
 /// it is on until you do.
@@ -205,59 +208,58 @@ pub enum Part {
     Notes, Song, Brightness, Caps, Battery, Device, Download, Limits,
     Colours, Shadow, Wave, Dots, Chip, ClaudeBar, CodexBar, CopilotBar, AntigravityBar, Calendar, Facts,
     Mixer, Mic, Awake, Dark, Lock, ScreenOff, Shot, Desktop, GrabText, GrabColour, Mirror, Layouts,
-    Bar, Dock, Start, Tidy, Often, Previews, Strips, Tiles,
+    Bar, Dock, Start, Tidy, Often, Previews, Strips, Tiles, Fill, Wall, Overview,
     Forecast, Drives,
     Updates,
 }
 
-/// Where in Settings a part is.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Place { PopUps, Looks, Closed, Home, Controls, Desk, Extras, About }
-
-/// (part, name in the file, where it is, label, note), as listed in Settings.
-pub const PARTS: [(Part, &str, Place, &str, &str); 42] = [
-    (Part::Notes, "notes", Place::PopUps, "Notifications", "In the notch instead of Windows' own pop-ups"),
-    (Part::Song, "song", Place::PopUps, "New song", "Its cover, title and artist as it starts; not in the top bar"),
-    (Part::Brightness, "brightness", Place::PopUps, "Brightness", "The notch's slider as you change it"),
-    (Part::Caps, "caps", Place::PopUps, "Caps Lock", "On or off, as you press it"),
-    (Part::Battery, "battery", Place::PopUps, "Charger and battery", "Plugged in, pulled out, running low"),
-    (Part::Device, "device", Place::PopUps, "Sound devices", "Where the sound goes now, and headphones running low"),
-    (Part::Download, "download", Place::PopUps, "Downloads", "A file has arrived in your Downloads folder"),
-    (Part::Limits, "limits", Place::PopUps, "AI limits", "One of them is 90% used"),
-    (Part::Colours, "colours", Place::Looks, "Music colours", "Everything takes the colours of the cover while a song is on"),
-    (Part::Shadow, "shadow", Place::Looks, "Soft shadows", "Under the open notch, menus, Start and Settings"),
-    (Part::Wave, "wave", Place::Closed, "Waveform", "Moves with the music on the closed notch"),
-    (Part::Dots, "dots", Place::Closed, "Camera and microphone dots", "Green and orange, while an app uses them"),
-    (Part::Chip, "chip", Place::Closed, "Timer", "Counts down beside the clock or the song"),
-    (Part::ClaudeBar, "claude_bar", Place::Closed, "Claude's limits", "In place of the clock while the Claude app is in front"),
-    (Part::CodexBar, "codex_bar", Place::Closed, "Codex's limits", "In place of the clock while the Codex app is in front"),
-    (Part::CopilotBar, "copilot_bar", Place::Closed, "Copilot's limits", "In place of the clock while VS Code or the Copilot app is in front"),
-    (Part::AntigravityBar, "antigravity_bar", Place::Closed, "Antigravity's limits", "In place of the clock while Antigravity is in front"),
-    (Part::Calendar, "calendar", Place::Home, "Calendar", "A click on the date opens it"),
-    (Part::Facts, "facts", Place::Home, "Facts about today", "A click on the clock shows them"),
-    (Part::Mixer, "mixer", Place::Controls, "Apps", "A volume for each app"),
-    (Part::Mic, "mic", Place::Controls, "Microphone", "On or off"),
-    (Part::Awake, "awake", Place::Controls, "Keep awake", "The screen stays on"),
-    (Part::Dark, "dark", Place::Controls, "Dark mode", "Windows' dark or light colours"),
-    (Part::Lock, "lock", Place::Controls, "Lock", "Locks the PC"),
-    (Part::ScreenOff, "screen_off", Place::Controls, "Screen off", "Until you move the mouse"),
-    (Part::Shot, "shot", Place::Controls, "Screenshot", "All of the screen, into Pictures > Screenshots"),
-    (Part::Desktop, "desktop", Place::Controls, "Desktop", "Puts every window away, and back"),
-    (Part::GrabText, "grab_text", Place::Controls, "Copy text", "From anything on the screen"),
-    (Part::GrabColour, "grab_colour", Place::Controls, "Pick colour", "From anywhere on the screen"),
-    (Part::Mirror, "mirror", Place::Controls, "Mirror", "Your camera"),
-    (Part::Layouts, "layouts", Place::Controls, "Layouts", "Keeps your windows as they are, to put them back later"),
-    (Part::Bar, "bar", Place::Desk, "Top bar", "Two pieces in the top corners"),
-    (Part::Dock, "dock", Place::Desk, "Dock", "Without it Windows' own taskbar is back"),
-    (Part::Start, "start", Place::Desk, "Start and search", "Without it the Windows key opens Windows' own"),
-    (Part::Tidy, "tidy", Place::Desk, "Tidy Start", "Without manuals and uninstallers; what belongs together is in a folder"),
-    (Part::Often, "often", Place::Desk, "New and often used", "A row in Start with new apps and those you use most"),
-    (Part::Previews, "previews", Place::Desk, "Live pictures", "Of an app's windows, when you point at it in the dock"),
-    (Part::Strips, "strips", Place::Desk, "Window colours", "The bar and the dock take those of a maximised window"),
-    (Part::Tiles, "tiles", Place::Desk, "Layout bar", "Drag a window to the top and drop it on a part of a layout"),
-    (Part::Forecast, "forecast", Place::Extras, "Forecast", "A click on Home's weather shows the next hours and days"),
-    (Part::Drives, "drives", Place::Extras, "All drives", "Your other drives and partitions on the System page, if you have any"),
-    (Part::Updates, "updates", Place::About, "Look for updates", "Asks GitHub each time OpenNotch starts. Nothing is installed by itself"),
+/// (part, name in the file, whether Classic has it as well, label, note).
+pub const PARTS: [(Part, &str, bool, &str, &str); 45] = [
+    (Part::Notes, "notes", false, "Notifications", ""),
+    (Part::Song, "song", false, "Announce new tracks", "Shows the cover, title and artist. Not available in the top bar."),
+    (Part::Brightness, "brightness", false, "Brightness", ""),
+    (Part::Caps, "caps", false, "Caps Lock", ""),
+    (Part::Battery, "battery", false, "Charging and battery", ""),
+    (Part::Device, "device", false, "Audio devices", ""),
+    (Part::Download, "download", false, "Downloads", ""),
+    (Part::Limits, "limits", false, "Alert at 90% usage", ""),
+    (Part::Colours, "colours", false, "Album art colours", "Applies the colours of the cover to OpenNotch."),
+    (Part::Shadow, "shadow", false, "Shadows", ""),
+    (Part::Wave, "wave", false, "Waveform", ""),
+    (Part::Dots, "dots", false, "Camera and microphone indicators", "Shown while an app uses the camera or the microphone."),
+    (Part::Chip, "chip", false, "Running timer", "Shown next to the clock or the current track."),
+    (Part::ClaudeBar, "claude_bar", false, "Claude", ""),
+    (Part::CodexBar, "codex_bar", false, "Codex", ""),
+    (Part::CopilotBar, "copilot_bar", false, "GitHub Copilot", ""),
+    (Part::AntigravityBar, "antigravity_bar", false, "Google Antigravity", ""),
+    (Part::Calendar, "calendar", false, "Calendar", "Opens when you click the date."),
+    (Part::Facts, "facts", false, "Daily facts", "Open when you click the time."),
+    (Part::Mixer, "mixer", false, "Volume mixer", ""),
+    (Part::Mic, "mic", false, "Microphone", ""),
+    (Part::Awake, "awake", false, "Keep awake", ""),
+    (Part::Dark, "dark", false, "Dark mode", ""),
+    (Part::Lock, "lock", false, "Lock", ""),
+    (Part::ScreenOff, "screen_off", false, "Turn off display", ""),
+    (Part::Shot, "shot", false, "Screenshot", ""),
+    (Part::Desktop, "desktop", false, "Show desktop", ""),
+    (Part::GrabText, "grab_text", false, "Copy text", ""),
+    (Part::GrabColour, "grab_colour", false, "Colour picker", ""),
+    (Part::Mirror, "mirror", false, "Camera mirror", ""),
+    (Part::Layouts, "layouts", false, "Window layouts", ""),
+    (Part::Bar, "bar", true, "Show top bar", ""),
+    (Part::Dock, "dock", true, "Show dock", "When off, the Windows taskbar is shown."),
+    (Part::Start, "start", true, "OpenNotch Start menu", "When off, the Windows key opens the Windows Start menu."),
+    (Part::Tidy, "tidy", true, "Hide manuals and uninstallers", "Related shortcuts are grouped in folders."),
+    (Part::Often, "often", true, "New and frequently used apps", ""),
+    (Part::Previews, "previews", true, "Window previews", "Live thumbnails when you point at an app."),
+    (Part::Strips, "strips", true, "Match window colours", "The top bar and dock take the colours of a maximised window."),
+    (Part::Tiles, "tiles", true, "Layout bar", "Appears when you drag a window to the top of the screen."),
+    (Part::Fill, "fill", true, "Suggest windows for free areas", "Offers your open windows for the remaining areas of a layout."),
+    (Part::Overview, "overview", true, "Windows + Tab", "Replaces Task View."),
+    (Part::Wall, "wall", true, "Alt + Tab", "Replaces the Windows app switcher."),
+    (Part::Forecast, "forecast", false, "Hourly and daily forecast", ""),
+    (Part::Drives, "drives", false, "Show all drives", "Includes drives other than the Windows drive."),
+    (Part::Updates, "updates", true, "Check for updates automatically", "Runs at startup. Updates are installed only when you choose to."),
 ];
 
 /// What the notch doesn't have already.
@@ -266,7 +268,7 @@ const BAR_USUAL: [BarItem; 4] = [BarItem::App, BarItem::Tray, BarItem::Bell, Bar
 impl Prefs {
     /// Is that part on? Classic, the original, has all it had; the desktop and updates are the same in both.
     pub fn has(&self, part: Part) -> bool {
-        !self.off.contains(&part) || self.classic && PARTS.iter().any(|p| p.0 == part && !matches!(p.2, Place::Desk | Place::About))
+        !self.off.contains(&part) || self.classic && PARTS.iter().any(|p| p.0 == part && !p.2)
     }
 
     pub fn toggle_part(&mut self, part: Part) {
@@ -285,9 +287,14 @@ impl Prefs {
         self.dock_hides || !self.has(Part::Dock)
     }
 
-    /// Whose limits are looked after: nobody's while their page is hidden (Settings > Pages).
+    /// Whose limits are looked after: nobody's while their page is hidden (Settings > Tabs).
     pub fn ai_wanted(&self) -> &[Who] {
         if self.hidden.contains(&Page::Claude) { &[] } else { &self.ai }
+    }
+
+    /// Are limits shown in place of the clock, of any service with a tab? One switch in Settings for all.
+    pub fn ai_bars(&self) -> bool {
+        self.ai_wanted().iter().any(|w| self.has(w.bar()))
     }
 
     /// Show something in the top bar, or stop.
@@ -301,7 +308,7 @@ impl Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, clear: CLEAR, off: Vec::new(), redesigned: true, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, dock_h: 0, dock_len: 0, tile_gap: 0, own_tiles: Vec::new(), pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, start_look: 0, glass: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
+        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, clear: CLEAR, off: Vec::new(), redesigned: true, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, dock_h: 0, dock_len: 0, own_tiles: Vec::new(), pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, start_look: 0, overview: 0, glass: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
     }
 }
 
@@ -457,7 +464,7 @@ impl Prefs {
         path().and_then(|p| read_file(&p)).map(|text| Prefs::parse(&String::from_utf8_lossy(&text))).unwrap_or_default()
     }
 
-    fn parse(text: &str) -> Prefs {
+    pub(crate) fn parse(text: &str) -> Prefs {
         let mut prefs = Prefs { order: Vec::new(), ..Prefs::default() };
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
@@ -501,6 +508,7 @@ impl Prefs {
                 "rates" => prefs.rates = v.trim() == "1",
                 "screen_time" => prefs.screen_time = v.trim() == "1",
                 "start_look" => prefs.start_look = choice(v, crate::start::LOOKS.len(), 0),
+                "overview" => prefs.overview = choice(v, crate::overview::LOOKS.len(), 0),
                 "glass" => prefs.glass = v.trim().to_string(),
                 "keys_off" => prefs.keys_off = v.split(',').filter_map(|i| i.trim().parse().ok()).filter(|i| *i < crate::shortcuts::SHORTCUTS.len()).collect(),
                 "middle_closes" => prefs.middle_closes = v.trim() != "0",
@@ -509,7 +517,6 @@ impl Prefs {
                 "taskbar_hides" => prefs.their_hiding = match v.trim() { "on" => crate::dock::Hides::On, "held" => crate::dock::Hides::Held, _ => crate::dock::Hides::Off },
                 "dock_start" => prefs.dock_start = v.trim() == "1",
                 "dock_height" => prefs.dock_h = v.trim().parse().ok().filter(|h| crate::onepiece::HEIGHTS.contains(h)).unwrap_or(0),
-                "tile_gap" => prefs.tile_gap = v.trim().parse().unwrap_or(0).min(crate::tiles::MOST_GAP),
                 "own_tiles" => prefs.own_tiles = crate::tiles::parse(v),
                 "dock_length" => prefs.dock_len = v.trim().parse().ok().filter(|l| crate::onepiece::LENGTHS.contains(l)).unwrap_or(0),
                 // "mac" up to 2.0, when it was off at first: read no more, so it's on after the update (user, 27 Dec 2026).
@@ -617,7 +624,7 @@ impl Prefs {
         let glass = if self.glass.is_empty() { String::new() } else { format!("glass={}\n", self.glass) };
         let theirs = match self.their_hiding { crate::dock::Hides::Off => "", crate::dock::Hides::On => "taskbar_hides=on\n", crate::dock::Hides::Held => "taskbar_hides=held\n" };
         let own = if self.own_tiles.is_empty() { String::new() } else { format!("own_tiles={}\n", crate::tiles::text(&self.own_tiles)) };
-        let size = [("dock_height", self.dock_h), ("dock_length", self.dock_len), ("tile_gap", self.tile_gap), ("start_look", self.start_look as u32)].iter().filter(|v| v.1 > 0).map(|v| format!("{}={}\n", v.0, v.1)).collect::<String>();
+        let size = [("dock_height", self.dock_h), ("dock_length", self.dock_len), ("start_look", self.start_look as u32), ("overview", self.overview as u32)].iter().filter(|v| v.1 > 0).map(|v| format!("{}={}\n", v.0, v.1)).collect::<String>();
         text + &looks + &glass + &pins + theirs + &size + &own + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides"), (self.dock_start, "dock_start"), (self.weather, "weather"), (self.rates, "rates"), (self.screen_time, "screen_time")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
     }
 

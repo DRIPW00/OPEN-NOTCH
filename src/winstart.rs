@@ -64,6 +64,11 @@ pub(crate) unsafe fn which(hwnd: HWND) -> Option<usize> {
     })
 }
 
+/// Who's told.
+pub(crate) fn notch() -> HWND {
+    HWND(NOTCH.load(SeqCst) as *mut _)
+}
+
 /// Is that one of theirs, while ours stands in for it? Then it's no app you're in.
 pub(crate) unsafe fn is(hwnd: HWND) -> bool {
     WANT.load(SeqCst) && which(hwnd).is_some()
@@ -129,6 +134,7 @@ pub(crate) fn restore() {
     WANT.store(false, SeqCst);
     // SAFETY: plain calls; a window that's gone just fails.
     unsafe { each(unveil) };
+    switcher::restore();
 }
 
 pub(crate) struct Theirs(Option<JoinHandle<()>>);
@@ -142,9 +148,13 @@ impl Theirs {
     /// Ours stands in for them now, or not: over a game without game mode Windows' own opens.
     pub(crate) fn stand_in(&self, on: bool) {
         if WANT.swap(on, SeqCst) != on {
-            // SAFETY: a plain message; a thread that hasn't begun yet looks by itself.
-            let _ = unsafe { PostThreadMessageW(THREAD.load(SeqCst), WM_AGAIN, WPARAM(0), LPARAM(0)) };
+            self.look_again();
         }
+    }
+
+    pub(crate) fn look_again(&self) {
+        // SAFETY: a plain message; a thread that hasn't begun yet looks by itself.
+        let _ = unsafe { PostThreadMessageW(THREAD.load(SeqCst), WM_AGAIN, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -167,11 +177,13 @@ unsafe fn run() {
     let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); // make the queue before posting can reach it
     THREAD.store(GetCurrentThreadId(), SeqCst);
     let hook = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(on_cloak), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    let front = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(switcher::on_front), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     loop {
+        switcher::make_ready();
         each(if WANT.load(SeqCst) { veil_closed } else { unveil });
         loop {
             if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = UnhookWinEvent(hook);
+                let _ = (UnhookWinEvent(hook), UnhookWinEvent(front));
                 each(unveil);
                 return;
             }
@@ -184,6 +196,9 @@ unsafe fn run() {
 }
 
 unsafe extern "system" fn on_cloak(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, _: i32, _: u32, _: u32) {
+    if object == 0 && switcher::is(hwnd) {
+        return switcher::on_cloak(hwnd, event == EVENT_OBJECT_UNCLOAKED, HWND(NOTCH.load(SeqCst) as *mut _));
+    }
     if object != 0 || !is(hwnd) {
         return;
     }

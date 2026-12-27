@@ -1,6 +1,6 @@
 //! How much of your plan with other AI tools is used, beside Claude's (claude.rs): ChatGPT's Codex,
 //! GitHub Copilot and Google's Antigravity. Each is asked with the sign-in its own tool keeps on
-//! this PC, only for this, and only once it's switched on (Settings > AI). A sign-in is never
+//! this PC, only for this, and only once it's switched on (Settings > AI usage). A sign-in is never
 //! renewed or changed here: that's for the tool it belongs to, which connect.rs has do it. As gently as Claude: every 3 minutes
 //! while its page is open, else every 10 (`every`), and much less after "too many requests".
 //! Numbers that are shown were fetched by us; nothing is kept on disk.

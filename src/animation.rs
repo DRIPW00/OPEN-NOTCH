@@ -201,7 +201,7 @@ impl App {
             None => 1.0 / self.refresh_hz,
         };
         let first = self.last_frame.replace(now).is_none();
-        let dt = dt * settings::SPEEDS[self.prefs.speed].1; // Settings > Motion > Animation speed
+        let dt = dt * settings::SPEEDS[self.prefs.speed].1; // Settings > Appearance > Animation speed
 
         let fading = self.step_theme(dt) | glass::step(dt);
         // Before the notch, whose end of it moves along.

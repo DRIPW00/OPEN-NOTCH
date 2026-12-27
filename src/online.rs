@@ -1,5 +1,5 @@
 //! What comes from the internet besides lyrics and updates, each only once it's switched on in
-//! Settings > Extras: the weather where you are (open-meteo.com, told a city's rough position)
+//! Settings > Tabs > Home, and Start menu: the weather where you are (open-meteo.com, told a city's rough position)
 //! and currency rates (frankfurter.dev, told nothing). Nothing old is shown as if it were new.
 
 use super::*;

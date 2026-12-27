@@ -1,72 +1,43 @@
 //! Settings, in a window of its own that takes shape in the middle of the screen, like Start.
 //! The gear in the top bar opens it (in the notch while there's no bar, and in the tray icon's
 //! menu). It stays open until it's closed, can be dragged about, and other windows may cover it.
-//! What its controls do is in input.rs, as for the notch's own buttons. Classic keeps its card
-//! in the notch (settings_card.rs).
+//! What's in it, and where, is in prefs_rows.rs; what its controls do is in input.rs, as for the notch's
+//! own buttons. Classic keeps its card in the notch (settings_card.rs).
 
 use super::*;
-use ai::Who;
-use settings::{Place, BAR_ITEMS, CLEAR_MAX, PARTS};
+use prefs_rows::*;
 use sheet::{Body, Glide, Pour, Sheet};
 use spring::MOVE;
 use std::collections::HashMap;
 
-const W: f32 = 760.0;
+const W: f32 = 880.0;
 const H: f32 = 600.0;
-const SIDEBAR: f32 = 196.0;
-const PAD: f32 = 18.0;
-const RADIUS: f32 = 24.0;
-const TOP: f32 = 64.0;
-const ROW: f32 = 46.0;
-const GAP: f32 = 6.0;
-/// The pages' rows are a little lower: all of them have to be there, to be dragged about.
-const PAGE_ROW: f32 = 43.0;
-const PAGE_GAP: f32 = 5.0;
-const CONTROL_W: f32 = 230.0;
-const CONTROL_H: f32 = 28.0;
-const TAB_H: f32 = 29.0;
-const TAB_GAP: f32 = 3.0;
+const RADIUS: f32 = 22.0;
 /// Around it, for the moment it's a little larger than itself.
 const MARGIN: f32 = 20.0;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Tab {
-    General,
-    Looks,
-    Motion,
-    Music,
-    PopUps,
-    Notch,
-    Controls,
-    Pages,
-    Bar,
-    Dock,
-    Tiles,
-    Ai,
-    Extras,
-    Keys,
-    News,
-    About,
-}
-
-const TABS: [(Tab, &str, Icon); 16] = [
-    (Tab::General, "General", Icon::Gear),
-    (Tab::Looks, "Appearance", Icon::Palette),
-    (Tab::Motion, "Opening", Icon::Bolt),
-    (Tab::Music, "Music", Icon::Note),
-    (Tab::PopUps, "Pop-ups", Icon::Bell),
-    (Tab::Notch, "On the notch", Icon::Clock),
-    (Tab::Controls, "Controls", Icon::Mixer),
-    (Tab::Pages, "Pages", Icon::Clip),
-    (Tab::Bar, "Top bar", Icon::ChevronDown),
-    (Tab::Dock, "Dock and Start", Icon::Apps),
-    (Tab::Tiles, "Windows", Icon::Layout),
-    (Tab::Ai, "AI", Icon::Star),
-    (Tab::Extras, "Extras", Icon::Globe),
-    (Tab::Keys, "Shortcuts", Icon::Keyboard),
-    (Tab::News, "What's new", Icon::Refresh),
-    (Tab::About, "About", Icon::Info),
-];
+/// The pages' names: how far they go, from where, and how tall each is.
+const SIDEBAR: f32 = 212.0;
+const NAV: f32 = 10.0;
+const NAV_TOP: f32 = 58.0;
+const NAV_H: f32 = 32.0;
+/// A page: its sides, where it begins below its name, and what's free below it.
+const LEFT: f32 = SIDEBAR + 28.0;
+const RIGHT: f32 = W - 28.0;
+const HEAD: f32 = 60.0;
+const FROM: f32 = HEAD + 4.0;
+const BELOW: f32 = 24.0;
+/// In a box: from its sides, and how much further what depends on something else is.
+const PAD: f32 = 16.0;
+const IN: f32 = 20.0;
+const CONTROL_H: f32 = 28.0;
+/// Something that was found.
+const FOUND_H: f32 = 52.0;
+/// The layouts of your own: a line about them, their pictures, and the most of the one that's being made.
+const OWN_HEAD: f32 = 34.0;
+const OWN: (f32, f32) = (112.0, 63.0);
+const OWN_MOST: f32 = 240.0;
+/// A row that was looked for is lit up for so long.
+const FLASH_S: f32 = 1.6;
 
 /// What a place in the window does.
 #[derive(Clone, PartialEq)]
@@ -83,39 +54,14 @@ enum Spot {
     Edge(tiles::Line),
     Fresh,
     Gone,
-}
-
-/// What a slider is for.
-#[derive(Clone, Copy, PartialEq)]
-enum Slide {
-    Clear,
-    DockHeight,
-    DockLength,
-    TileGap,
-}
-
-/// A row's control.
-enum Control {
-    Switch(bool, Action),
-    /// The choices, the chosen one, and what choosing does.
-    Pills(Vec<&'static str>, usize, fn(usize) -> Action),
-    /// ‹ value ›
-    Steps(String, [Option<Action>; 2]),
-    /// A box to type in, wide or narrow: what's in it, what it says while it's empty, and whose
-    /// it is.
-    Text(String, &'static str, Action),
-    /// A slider: what for, how far it is of how far it goes, and what that says.
-    Slider(Slide, u32, u32, String),
-    /// A button; none while there's nothing to do.
-    Button(Option<&'static str>, Action),
-    /// Only a word, in its colour.
-    Tag(&'static str, u32),
-}
-
-struct Row {
-    name: String,
-    note: std::borrow::Cow<'static, str>,
-    control: Control,
+    /// Open the list of that row; and a choice in the one that's open.
+    List(String),
+    Choose(Action),
+    /// The options of a tab.
+    More(Page),
+    Find,
+    /// Something that was found.
+    Go(usize),
 }
 
 pub(crate) struct PrefsView {
@@ -124,22 +70,24 @@ pub(crate) struct PrefsView {
     pour: Pour,
     front: HWND,
     tab: Tab,
-    /// The sidebar's highlight, and each switch and pill on its way.
+    /// The sidebar's highlight, design px; and each switch, choice, fold and part of the little screen on its way.
     tab_at: Spring,
     slides: HashMap<String, Spring>,
     glide: Glide,
     hover: Option<Spot>,
     /// What the button went down on.
     pressed: Option<Spot>,
-    spots: Vec<(D2D_RECT_F, Spot)>,
+    /// What can be clicked, the topmost first, and whether it's lit up as a whole.
+    spots: Vec<(D2D_RECT_F, Spot, bool)>,
     /// The window being dragged: where the pointer took hold of it.
     held: Option<(i32, i32)>,
     /// A page being moved: its place in the order, and how far into its row the pointer is.
     moved: Option<(usize, f32)>,
     /// The slider being dragged: its ends, px.
     slid: Option<(Slide, (f32, f32))>,
-    /// How far down the rows are, design px; more of them than fit are scrolled.
+    /// How far down the page is, design px, and how far it goes.
     scroll: Spring,
+    far: f32,
     /// Which of your own layouts is shown large, and where; and a line of it being dragged: how it all was
     /// before, and where the line is now.
     own: usize,
@@ -147,22 +95,19 @@ pub(crate) struct PrefsView {
     edge: Option<(tiles::Line, Vec<tiles::Zone>, u16)>,
     /// The screen's width by its height.
     wide: f32,
-    /// The hover delay as it's typed.
+    /// The city as it's typed.
     typed: Option<(Action, field::Field)>,
-}
-
-fn tabs(redesigned: bool) -> Vec<(Tab, &'static str, Icon)> {
-    TABS.into_iter().filter(|t| redesigned || !matches!(t.0, Tab::Bar | Tab::Dock | Tab::Tiles)).collect()
-}
-
-/// How far a slider goes. The dock's length has a place before its shortest: as long as its apps.
-fn most_of(what: Slide) -> u32 {
-    match what {
-        Slide::Clear => CLEAR_MAX,
-        Slide::TileGap => tiles::MOST_GAP,
-        Slide::DockHeight => onepiece::HEIGHTS.end() - onepiece::HEIGHTS.start(),
-        Slide::DockLength => onepiece::LENGTHS.end() - onepiece::LENGTHS.start() + 1,
-    }
+    /// The row whose list is open, and the tab whose options are.
+    list: Option<String>,
+    more: Option<Page>,
+    /// What's looked for, whether that has the keyboard, and what was found.
+    query: field::Field,
+    finds: bool,
+    found: Vec<Found>,
+    /// A row to bring into sight, and one that's lit up for a moment as it was looked for.
+    show: Option<String>,
+    /// ... with how much longer, s.
+    flash: Option<(String, f32)>,
 }
 
 /// What a click does: it has to end where it began.
@@ -170,17 +115,33 @@ fn clicked(pressed: Option<Spot>, over: &Option<Spot>) -> Option<Spot> {
     pressed.filter(|p| over.as_ref() == Some(p))
 }
 
-fn row_top(i: usize) -> f32 {
-    TOP + i as f32 * (ROW + GAP)
+/// Where the pages' names are, and the headings over them. The last one, About, is at the bottom.
+fn nav(tabs: &[&(Tab, &'static str, Icon, u32, &'static str)]) -> (Vec<f32>, Vec<(&'static str, f32)>) {
+    let (mut y, mut under, mut tops, mut heads) = (NAV_TOP, "", Vec::new(), Vec::new());
+    for t in tabs {
+        if t.0 == Tab::About {
+            tops.push(H - 12.0 - NAV_H);
+            continue;
+        }
+        if t.4 != under {
+            under = t.4;
+            heads.push((under, y + 14.0));
+            y += 34.0;
+        }
+        tops.push(y);
+        y += NAV_H;
+    }
+    (tops, heads)
 }
 
+/// Where the row of a tab of the notch is; Home is always the first.
 fn page_top(i: usize) -> f32 {
-    TOP + i as f32 * (PAGE_ROW + PAGE_GAP)
+    FROM + i as f32 * PAGE_H
 }
 
-/// How far `rows` of them can be scrolled.
-fn most(rows: usize) -> f32 {
-    (row_top(rows) - GAP + PAD - H).max(0.0)
+/// The place in the order a page is over, `top` being its row's.
+fn place_of(top: f32, count: usize) -> usize {
+    ((top - page_top(1) + PAGE_H / 2.0) / PAGE_H).floor().clamp(0.0, count.max(1) as f32 - 1.0) as usize
 }
 
 /// Where a slider between `l` and `r` that goes to `most` is with the pointer at `x`.
@@ -188,9 +149,16 @@ fn slid_to(x: f32, (l, r): (f32, f32), most: u32) -> u32 {
     ((x - l) / (r - l).max(1.0) * most as f32).round().clamp(0.0, most as f32) as u32
 }
 
-/// The place in the order a page is over, `top` being its row's. Home is always first.
-fn place_of(top: f32, count: usize) -> usize {
-    ((top - page_top(1) + (PAGE_ROW + PAGE_GAP) / 2.0) / (PAGE_ROW + PAGE_GAP)).floor().clamp(0.0, count.max(1) as f32 - 1.0) as usize
+/// How large the layout that's being made is on the page.
+fn canvas(wide: f32) -> (f32, f32) {
+    let room = RIGHT - LEFT - 2.0 * PAD;
+    if room / wide > OWN_MOST { (OWN_MOST * wide, OWN_MOST) } else { (room, room / wide) }
+}
+
+/// So far down, so that what's from `top` to `bottom` can be seen, moving as little as it takes.
+fn shown_at(down: f32, (top, bottom): (f32, f32), far: f32) -> f32 {
+    let (first, last) = (top - FROM - 12.0, bottom + BELOW - H);
+    (if down > first { first } else if down < last { last.min(first) } else { down }).clamp(0.0, far)
 }
 
 impl App {
@@ -246,7 +214,7 @@ impl App {
             pour: Pour::new(),
             front: GetForegroundWindow(),
             tab: Tab::General,
-            tab_at: Spring::new(0.0),
+            tab_at: Spring::new(NAV_TOP),
             slides: HashMap::new(),
             glide: Glide::new(),
             hover: None,
@@ -256,11 +224,19 @@ impl App {
             moved: None,
             slid: None,
             scroll: Spring::new(0.0),
+            far: 0.0,
             own: 0,
             canvas: D2D_RECT_F::default(),
             edge: None,
             wide: (m.right - m.left) as f32 / (m.bottom - m.top).max(1) as f32,
             typed: None,
+            list: None,
+            more: None,
+            query: Default::default(),
+            finds: false,
+            found: Vec::new(),
+            show: None,
+            flash: None,
         })
     }
 
@@ -287,13 +263,14 @@ impl App {
     pub(crate) unsafe fn step_prefs(&mut self, dt: f32) -> bool {
         let Some(view) = &mut self.prefs_view else { return false };
         let gliding = view.glide.step(dt);
-        let still = view.tab_at.is_settled() && view.scroll.is_settled() && view.slides.values().all(Spring::is_settled);
+        let still = view.tab_at.is_settled() && view.scroll.is_settled() && view.flash.is_none() && view.slides.values().all(Spring::is_settled);
         if !view.pour.step(dt) && still && !gliding {
             return false;
         }
         view.tab_at.step(dt);
         view.scroll.step(dt);
         view.slides.values_mut().for_each(|s| s.step(dt));
+        view.flash = view.flash.take().map(|(row, left)| (row, left - dt)).filter(|f| f.1 > 0.0);
         if view.pour.gone() {
             self.prefs_view = None;
             self.in_use();
@@ -304,155 +281,29 @@ impl App {
         true
     }
 
-    /// Settings, on the tab with what's online.
-    pub(crate) unsafe fn show_extras(&mut self) {
+    /// Settings, where currency rates are switched on: Start's search asks for it.
+    pub(crate) unsafe fn show_rates(&mut self) {
         if self.prefs_view.is_none() {
             self.toggle_prefs();
         }
-        if let Some(view) = &mut self.prefs_view {
-            view.tab = Tab::Extras;
-        }
-        self.prefs_changed();
+        self.prefs_go(Tab::Start, "Currency conversion in search".into());
     }
 
-    /// The rows of a tab. Pages are drawn by themselves.
-    fn prefs_rows(&self, tab: Tab) -> Vec<Row> {
-        let switch = |name: &str, note: &'static str, on, action| Row { name: name.to_string(), note: note.into(), control: Control::Switch(on, action) };
-        let pills = |name: &str, note: &'static str, names: &[&'static str], chosen, choose| Row { name: name.to_string(), note: note.into(), control: Control::Pills(names.to_vec(), chosen, choose) };
-        let p = &self.prefs;
-        let part = |part: Part| PARTS.iter().find(|q| q.0 == part).map(|q| switch(q.3, q.4, p.has(part), Action::Part(part)));
-        let parts = |place: Place| PARTS.iter().filter(move |q| q.2 == place).map(|q| switch(q.3, q.4, p.has(q.0), Action::Part(q.0)));
-        match tab {
-            // Classic has these in one list; here what's about music has its own tab.
-            Tab::General | Tab::Music => {
-                let about_music = |a: &Action| matches!(a, Action::Lyrics | Action::MusicFull);
-                let there = |a: &Action| about_music(a) == (tab == Tab::Music) && (*a != Action::ReplaceFlyouts || p.classic); // the new look's pop-ups have a tab
-                let rows = self.general_rows().into_iter().filter(|r| there(&r.0));
-                let mut rows: Vec<Row> = rows.map(|(action, name, note, on)| switch(name, note, on, action)).collect();
-                if tab == Tab::Music {
-                    let (title, now, steps) = self.song_nudge();
-                    rows.push(pills("Paused music", "Back to the clock after", &settings::PAUSED_HIDE.map(|(name, _)| name), p.paused_hide, Action::PausedHide));
-                    rows.push(Row { name: "Lyrics timing".into(), note: format!("For {}, by ear", self.nudge_app()).into(), control: Control::Steps(settings::nudge_text(p.nudge_for(self.nudge_app())), [Some(Action::LyricsNudge(-1)), Some(Action::LyricsNudge(1))]) });
-                    rows.push(Row { name: "This song's lyrics".into(), note: title.into(), control: Control::Steps(now, steps) });
-                }
-                rows
+    /// To that row of that page.
+    unsafe fn prefs_go(&mut self, tab: Tab, row: String) {
+        // Among the options of one of the notch's tabs: they're opened.
+        let mut last = None;
+        let more = self.prefs_rows(tab, None).iter().flat_map(|g| &g.rows).find_map(|r| {
+            if let Control::Page(page, ..) = r.control {
+                last = Some(page);
             }
-            Tab::Looks => {
-                let edge = EDGES.iter().position(|(_, e, _)| *e == p.edge).unwrap_or(0);
-                let mut rows = vec![pills("Look", "New and animated, or the original", &settings::LOOKS, p.classic as usize, Action::Look)];
-                if self.fancy() {
-                    let made_of = if p.material != 0 && behind::blind() { "This Windows can't show Acrylic, so it's black" } else { "What the notch, bar and dock are made of" };
-                    rows.push(pills("Material", made_of, &glass::MATERIALS, p.material, Action::Material));
-                    if p.material != 0 {
-                        rows.push(Row { name: "Transparency".into(), note: "How much shows through".into(), control: Control::Slider(Slide::Clear, p.clear, CLEAR_MAX, format!("{}%", p.clear)) });
-                    }
-                    rows.push(switch("Windows' transparency effects", "For all of Windows: its Start, taskbar and menus. Acrylic here works either way", quick::transparency(), Action::Transparency));
-                    rows.push(pills("Shape", "Joined to the screen's edge, or floating", &settings::SHAPES, p.pill as usize, Action::Shape));
-                    rows.extend(parts(Place::Looks));
-                }
-                rows.push(pills("Position", "The screen edge the notch is on", &EDGES.map(|(name, ..)| name), edge, Action::Edge));
-                rows
-            }
-            Tab::Motion => {
-                let speed = |by: i32| (0..settings::SPEEDS.len() as i32).contains(&(p.speed as i32 + by)).then_some(Action::Speed((p.speed as i32 + by) as usize));
-                vec![
-                    pills("Open on", "What opens the notch", &settings::OPEN_MODES, p.open_mode, Action::OpenMode),
-                    Row { name: "Hover delay".into(), note: "0.15 to 1.5 seconds, before it opens".into(), control: Control::Text(format!("{} s", settings::delay_text(p.hover_ms)), "", Action::DelayBox) },
-                    Row { name: "Animation speed".into(), note: "How fast everything moves".into(), control: Control::Steps(settings::SPEEDS[p.speed].0.to_string(), [speed(-1), speed(1)]) },
-                ]
-            }
-            Tab::PopUps => {
-                let mut rows: Vec<Row> = parts(Place::PopUps).collect();
-                rows.insert(1, switch("Volume", "The notch's slider instead of Windows'", p.replace_flyouts, Action::ReplaceFlyouts));
-                if p.has(Part::Notes) {
-                    rows.insert(1, pills("How they come", "Point at one for all of it and its buttons", &settings::NOTES, p.notes_large as usize, Action::Notes));
-                }
-                rows
-            }
-            Tab::Notch => {
-                // An AI service's limits can only be there while it has a tab.
-                let without = |a: &Action| ai::ALL.iter().any(|w| *a == Action::Part(w.0.bar()) && !p.ai_wanted().contains(&w.0));
-                parts(Place::Closed).filter(|r| !matches!(&r.control, Control::Switch(_, a) if without(a))).chain(parts(Place::Home)).collect()
-            }
-            Tab::News => {
-                let row = |tag, colour| move |(name, note): &(&str, &'static str)| Row { name: name.to_string(), note: (*note).into(), control: Control::Tag(tag, colour) };
-                news::NEW.iter().map(row("New", CAMERA_GREEN)).chain(news::FIXED.iter().map(row("Fixed", WIFI_BLUE))).collect()
-            }
-            Tab::Controls => parts(Place::Controls).collect(),
-            Tab::Bar => part(Part::Bar).into_iter().chain([switch("Hide the top bar", "It comes out when the pointer reaches the top edge", p.bar_hides, Action::BarHides)]).chain(BAR_ITEMS.iter().map(|(item, _, name, note)| switch(name, note, p.bar.contains(item), Action::InBar(*item)))).collect(),
-            Tab::Dock => {
-                let mut rows: Vec<Row> = [Part::Dock, Part::Start, Part::Tidy, Part::Often, Part::Previews, Part::Strips].into_iter().filter_map(part).collect();
-                rows.splice(1..1, [
-                    switch("Hide the dock", if p.their_hiding == dock::Hides::Held { "Windows' taskbar hides too; that's off while the dock is here" } else { "It comes out when the pointer reaches the bottom edge" }, p.dock_hides, Action::DockHides),
-                    switch("Show the whole window", "Rest on a window's picture to see the window itself", p.peeks, Action::Peeks),
-                    switch("Middle click closes", "An app, or one window in its preview; Shift opens another", p.middle_closes, Action::MiddleCloses),
-                ]);
-                // How Start looks is under its switch, and gone with it.
-                let tidy = rows.iter().position(|r| matches!(r.control, Control::Switch(_, Action::Part(Part::Tidy)))).unwrap_or(0);
-                if p.has(Part::Start) {
-                    rows.insert(tidy, pills("Start layout", "Or click its name in Start", &start::LOOKS, p.start_look, Action::StartLook));
-                } else {
-                    rows.drain(tidy..tidy + 2);
-                }
-                if p.has(Part::Dock) && p.has(Part::Start) {
-                    rows.insert(2, switch("Start button", "In the dock, left of the apps", p.dock_start, Action::DockStart));
-                }
-                if p.has(Part::Dock) {
-                    let h = if p.dock_h > 0 { p.dock_h } else { onepiece::USUAL as u32 };
-                    let says = |v: u32, unit: &str, none: &str| if v == 0 { none.to_string() } else { format!("{v}{unit}") };
-                    let size = |name: &str, note: &'static str, control| Row { name: name.into(), note: note.into(), control };
-                    rows.splice(1..1, [
-                        size("Height", "The icons grow with it", Control::Slider(Slide::DockHeight, h - onepiece::HEIGHTS.start(), most_of(Slide::DockHeight), says(p.dock_h, " px", "Usual"))),
-                        size("Length", "The apps share the room there is", Control::Slider(Slide::DockLength, if p.dock_len == 0 { 0 } else { p.dock_len - onepiece::LENGTHS.start() + 1 }, most_of(Slide::DockLength), says(p.dock_len, "%", "Auto"))),
-                    ]);
-                }
-                rows
-            }
-            Tab::Tiles => part(Part::Tiles).into_iter().chain([Row { name: "Gap".into(), note: "Between windows, and around them".into(), control: Control::Slider(Slide::TileGap, p.tile_gap, tiles::MOST_GAP, if p.tile_gap == 0 { "None".into() } else { format!("{} px", p.tile_gap) }) }]).collect(),
-            Tab::Ai => {
-                let mut rows = vec![pills("Show them on", "A tab for each, or all on one", &["Own tabs", "One tab"], p.ai_one as usize, Action::AiTabs)];
-                for (who, name, note) in [
-                    (Who::Claude, "Claude", "With Claude Code's sign-in. Asks anthropic.com every few minutes"),
-                    (Who::Codex, "Codex (ChatGPT)", "With Codex's sign-in. Asks chatgpt.com every few minutes"),
-                    (Who::Copilot, "GitHub Copilot", "With GitHub's own sign-in. Asks github.com every few minutes"),
-                    (Who::Antigravity, "Google Antigravity", "Through Google's own tool. Asks Google a few times an hour"),
-                ] {
-                    rows.push(switch(name, note, p.ai.contains(&who), Action::Ai(who)));
-                    // One that's on and can't be asked yet: what's missing is a click away.
-                    if let Some(offer) = self.ai_offer(who).filter(|_| p.ai.contains(&who)) {
-                        rows.push(Row { name: offer.title, note: offer.note.into(), control: Control::Button(Some(offer.button), Action::AiConnect(who)) });
-                    }
-                }
-                rows
-            }
-            Tab::Extras => {
-                let search = self.online.as_ref().map(|o| o.search()).unwrap_or_default();
-                let city = match search {
-                    online::Search::Asking => "Looking for it",
-                    online::Search::Nowhere => "No place of that name was found",
-                    online::Search::Failed => "Couldn't look it up: no connection",
-                    _ => "Enter asks open-meteo.com for the weather",
-                };
-                let rows = vec![
-                    switch("Weather on Home", if p.city.is_none() { "Needs the internet, and your city below" } else { "From open-meteo.com, which is told the city's rough position every 30 min" }, p.weather, Action::Weather),
-                    Row { name: "City".into(), note: city.into(), control: Control::Text(p.city.as_ref().map(|c| c.name.clone()).unwrap_or_default(), "Your city", Action::CityBox) },
-                    switch("Currency rates in search", "20 usd in eur: daily rates from frankfurter.dev, asked for when you need them", p.rates, Action::Rates),
-                    switch("Screen time (in testing)", "How long each app is open. Its times may still be off. Kept on this PC, for 14 days", p.screen_time, Action::ScreenTime),
-                ];
-                rows.into_iter().chain(parts(Place::Extras)).collect()
-            }
-            Tab::Keys => shortcuts::SHORTCUTS.iter().enumerate().map(|(i, (name, note))| switch(name, note, !p.keys_off.contains(&i), Action::Shortcut(i))).collect(),
-            Tab::About => {
-                let (note, does) = update::words(&update::state());
-                let mut rows = vec![
-                    Row { name: "OpenNotch for Windows".into(), note: format!("Version {ABOUT_VERSION} · Made by {ABOUT_AUTHOR}").into(), control: Control::Button(Some("Quit OpenNotch"), Action::Quit) },
-                    Row { name: "Updates".into(), note: note.into(), control: Control::Button(does, Action::Update) },
-                ];
-                rows.extend(parts(Place::About));
-                rows
-            }
-            Tab::Pages => Vec::new(),
-        }
+            (r.name == row && r.sub).then_some(last)
+        });
+        let Some(view) = &mut self.prefs_view else { return };
+        turn_to(view, tab);
+        view.more = more.flatten();
+        (view.show, view.flash) = (Some(row.clone()), Some((row, FLASH_S)));
+        self.prefs_changed();
     }
 
     pub(crate) unsafe fn draw_prefs(&mut self) -> Result<()> {
@@ -460,6 +311,28 @@ impl App {
         let drawn = self.paint_prefs(&mut view);
         self.prefs_view = Some(view);
         drawn
+    }
+
+    /// How wide a row's control is, design px, with what's said beside it.
+    unsafe fn control_wide(&self, row: &Row) -> f32 {
+        let (s, fonts) = (self.dpi_scale, &self.gfx.fonts);
+        let widest = |names: &[&str], font| names.iter().map(|n| self.gfx.measure(n, font) / s).fold(0.0, f32::max).ceil();
+        let side = match row.side {
+            Side::Nothing => 0.0,
+            Side::Keys(keys) => widest(&[keys], &fonts.value) + PAD,
+            Side::Lamps => 156.0 + PAD,
+        };
+        side + match &row.control {
+            Control::Switch(..) => 40.0,
+            Control::Pills(names, ..) => names.len() as f32 * choice_wide(widest(names, &fonts.choice)) + 4.0,
+            Control::Menu(names, ..) => (widest(names, &fonts.artist) + 46.0).max(110.0),
+            Control::Steps(..) => 150.0,
+            Control::Text(..) => 180.0,
+            Control::Slider(..) => 250.0,
+            Control::Button(Some(word), _) => widest(&[word], &fonts.choice) + 28.0,
+            Control::Page(_, _, options) => if *options { 40.0 + 88.0 } else { 40.0 },
+            Control::Button(None, _) | Control::Checks(_) | Control::Looks(_) | Control::Own | Control::News => 0.0,
+        }
     }
 
     unsafe fn paint_prefs(&self, view: &mut PrefsView) -> Result<()> {
@@ -472,323 +345,589 @@ impl App {
             view.tab = Tab::General; // the desktop was just switched off
         }
         let at_tab = tabs.iter().position(|t| t.0 == view.tab).unwrap_or(0);
-        view.tab_at.set_target(at_tab as f32 * 100.0, MOVE);
-        let rows = self.prefs_rows(view.tab);
-        // Where things slide to: a switch's knob, the chosen pill.
-        for row in &rows {
-            let to = match &row.control {
-                Control::Switch(on, _) => *on as u8 as f32 * 100.0,
-                Control::Pills(_, chosen, _) => *chosen as f32 * 100.0,
-                _ => continue,
-            };
-            view.slides.entry(format!("{:?} {}", view.tab, row.name)).or_insert_with(|| Spring::new(to)).set_target(to, MOVE);
-        }
-        let order: Vec<Page> = std::iter::once(Page::Home).chain(self.prefs.order.iter().copied()).collect();
-        for (i, page) in order.iter().enumerate() {
-            let on = !self.prefs.hidden.contains(page) as u8 as f32 * 100.0;
-            view.slides.entry(settings::name(*page).to_string()).or_insert_with(|| Spring::new(on)).set_target(on, MOVE);
-            let place = view.slides.entry(format!("at {}", settings::name(*page))).or_insert_with(|| Spring::new(page_top(i)));
-            if view.moved.is_none_or(|m| m.0 + 1 != i) {
-                place.set_target(page_top(i), MOVE);
+        let (tops, heads) = nav(&tabs);
+        view.tab_at.set_target(tops[at_tab], MOVE);
+        let finding = !view.query.blank();
+        let groups = if finding { Vec::new() } else { self.prefs_rows(view.tab, view.more) };
+        // Where things slide to: a switch's knob, the chosen one, what folds, and what's on the little screen.
+        let go = |slides: &mut HashMap<String, Spring>, key: String, to: f32| slides.entry(key).or_insert_with(|| Spring::new(to)).set_target(to, MOVE);
+        let key = |what: &str, name: &str| format!("{what} {:?} {name}", view.tab);
+        for row in groups.iter().flat_map(|g| &g.rows) {
+            match &row.control {
+                Control::Switch(on, _) | Control::Page(_, on, _) => go(&mut view.slides, key("on", &row.name), *on as u8 as f32 * 100.0),
+                Control::Pills(_, chosen, _) => go(&mut view.slides, key("on", &row.name), *chosen as f32 * 100.0),
+                Control::Checks(all) => all.iter().flat_map(|c| &c.1).for_each(|(name, on, _)| go(&mut view.slides, key("on", name), *on as u8 as f32 * 100.0)),
+                _ => {}
+            }
+            if row.sub {
+                go(&mut view.slides, key("fold", &row.name), row.open as u8 as f32 * 100.0);
             }
         }
-        let slide = |name: &str| view.slides.get(name).map_or(0.0, |v| v.value);
-        let row_at = |name: &str| slide(&format!("{:?} {name}", view.tab));
-        let far = most(rows.len());
-        if view.scroll.target > far {
-            view.scroll.set_target(far, MOVE); // fewer of them than there were
+        let little = !finding && matches!(view.tab, Tab::Look | Tab::Bar | Tab::Dock);
+        let mut mini_at = mini::parts(&self.prefs, RIGHT - LEFT, behind::blind());
+        if little {
+            for (i, at) in mini_at.iter_mut().enumerate() {
+                go(&mut view.slides, format!("mini {i}"), *at);
+                *at = view.slides[&format!("mini {i}")].value;
+            }
         }
+        let slide = |what: &str, name: &str| view.slides.get(&key(what, name)).map_or(0.0, |v| v.value / 100.0);
+        let fold = |row: &Row| slide("fold", &row.name).clamp(0.0, 1.0);
+        let from = FROM + if little { mini::TALL + 16.0 } else { 0.0 };
+        let made = self.prefs.own_tiles.get(view.own).filter(|_| self.prefs.has(Part::Tiles));
+        let big = canvas(view.wide);
+        let own_h = OWN_HEAD + OWN.1 + PAD + if made.is_some() { big.1 + 12.0 + CONTROL_H + 12.0 } else { 0.0 };
+        let laid = lay_out(&groups, from, own_h, &fold);
+        let last = |laid: &Laid| (if finding { FROM + view.found.len() as f32 * FOUND_H } else { laid.end } + BELOW - H).max(0.0);
+        let far = last(&laid);
+        // A row that's asked for is brought into sight, where it will be once all has folded.
+        if let Some(name) = view.show.take() {
+            let still = lay_out(&groups, from, own_h, &|r| r.open as u8 as f32);
+            let rows: Vec<&Row> = groups.iter().flat_map(|g| &g.rows).collect();
+            // One that's folded away is under the one it depends on.
+            let at = rows.iter().position(|r| r.name == name).and_then(|i| (0..=i).rev().find(|i| !rows[*i].sub || rows[*i].open));
+            if let Some(i) = at {
+                let (top, tall) = still.rows[i];
+                view.scroll.set_target(shown_at(view.scroll.target, (top, top + tall), last(&still)), MOVE);
+                if let Some(flash) = &mut view.flash {
+                    flash.0 = rows[i].name.clone();
+                }
+            }
+        }
+        if view.scroll.target > far && view.slides.iter().all(|s| !s.0.starts_with("fold") || s.1.is_settled()) {
+            view.scroll.set_target(far, MOVE); // less of it than there was
+        }
+        view.far = far;
         let down = view.scroll.value;
-        let mut spots: Vec<(D2D_RECT_F, Spot)> = Vec::new();
-        let (left, right) = (SIDEBAR + PAD, W - PAD);
+        let mut spots: Vec<(D2D_RECT_F, Spot, bool)> = Vec::new();
+        let mut large = view.canvas;
+        // The list that's open: where its button is, the choices, and the chosen one.
+        let mut list: Option<(D2D_RECT_F, &[&'static str], usize, fn(usize) -> Action)> = None;
+        let held = view.moved.map(|m| m.0 + 1);
+        let hot = |spot: &Spot| view.hover.as_ref() == Some(spot);
         let r = view.pour.unfold(rect(ox, oy, ox + y(W), oy + y(H)));
         let body = Body { r, top: y(RADIUS), bottom: y(RADIUS), up: None };
-        // The frame around the tabs stays while they change.
+        // The frame around the pages stays while they change.
         let frame = view.pour.frame();
         self.on_sheet(&view.sheet, |t, brush| self.draw_body(t, brush, &body, || {
             t.SetTransform(&Matrix3x2::translation(ox, oy));
             self.arriving(t, (frame, 0.0), || {
-            // The sidebar.
-            self.ink(0xFFFFFF, 1.0);
-            self.gfx.text(t, "Settings", &fonts.title, rect(y(PAD + 8.0), y(PAD), y(SIDEBAR), y(PAD + 28.0)), brush);
-            let tab_top = |i: f32| TOP + i * (TAB_H + TAB_GAP);
-            let lit = tab_top(view.tab_at.value / 100.0);
-            self.ink(0xFFFFFF, 0.14);
-            self.round_box(t, brush, rect(y(PAD - 4.0), y(lit), y(SIDEBAR - 6.0), y(lit + TAB_H)), 11.0);
-            for (i, (tab, name, icon)) in tabs.iter().enumerate() {
-                let r = rect(y(PAD - 4.0), y(tab_top(i as f32)), y(SIDEBAR - 6.0), y(tab_top(i as f32) + TAB_H));
-                let on = *tab == view.tab || view.hover == Some(Spot::Tab(*tab));
-                self.ink(0xFFFFFF, if on { 1.0 } else { 0.6 });
-                self.gfx.icon(t, *icon, y(PAD + 14.0), (r.top + r.bottom) / 2.0, y(14.0), brush);
-                self.gfx.text(t, name, &fonts.pill, rect(y(PAD + 32.0), r.top, r.right, r.bottom), brush);
-                spots.push((r, Spot::Tab(*tab)));
-            }
-            self.ink(0xFFFFFF, 0.1);
-            t.FillRectangle(&rect(y(SIDEBAR), y(PAD), y(SIDEBAR) + s, y(H - PAD)), brush);
-
-            // The tab, and the button that closes it all.
-            self.ink(0xFFFFFF, 1.0);
-            self.gfx.text(t, tabs[at_tab].1, &fonts.title, rect(y(left), y(PAD), y(right - 40.0), y(PAD + 28.0)), brush);
-            let close = rect(y(right - 28.0), y(PAD), y(right), y(PAD + 28.0));
-            let hot = view.hover == Some(Spot::Close);
-            self.ink(if hot { DAY_RED } else { 0xFFFFFF }, if hot { 0.95 } else { 0.1 });
-            self.round_box(t, brush, close, 14.0);
-            self.ink(0xFFFFFF, 0.95);
-            self.gfx.icon(t, Icon::Close, (close.left + close.right) / 2.0, (close.top + close.bottom) / 2.0, y(10.0), brush);
-            spots.push((close, Spot::Close));
+                self.draw_nav(t, brush, view, &tabs, &tops, &heads, &mut spots);
+                // The page's name, and the button that closes it all.
+                self.ink(0xFFFFFF, 1.0);
+                self.gfx.text(t, if finding { "Search results" } else { tabs[at_tab].1 }, &fonts.heading, rect(y(LEFT), y(14.0), y(RIGHT - 40.0), y(46.0)), brush);
+                let close = rect(y(W - 48.0), y(14.0), y(W - 16.0), y(46.0));
+                let on = hot(&Spot::Close);
+                if on {
+                    self.ink(DAY_RED, 0.95);
+                    self.round_box(t, brush, close, 8.0);
+                }
+                self.ink(0xFFFFFF, if on { 1.0 } else { 0.7 });
+                self.gfx.icon(t, Icon::Close, (close.left + close.right) / 2.0, (close.top + close.bottom) / 2.0, y(13.0), brush);
+                spots.push((close, Spot::Close, false));
             });
 
-            // One row after another comes in from a little lower.
-            let enter = |i: usize| view.pour.row(i).0;
-            let lower = |i: usize| view.pour.row(i).1;
-            let row_box = |top: f32| rect(y(left), y(top), y(right), y(top + ROW));
-            let paper = |top: f32, a: f32| {
-                self.ink(0xFFFFFF, 0.06 * a);
-                self.round_box(t, brush, row_box(top), 12.0);
-            };
-            let words = |name: &str, note: &str, x: f32, top: f32, a: f32| {
-                self.ink(0xFFFFFF, 0.95 * a);
-                self.gfx.text(t, name, &fonts.pill, rect(y(x), y(top + 5.0), y(right - CONTROL_W), y(top + 25.0)), brush);
-                self.ink(0xFFFFFF, 0.45 * a);
-                self.gfx.text(t, note, &fonts.time, rect(y(x), y(top + 23.0), y(right - 60.0), y(top + 41.0)), brush);
-            };
-            // The rows, cut off where the title is and at the end.
-            let ends = (TOP - 4.0, H - 6.0);
+            // The page, cut off below its name and at the end.
+            let ends = (HEAD, H - 2.0);
             let above = spots.len();
             t.PushAxisAlignedClip(&rect(y(SIDEBAR + 2.0), y(ends.0), y(W), y(ends.1)), D2D1_ANTIALIAS_MODE_ALIASED);
             if far > 0.0 {
-                let (all, seen) = (ends.1 - ends.0 - 8.0, (H - TOP) / (H - TOP + far));
+                let (all, seen) = (ends.1 - ends.0 - 24.0, (H - HEAD) / (H - HEAD + far));
                 let from = ends.0 + 4.0 + all * (1.0 - seen) * (down / far).clamp(0.0, 1.0);
                 self.ink(0xFFFFFF, 0.2 * frame);
-                self.round_box(t, brush, rect(y(W - 9.0), y(from), y(W - 6.0), y(from + all * seen)), 1.5);
+                self.round_box(t, brush, rect(y(W - 12.0), y(from), y(W - 9.0), y(from + all * seen)), 1.5);
             }
-            for (i, row) in rows.iter().enumerate() {
-                let a = enter(i);
-                let still = row_top(i) - down;
-                let top = still + lower(i);
-                if still > H || still + ROW < 0.0 {
+            let paper = |top: f32, bottom: f32| {
+                let b = rect(y(LEFT), y(top), y(RIGHT), y(bottom));
+                self.ink(0xFFFFFF, 0.07);
+                self.round_box(t, brush, b, 12.0);
+                // What's under the pointer, cut to the box it's in.
+                t.PushAxisAlignedClip(&b, D2D1_ANTIALIAS_MODE_ALIASED);
+                self.draw_lit(t, brush, &view.glide, 9.0);
+                t.PopAxisAlignedClip();
+            };
+            let line = |top: f32| {
+                self.ink(0xFFFFFF, 0.07);
+                t.FillRectangle(&rect(y(LEFT), y(top), y(RIGHT), y(top) + s.round().max(1.0)), brush);
+            };
+            let flashes = |name: &str, top: f32, bottom: f32| if let Some((_, k)) = view.flash.as_ref().filter(|f| f.0 == name) {
+                self.ink(0xFFFFFF, 0.16 * (k / 0.5).clamp(0.0, 1.0));
+                self.round_box(t, brush, rect(y(LEFT + 4.0), y(top + 4.0), y(RIGHT - 4.0), y(bottom - 4.0)), 9.0);
+            };
+            if finding {
+                self.arriving(t, view.pour.row(0), || {
+                    if view.found.is_empty() {
+                        self.ink(0xFFFFFF, 0.6);
+                        self.gfx.text(t, &format!("No settings match \u{201C}{}\u{201D}.", view.query.text.trim()), &fonts.body, rect(y(LEFT), y(FROM), y(RIGHT), y(FROM + 24.0)), brush);
+                        return;
+                    }
+                    paper(FROM - down, FROM - down + view.found.len() as f32 * FOUND_H);
+                    for (i, found) in view.found.iter().enumerate() {
+                        let top = FROM - down + i as f32 * FOUND_H;
+                        if top > H || top + FOUND_H < HEAD {
+                            continue;
+                        }
+                        if i > 0 {
+                            line(top);
+                        }
+                        self.words(t, brush, (LEFT + PAD, RIGHT - PAD), (top, FOUND_H), &found.name, &found.place, 1.0);
+                        spots.push((rect(y(LEFT), y(top), y(RIGHT), y(top + FOUND_H)), Spot::Go(i), true));
+                    }
+                });
+            }
+            if little {
+                self.arriving(t, view.pour.row(0), || self.draw_mini(t, brush, rect(y(LEFT), y(FROM - down), y(RIGHT), y(FROM - down + mini::TALL)), mini_at));
+            }
+            let mut n = 0;
+            for (g, group) in groups.iter().enumerate() {
+                let (title, top, bottom) = laid.boxes[g];
+                let first = n;
+                n += group.rows.len();
+                if title - down > H || bottom - down < HEAD {
                     continue;
                 }
-                paper(top, a);
-                if i == 0 || row_top(i - 1) - down + ROW < 0.0 {
-                    self.draw_lit(t, brush, &view.glide, 12.0);
-                }
-                words(&row.name, &row.note, left + 14.0, top, a);
-                let control = rect(y(right - 12.0 - CONTROL_W), y(top + (ROW - CONTROL_H) / 2.0), y(right - 12.0), y(top + (ROW + CONTROL_H) / 2.0));
-                match &row.control {
-                    Control::Switch(_, action) => {
-                        sheet::switch(t, &self.brush, s, right - 12.0, top + ROW / 2.0, row_at(&row.name) / 100.0, a);
-                        spots.push((row_box(still), Spot::Do(action.clone())));
-                    }
-                    Control::Pills(names, chosen, choose) => {
-                        self.ink(0xFFFFFF, 0.08 * a);
-                        self.round_box(t, brush, control, 9.0);
-                        let wide = (control.right - control.left) / names.len() as f32;
-                        let pill = |k: f32| rect(control.left + k * wide + y(2.0), control.top + y(2.0), control.left + (k + 1.0) * wide - y(2.0), control.bottom - y(2.0));
-                        self.ink(0xFFFFFF, 0.22 * a);
-                        self.round_box(t, brush, pill(row_at(&row.name) / 100.0), 7.0);
-                        for (n, name) in names.iter().enumerate() {
-                            let spot = Spot::Do(choose(n));
-                            let on = n == *chosen || view.hover.as_ref() == Some(&spot);
-                            self.ink(0xFFFFFF, a * if on { 1.0 } else { 0.6 });
-                            self.gfx.text(t, name, &fonts.small_center, pill(n as f32), brush);
-                            if n != *chosen {
-                                spots.push((pill(n as f32), spot));
+                self.arriving(t, view.pour.row(g + little as usize), || {
+                    self.ink(0xFFFFFF, 0.8);
+                    self.gfx.text(t, group.title, &fonts.pill, rect(y(LEFT), y(title - down), y(RIGHT), y(title - down + 18.0)), brush);
+                    paper(top - down, bottom - down);
+                    // The tab being moved is drawn last, over the others.
+                    let mut order: Vec<usize> = (0..group.rows.len()).collect();
+                    order.sort_by_key(|i| held.is_some_and(|h| matches!(group.rows[*i].control, Control::Page(..)) && nth_page(&group.rows, *i) == h));
+                    for i in order {
+                        let (row, (at, tall)) = (&group.rows[i], laid.rows[first + i]);
+                        let top = at - down;
+                        if tall < 1.0 || top > H || top + tall < HEAD {
+                            continue;
+                        }
+                        if i > 0 && !row.sub {
+                            line(top);
+                        }
+                        flashes(&row.name, top, top + tall);
+                        let there = if row.sub { fold(row) } else { 1.0 };
+                        // While it folds it's cut to what there is of it.
+                        let folds = there < 0.999;
+                        if folds {
+                            t.PushAxisAlignedClip(&rect(y(LEFT), y(top), y(RIGHT), y(top + tall)), D2D1_ANTIALIAS_MODE_ALIASED);
+                        }
+                        let can = !row.off && (!row.sub || row.open && there > 0.6);
+                        let before = spots.len();
+                        let a = there * if row.off { 0.4 } else { 1.0 };
+                        let whole = if folds { prefs_rows::tall(row, own_h) } else { tall };
+                        match &row.control {
+                            Control::Page(page, on, options) => {
+                                let shift = view.slides.get(&format!("shift {}", settings::name(*page))).map_or(0.0, |s| s.value);
+                                let index = nth_page(&group.rows, i);
+                                self.draw_page_row(t, brush, view, row, (*page, *on, *options), (index, held == Some(index)), top + shift, slide("on", &row.name), &mut spots, top);
+                            }
+                            Control::Own => large = self.draw_own(t, brush, view, row, made, big, top, a, &mut spots),
+                            _ => {
+                                if let Some(open) = self.draw_row(t, brush, view, row, top, whole, a, &|what| slide("on", what), &mut spots) {
+                                    list = Some(open);
+                                }
                             }
                         }
-                    }
-                    Control::Steps(value, steps) => {
-                        self.ink(0xFFFFFF, 0.08 * a);
-                        self.round_box(t, brush, control, 9.0);
-                        self.ink(0xFFFFFF, 0.95 * a);
-                        self.gfx.text(t, value, &fonts.ring_value, control, brush);
-                        let ends = [rect(control.left, control.top, control.left + y(30.0), control.bottom), rect(control.right - y(30.0), control.top, control.right, control.bottom)];
-                        for ((r, step), icon) in ends.into_iter().zip(steps).zip([Icon::ChevronLeft, Icon::ChevronRight]) {
-                            let spot = step.clone().map(Spot::Do);
-                            if spot.is_some() && view.hover == spot {
-                                self.ink(0xFFFFFF, 0.2 * a);
-                                self.round_box(t, brush, r, 9.0);
-                            }
-                            self.ink(0xFFFFFF, a * if spot.is_some() { 0.95 } else { 0.25 });
-                            self.gfx.icon(t, icon, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, y(12.0), brush);
-                            spots.extend(spot.map(|spot| (r, spot)));
+                        if !can {
+                            spots.truncate(before);
+                        }
+                        if folds {
+                            t.PopAxisAlignedClip();
                         }
                     }
-                    Control::Text(value, hint, action) => {
-                        let spot = Spot::Do(action.clone());
-                        let typed = view.typed.as_ref().filter(|t| t.0 == *action);
-                        self.ink(0xFFFFFF, a * if typed.is_some() || view.hover.as_ref() == Some(&spot) { 0.16 } else { 0.08 });
-                        self.round_box(t, brush, control, 9.0);
-                        if let Some((_, field)) = typed {
-                            self.brush.SetColor(&self.accent_now());
-                            self.brush.SetOpacity(a);
-                            let radius = 9.0 * s;
-                            t.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: control, radiusX: radius, radiusY: radius }, brush, 1.5 * s, None);
-                            self.draw_box(t, brush, rect(control.left + 12.0 * s, control.top, control.right - 12.0 * s, control.bottom), field, hint, Some(true), a);
-                        } else {
-                            self.ink(0xFFFFFF, a * if value.is_empty() { 0.45 } else { 0.95 });
-                            self.gfx.text(t, if value.is_empty() { hint } else { value }, &fonts.ring_value, control, brush);
-                        }
-                        spots.push((control, spot));
-                    }
-                    Control::Slider(what, at, most, says) => {
-                        let (l, r) = (control.left + y(10.0), control.right - y(52.0));
-                        let (mid, on) = ((control.top + control.bottom) / 2.0, view.slid.is_some_and(|s| s.0 == *what) || view.hover == Some(Spot::Slide(*what)));
-                        let x = l + (r - l) * *at as f32 / *most as f32;
-                        self.ink(0xFFFFFF, 0.14 * a);
-                        self.round_box(t, brush, rect(l, mid - y(2.5), r, mid + y(2.5)), 2.5);
-                        self.ink(0xFFFFFF, 0.95 * a);
-                        self.round_box(t, brush, rect(l, mid - y(2.5), x, mid + y(2.5)), 2.5);
-                        let knob = y(if on { 8.5 } else { 7.5 });
-                        t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: mid }, radiusX: knob, radiusY: knob }, brush);
-                        self.gfx.text(t, says, &fonts.time_right, rect(r + y(8.0), mid - y(10.0), control.right, mid + y(10.0)), brush);
-                        spots.push((rect(l - y(9.0), control.top, r + y(9.0), control.bottom), Spot::Slide(*what)));
-                    }
-                    Control::Button(None, _) => {}
-                    Control::Tag(word, colour) => {
-                        self.ink(*colour, 0.95 * a);
-                        self.gfx.text(t, word, &fonts.time_right, rect(control.left, control.top, control.right - y(4.0), control.bottom), brush);
-                    }
-                    Control::Button(Some(label), action) => {
-                        let r = rect(control.right - y(150.0), control.top, control.right, control.bottom);
-                        let spot = Spot::Do(action.clone());
-                        let hot = view.hover.as_ref() == Some(&spot);
-                        let quit = hot && *action == Action::Quit;
-                        self.ink(if quit { DAY_RED } else { 0xFFFFFF }, a * if quit { 0.95 } else if hot { 0.24 } else { 0.12 });
-                        self.round_box(t, brush, r, 14.0);
-                        self.ink(0xFFFFFF, 0.95 * a);
-                        self.gfx.text(t, label, &fonts.ring_value, r, brush);
-                        spots.push((r, spot));
-                    }
-                }
+                });
             }
-
             t.PopAxisAlignedClip();
             // Only what can be seen of them can be clicked.
             let (first, last) = (y(ends.0), y(ends.1));
-            for (r, _) in &mut spots[above..] {
+            for (r, ..) in &mut spots[above..] {
                 (r.top, r.bottom) = (r.top.max(first), r.bottom.min(last));
             }
-            spots.retain(|(r, _)| r.bottom > r.top);
-
-            if view.tab == Tab::Tiles && self.prefs.has(Part::Tiles) {
-                let own = &self.prefs.own_tiles;
-                let top = row_top(rows.len()) + 8.0;
-                self.arriving(t, view.pour.row(2), || {
-                    words("Your own layouts", "Click a part to split it. Drag a line to move it, or right over a part to take that away", left + 2.0, top - 6.0, 1.0);
-                });
-                let parts = |zones: &[tiles::Zone], b: &D2D_RECT_F, space: f32, round: f32, a: &dyn Fn(usize) -> f32| for (i, z) in zones.iter().enumerate() {
-                    self.ink(0xFFFFFF, a(i));
-                    self.round_box(t, brush, tiles::part_box(b, z, y(space)), round);
-                };
-                const SLOT: (f32, f32) = (112.0, 63.0);
-                for i in 0..(own.len() + 1).min(tiles::MOST_OWN) {
-                    let at = top + 48.0 + i as f32 * (SLOT.1 + GAP + 4.0);
-                    let b = rect(y(left), y(at), y(left + SLOT.0), y(at + SLOT.1));
-                    let hot = view.hover == Some(Spot::Own(i));
-                    self.arriving(t, view.pour.row(3 + i), || match own.get(i) {
-                        Some(zones) => parts(zones, &b, 3.0, 5.0, &|_| if i == view.own { 0.5 } else if hot { 0.28 } else { 0.16 }),
-                        None => {
-                            self.ink(0xFFFFFF, if hot { 0.16 } else { 0.07 });
-                            self.round_box(t, brush, b, 9.0);
-                            self.ink(0xFFFFFF, if hot { 1.0 } else { 0.6 });
-                            self.gfx.icon(t, Icon::Plus, (b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0, y(13.0), brush);
-                        }
-                    });
-                    spots.push((b, Spot::Own(i)));
-                }
-                if let Some(zones) = own.get(view.own) {
-                    let room = right - left - SLOT.0 - 16.0;
-                    let (w, h) = if room / view.wide > 270.0 { (270.0 * view.wide, 270.0) } else { (room, room / view.wide) };
-                    let (x, at) = (right - (room + w) / 2.0, top + 48.0);
-                    let b = rect(y(x), y(at), y(x + w), y(at + h));
-                    let held = view.edge.as_ref().map(|e| tiles::Line { at: e.2, ..e.0 });
-                    let lit = held.or(match view.hover { Some(Spot::Edge(l)) => Some(l), _ => None });
-                    self.arriving(t, view.pour.row(4), || {
-                        parts(zones, &b, 6.0, 8.0, &|i| if view.hover == Some(Spot::Part(i)) { 0.22 } else { 0.12 });
-                        if let Some(l) = lit {
-                            let on = |v: u16, from: f32, to: f32| from + (to - from) * v as f32 / 1000.0;
-                            let r = if l.upright { rect(on(l.at, b.left, b.right) - y(1.5), on(l.from, b.top, b.bottom) + y(6.0), on(l.at, b.left, b.right) + y(1.5), on(l.to, b.top, b.bottom) - y(6.0)) } else { rect(on(l.from, b.left, b.right) + y(6.0), on(l.at, b.top, b.bottom) - y(1.5), on(l.to, b.left, b.right) - y(6.0), on(l.at, b.top, b.bottom) + y(1.5)) };
-                            self.ink(0xFFFFFF, 0.95);
-                            self.round_box(t, brush, r, 1.5);
-                        }
-                    });
-                    // Lines first: they're over the parts.
-                    for z in zones {
-                        let mid = |a: u16, b: u16| (a as f32 + b as f32) / 2.0;
-                        for (p, upright) in [((z[2] as f32, mid(z[1], z[3])), true), ((mid(z[0], z[2]), z[3] as f32), false)] {
-                            let Some(l) = tiles::line_at(zones, p, (1.0, 1.0)).filter(|l| l.upright == upright) else { continue };
-                            let c = tiles::part_box(&b, z, 0.0);
-                            let r = if upright { rect(c.right - y(7.0), c.top, c.right + y(7.0), c.bottom) } else { rect(c.left, c.bottom - y(7.0), c.right, c.bottom + y(7.0)) };
-                            spots.push((r, Spot::Edge(l)));
-                        }
-                    }
-                    spots.extend(zones.iter().enumerate().map(|(i, z)| (tiles::part_box(&b, z, 0.0), Spot::Part(i))));
-                    view.canvas = rect(b.left + ox, b.top + oy, b.right + ox, b.bottom + oy);
-                    for (i, (label, spot)) in [("Start again", Spot::Fresh), ("Remove", Spot::Gone)].into_iter().enumerate() {
-                        let end = right - (1 - i) as f32 * 124.0;
-                        let r = rect(y(end - 116.0), y(at + h + 10.0), y(end), y(at + h + 10.0 + CONTROL_H));
-                        let hot = view.hover.as_ref() == Some(&spot);
-                        self.arriving(t, view.pour.row(5), || {
-                            self.ink(0xFFFFFF, if hot { 0.24 } else { 0.12 });
-                            self.round_box(t, brush, r, 14.0);
-                            self.ink(0xFFFFFF, 0.95);
-                            self.gfx.text(t, label, &fonts.ring_value, r, brush);
-                        });
-                        spots.push((r, spot));
-                    }
-                }
-            }
-            if view.tab == Tab::Pages {
-                // The one being moved is drawn last, over the others.
-                let held = view.moved.map(|m| m.0 + 1);
-                let mut drawn: Vec<usize> = (0..order.len()).collect();
-                drawn.sort_by_key(|i| Some(*i) == held);
-                for i in drawn {
-                    let (page, a) = (order[i], enter(i));
-                    let name = settings::name(page);
-                    let top = slide(&format!("at {name}")) + lower(i);
-                    if held == Some(i) {
-                        self.ink(0x2C2C2E, 1.0);
-                        self.round_box(t, brush, rect(y(left - 4.0), y(top - 1.0), y(right + 4.0), y(top + PAGE_ROW + 1.0)), 13.0);
-                    } else {
-                        self.ink(0xFFFFFF, 0.06 * a);
-                        self.round_box(t, brush, rect(y(left), y(top), y(right), y(top + PAGE_ROW)), 12.0);
-                    }
-                    let grip = Spot::Do(Action::TabGrip(i.wrapping_sub(1)));
-                    if i > 0 {
-                        self.ink(0xFFFFFF, a * if held == Some(i) || view.hover.as_ref() == Some(&grip) { 1.0 } else { 0.45 });
-                        self.gfx.icon(t, Icon::Grip, y(left + 18.0), y(top + PAGE_ROW / 2.0), y(15.0), brush);
-                    }
-                    let note = match page {
-                        Page::Home => "Always first",
-                        Page::Music => "Shows while something is playing",
-                        Page::Shelf => "Shows when it holds files",
-                        Page::Claude | Page::Codex | Page::Copilot | Page::Antigravity => "Claude, and what else is on in Settings > AI",
-                        Page::Clipboard => "Shows once you copy something",
-                        Page::Timer => "Counts down on the closed notch too",
-                        Page::Todo => "Tasks, with reminders for those with a time",
-                        Page::Notes => "What's waiting in Windows' notification centre",
-                        Page::Controls => "Volume, brightness, devices",
-                        Page::Network => "Wi-Fi and Bluetooth",
-                        Page::System => "CPU, RAM, GPU and drives",
-                    };
-                    words(if page == Page::Claude { "AI usage" } else { name }, note, left + 38.0, top, a * if self.prefs.hidden.contains(&page) { 0.5 } else { 1.0 });
-                    sheet::switch(t, &self.brush, s, right - 12.0, top + PAGE_ROW / 2.0, slide(name) / 100.0, a * if page == Page::Home { 0.35 } else { 1.0 });
-                    if i > 0 {
-                        spots.push((rect(y(right - 64.0), y(page_top(i)), y(right), y(page_top(i) + PAGE_ROW)), Spot::Do(Action::TabToggle(page))));
-                        spots.push((rect(y(left), y(page_top(i)), y(right - 64.0), y(page_top(i) + PAGE_ROW)), grip));
-                    }
-                }
+            spots.retain(|(r, ..)| r.bottom > r.top);
+            if let Some((from, names, chosen, choose)) = list {
+                let mut items = self.draw_list(t, brush, view, from, names, chosen, choose);
+                items.append(&mut spots); // it's over everything else
+                spots = items;
             }
             t.SetTransform(&Matrix3x2::identity());
         }))?;
         // From the window's corner, not the panel's.
-        for (r, _) in &mut spots {
+        for (r, ..) in &mut spots {
             *r = rect(r.left + ox, r.top + oy, r.right + ox, r.bottom + oy);
         }
         view.spots = spots;
+        view.canvas = large;
         view.sheet.show(Some(view.at), 1.0)
+    }
+
+    /// The box to search in, and the pages' names.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_nav(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, view: &PrefsView, tabs: &[&(Tab, &'static str, Icon, u32, &'static str)], tops: &[f32], heads: &[(&'static str, f32)], spots: &mut Vec<(D2D_RECT_F, Spot, bool)>) {
+        let (s, fonts) = (self.dpi_scale, &self.gfx.fonts);
+        let y = |v: f32| v * s;
+        let (left, right) = (NAV, SIDEBAR - NAV);
+        let find = rect(y(left), y(16.0), y(right), y(48.0));
+        self.ink(0xFFFFFF, if view.finds || view.hover == Some(Spot::Find) { 0.14 } else { 0.09 });
+        self.round_box(t, brush, find, 8.0);
+        self.ink(0xFFFFFF, 0.6);
+        self.gfx.icon(t, Icon::Search, y(left + 17.0), y(32.0), y(13.0), brush);
+        self.draw_box(t, brush, rect(y(left + 32.0), find.top, y(right - 10.0), find.bottom), &view.query, "Search", Some(view.finds), 1.0);
+        spots.push((find, Spot::Find, false));
+        self.ink(0xFFFFFF, 0.55);
+        for (name, top) in heads {
+            self.gfx.text(t, name, &fonts.bubble_text, rect(y(left + 10.0), y(*top), y(right), y(top + 16.0)), brush);
+        }
+        if view.query.blank() {
+            let lit = view.tab_at.value;
+            self.ink(0xFFFFFF, 0.14);
+            self.round_box(t, brush, rect(y(left), y(lit), y(right), y(lit + NAV_H)), 8.0);
+        }
+        for ((tab, name, icon, colour, _), top) in tabs.iter().zip(tops) {
+            let (r, mid) = (rect(y(left), y(*top), y(right), y(top + NAV_H)), y(top + NAV_H / 2.0));
+            let spot = Spot::Tab(*tab);
+            let on = *tab == view.tab && view.query.blank();
+            if !on && view.hover.as_ref() == Some(&spot) {
+                self.ink(0xFFFFFF, 0.07);
+                self.round_box(t, brush, r, 8.0);
+            }
+            let x = y(left + 19.0);
+            self.ink(*colour, 1.0);
+            self.round_box(t, brush, rect(x - y(11.0), mid - y(11.0), x + y(11.0), mid + y(11.0)), 6.0);
+            self.ink(0xFFFFFF, 1.0);
+            self.gfx.icon(t, *icon, x, mid, y(13.0), brush);
+            self.ink(0xFFFFFF, if on { 1.0 } else { 0.82 });
+            self.gfx.text(t, name, &fonts.body, rect(y(left + 40.0), r.top, r.right, r.bottom), brush);
+            spots.push((r, spot, false));
+        }
+        self.ink(0xFFFFFF, 0.1);
+        t.FillRectangle(&rect(y(SIDEBAR), y(16.0), y(SIDEBAR) + s, y(H - 16.0)), brush);
+    }
+
+    /// A name and what's said about it, in the middle of a row.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn words(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, (left, right): (f32, f32), (top, tall): (f32, f32), name: &str, note: &str, a: f32) {
+        let (s, fonts, mid) = (self.dpi_scale, &self.gfx.fonts, top + tall / 2.0);
+        let line = |from: f32, to: f32| rect(left * s, (mid + from) * s, right * s, (mid + to) * s);
+        self.ink(0xFFFFFF, 0.93 * a);
+        self.gfx.rich(t, name, &fonts.body, if note.is_empty() { line(-11.0, 11.0) } else { line(-19.0, 1.0) }, brush);
+        self.ink(0xFFFFFF, 0.55 * a);
+        self.gfx.rich(t, note, &fonts.bubble_text, line(1.0, 18.0), brush);
+    }
+
+    /// Any row but a tab's and your own layouts. The list it has, if that's the one that's open.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    unsafe fn draw_row<'a>(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, view: &PrefsView, row: &'a Row, top: f32, tall: f32, a: f32, on: &dyn Fn(&str) -> f32, spots: &mut Vec<(D2D_RECT_F, Spot, bool)>) -> Option<(D2D_RECT_F, &'a [&'static str], usize, fn(usize) -> Action)> {
+        let (s, fonts) = (self.dpi_scale, &self.gfx.fonts);
+        let y = |v: f32| v * s;
+        let hot = |spot: &Spot| view.hover.as_ref() == Some(spot);
+        let (left, right, mid) = (LEFT + PAD + if row.sub { IN } else { 0.0 }, RIGHT - PAD, top + tall / 2.0);
+        let wide = self.control_wide(row);
+        let control = rect(y(right - wide), y(mid - CONTROL_H / 2.0), y(right), y(mid + CONTROL_H / 2.0));
+        if !matches!(row.control, Control::Checks(_) | Control::Looks(_) | Control::News) {
+            self.words(t, brush, (left, right - wide - if wide > 0.0 { PAD } else { 0.0 }), (top, tall), &row.name, &row.note, a);
+        }
+        match row.side {
+            Side::Nothing => {}
+            Side::Keys(keys) => {
+                self.ink(0xFFFFFF, 0.7 * a);
+                self.gfx.text(t, keys, &fonts.value, rect(control.left - y(8.0), control.top, y(right - 40.0 - PAD), control.bottom), brush);
+            }
+            Side::Lamps => for (x, colour, name) in [(0.0, CAMERA_GREEN, "Camera"), (66.0, MIC_ORANGE, "Microphone")] {
+                let x = control.left + y(x);
+                self.ink(colour, a);
+                t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x + y(4.0), Y: y(mid) }, radiusX: y(3.5), radiusY: y(3.5) }, brush);
+                self.ink(0xFFFFFF, 0.7 * a);
+                self.gfx.text(t, name, &fonts.bubble_text, rect(x + y(13.0), control.top, x + y(100.0), control.bottom), brush);
+            },
+        }
+        match &row.control {
+            Control::Switch(_, action) => {
+                sheet::switch(t, &self.brush, s, right, mid, on(&row.name), a);
+                spots.push((rect(y(LEFT), y(top), y(RIGHT), y(top + tall)), Spot::Do(action.clone()), true));
+            }
+            Control::Pills(names, chosen, choose) => {
+                self.ink(0xFFFFFF, 0.1 * a);
+                self.round_box(t, brush, control, 8.0);
+                let one = (control.right - control.left - y(4.0)) / names.len() as f32;
+                let pill = |k: f32| rect(control.left + y(2.0) + k * one, control.top + y(2.0), control.left + y(2.0) + (k + 1.0) * one, control.bottom - y(2.0));
+                self.ink(0xFFFFFF, 0.24 * a);
+                self.round_box(t, brush, pill(on(&row.name)), 6.0);
+                for (n, name) in names.iter().enumerate() {
+                    let spot = Spot::Do(choose(n));
+                    self.ink(0xFFFFFF, a * if n == *chosen || hot(&spot) { 1.0 } else { 0.68 });
+                    self.gfx.text(t, name, &fonts.choice, pill(n as f32), brush);
+                    if n != *chosen {
+                        spots.push((pill(n as f32), spot, false));
+                    }
+                }
+            }
+            Control::Menu(names, chosen, choose) => {
+                let spot = Spot::List(row.name.clone());
+                let open = view.list.as_ref() == Some(&row.name);
+                self.ink(0xFFFFFF, a * if open || hot(&spot) { 0.18 } else { 0.1 });
+                self.round_box(t, brush, control, 8.0);
+                self.ink(0xFFFFFF, 0.93 * a);
+                self.gfx.text(t, names.get(*chosen).copied().unwrap_or_default(), &fonts.artist, rect(control.left + y(12.0), control.top, control.right - y(24.0), control.bottom), brush);
+                self.ink(0xFFFFFF, 0.6 * a);
+                self.gfx.icon(t, Icon::ChevronDown, control.right - y(16.0), y(mid), y(11.0), brush);
+                spots.push((control, spot, false));
+                return open.then_some((control, names, *chosen, *choose));
+            }
+            Control::Steps(value, steps) => {
+                self.ink(0xFFFFFF, 0.1 * a);
+                self.round_box(t, brush, control, 8.0);
+                self.ink(0xFFFFFF, 0.93 * a);
+                self.gfx.text(t, value, &fonts.choice, control, brush);
+                let ends = [rect(control.left, control.top, control.left + y(30.0), control.bottom), rect(control.right - y(30.0), control.top, control.right, control.bottom)];
+                for ((r, step), icon) in ends.into_iter().zip(steps).zip([Icon::ChevronLeft, Icon::ChevronRight]) {
+                    let spot = step.clone().map(Spot::Do);
+                    if spot.as_ref().is_some_and(hot) {
+                        self.ink(0xFFFFFF, 0.16 * a);
+                        self.round_box(t, brush, r, 8.0);
+                    }
+                    self.ink(0xFFFFFF, a * if spot.is_some() { 0.9 } else { 0.25 });
+                    self.gfx.icon(t, icon, (r.left + r.right) / 2.0, y(mid), y(11.0), brush);
+                    spots.extend(spot.map(|spot| (r, spot, false)));
+                }
+            }
+            Control::Text(value, hint, action) => {
+                let spot = Spot::Do(action.clone());
+                let typed = view.typed.as_ref().filter(|t| t.0 == *action);
+                self.ink(0xFFFFFF, a * if typed.is_some() || hot(&spot) { 0.18 } else { 0.1 });
+                self.round_box(t, brush, control, 8.0);
+                let mut shown = field::Field::default();
+                shown.text.push_str(value);
+                let inner = rect(control.left + y(10.0), control.top, control.right - y(10.0), control.bottom);
+                self.draw_box(t, brush, inner, typed.map_or(&shown, |t| &t.1), hint, Some(typed.is_some()), a);
+                spots.push((control, spot, false));
+            }
+            Control::Slider(what, at, most, says) => {
+                let (l, r) = (control.left + y(10.0), control.right - y(60.0));
+                let on = view.slid.is_some_and(|s| s.0 == *what) || hot(&Spot::Slide(*what));
+                let x = l + (r - l) * *at as f32 / (*most).max(1) as f32;
+                self.ink(0xFFFFFF, 0.18 * a);
+                self.round_box(t, brush, rect(l, y(mid - 2.0), r, y(mid + 2.0)), 2.0);
+                self.ink(0xFFFFFF, 0.93 * a);
+                self.round_box(t, brush, rect(l, y(mid - 2.0), x, y(mid + 2.0)), 2.0);
+                let knob = y(if on { 8.0 } else { 7.0 });
+                t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: y(mid) }, radiusX: knob, radiusY: knob }, brush);
+                self.ink(0xFFFFFF, 0.75 * a);
+                self.gfx.text(t, says, &fonts.value, rect(r + y(8.0), control.top, control.right, control.bottom), brush);
+                spots.push((rect(l - y(9.0), control.top, r + y(9.0), control.bottom), Spot::Slide(*what), false));
+            }
+            Control::Button(None, _) => {}
+            Control::Button(Some(word), action) => {
+                let spot = Spot::Do(action.clone());
+                let red = hot(&spot) && *action == Action::Quit;
+                self.ink(if red { DAY_RED } else { 0xFFFFFF }, a * if red { 0.95 } else if hot(&spot) { 0.2 } else { 0.12 });
+                self.round_box(t, brush, control, 8.0);
+                self.ink(0xFFFFFF, 0.95 * a);
+                self.gfx.text(t, word, &fonts.choice, control, brush);
+                spots.push((control, spot, false));
+            }
+            Control::Checks(all) => {
+                let (one, mut at) = ((right - left + 8.0) / COLUMNS as f32, top + 8.0);
+                for (i, (title, items)) in all.iter().enumerate() {
+                    at += if i > 0 { 8.0 } else { 0.0 };
+                    if !title.is_empty() {
+                        self.ink(0xFFFFFF, 0.55 * a);
+                        self.gfx.text(t, title, &fonts.bubble_text, rect(y(left), y(at + 2.0), y(right), y(at + 18.0)), brush);
+                        at += CHECKS_HEAD;
+                    }
+                    for (n, (name, _, action)) in items.iter().enumerate() {
+                        let (x, top) = (left - 8.0 + (n % COLUMNS) as f32 * one, at + (n / COLUMNS) as f32 * CHECK_H);
+                        let (cell, spot) = (rect(y(x), y(top), y(x + one - 4.0), y(top + CHECK_H)), Spot::Do(action.clone()));
+                        if hot(&spot) {
+                            self.ink(0xFFFFFF, 0.08 * a);
+                            self.round_box(t, brush, cell, 7.0);
+                        }
+                        let (k, mid) = (on(name).clamp(0.0, 1.0), top + CHECK_H / 2.0);
+                        let b = rect(y(x + 8.0), y(mid - 8.0), y(x + 24.0), y(mid + 8.0));
+                        self.ink(0xFFFFFF, 0.45 * (1.0 - k) * a);
+                        t.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(b.left + y(0.75), b.top + y(0.75), b.right - y(0.75), b.bottom - y(0.75)), radiusX: y(3.5), radiusY: y(3.5) }, brush, y(1.5), None);
+                        self.ink(0xFFFFFF, k * a);
+                        self.round_box(t, brush, b, 4.0);
+                        self.ink(0x000000, k * a);
+                        self.gfx.icon(t, Icon::Check, (b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0, y(11.0), brush);
+                        self.ink(0xFFFFFF, 0.93 * a);
+                        self.gfx.text(t, name, &fonts.body, rect(y(x + 34.0), cell.top, cell.right, cell.bottom), brush);
+                        spots.push((cell, spot, false));
+                    }
+                    at += items.len().div_ceil(COLUMNS) as f32 * CHECK_H;
+                }
+            }
+            Control::Looks(chosen) => {
+                let one = (right - left - 36.0) / 4.0;
+                for (i, name) in start::LOOKS.iter().enumerate() {
+                    let (x, spot, on) = (left + i as f32 * (one + 12.0), Spot::Do(Action::StartLook(i)), i == *chosen);
+                    let b = rect(y(x), y(top + 16.0), y(x + one), y(top + 88.0));
+                    self.ink(0xFFFFFF, a * if hot(&spot) { 0.12 } else { 0.07 });
+                    self.round_box(t, brush, b, 8.0);
+                    self.ink(0xFFFFFF, a * if on { 0.6 } else { 0.36 });
+                    for [l, top, w, h] in PICTURES[i] {
+                        let at = |k: f32| b.left + (b.right - b.left) * k / 100.0;
+                        self.round_box(t, brush, rect(at(*l), b.top + y(*top), at(l + w), b.top + y(top + h)), 2.0);
+                    }
+                    if on {
+                        self.ink(0xFFFFFF, a);
+                        t.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(b.left - y(3.0), b.top - y(3.0), b.right + y(3.0), b.bottom + y(3.0)), radiusX: y(11.0), radiusY: y(11.0) }, brush, y(2.0), None);
+                    }
+                    self.ink(0xFFFFFF, a * if on { 1.0 } else { 0.7 });
+                    self.gfx.text(t, name, &fonts.choice, rect(b.left, y(top + 95.0), b.right, y(top + 113.0)), brush);
+                    spots.push((rect(b.left, b.top, b.right, y(top + 116.0)), spot, false));
+                }
+            }
+            Control::News => {
+                let all = news::NEW.iter().map(|n| ("New", CAMERA_GREEN, n)).chain(news::FIXED.iter().map(|n| ("Fixed", WIFI_BLUE, n)));
+                for (i, (tag, colour, text)) in all.enumerate() {
+                    let at = top + 8.0 + i as f32 * NEWS_H;
+                    self.ink(colour, 0.95 * a);
+                    self.gfx.text(t, tag, &fonts.pill, rect(y(left), y(at), y(left + NEWS_TAG), y(at + NEWS_H)), brush);
+                    self.ink(0xFFFFFF, 0.85 * a);
+                    self.gfx.text(t, text, &fonts.artist, rect(y(left + NEWS_TAG), y(at), y(right), y(at + NEWS_H)), brush);
+                }
+            }
+            Control::Own | Control::Page(..) => {}
+        }
+        None
+    }
+
+    /// A tab of the notch, `top` as it's drawn and `rests` where it will be: all of it is its switch, unless it's dragged.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_page_row(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, view: &PrefsView, row: &Row, (page, on, options): (Page, bool, bool), (index, held): (usize, bool), top: f32, k: f32, spots: &mut Vec<(D2D_RECT_F, Spot, bool)>, rests: f32) {
+        let s = self.dpi_scale;
+        let y = |v: f32| v * s;
+        if held {
+            // Over the others, so nothing may show through.
+            let b = rect(y(LEFT + 3.0), y(top + 1.0), y(RIGHT - 3.0), y(top + PAGE_H - 1.0));
+            self.ink(0x000000, 1.0);
+            self.round_box(t, brush, b, 10.0);
+            self.ink(0xFFFFFF, 0.18);
+            self.round_box(t, brush, b, 10.0);
+        }
+        let (mid, home) = (top + PAGE_H / 2.0, page == Page::Home);
+        let grip = Spot::Do(Action::TabGrip(index.wrapping_sub(1)));
+        if !home {
+            self.ink(0xFFFFFF, if held || view.hover.as_ref() == Some(&grip) { 0.9 } else { 0.35 });
+            self.gfx.icon(t, Icon::Grip, y(LEFT + 15.0), y(mid), y(14.0), brush);
+        }
+        let wide = self.control_wide(row);
+        self.words(t, brush, (LEFT + PAD + IN, RIGHT - PAD - wide - PAD), (top, PAGE_H), &row.name, &row.note, if on { 1.0 } else { 0.5 });
+        if options {
+            let spot = Spot::More(page);
+            let b = rect(y(RIGHT - PAD - 40.0 - 14.0 - 78.0), y(mid - 14.0), y(RIGHT - PAD - 40.0 - 14.0), y(mid + 14.0));
+            let hot = view.hover.as_ref() == Some(&spot);
+            if hot {
+                self.ink(0xFFFFFF, 0.12);
+                self.round_box(t, brush, b, 7.0);
+            }
+            self.ink(0xFFFFFF, if hot { 1.0 } else { 0.7 });
+            self.gfx.text(t, "Options", &self.gfx.fonts.artist, rect(b.left + y(8.0), b.top, b.right, b.bottom), brush);
+            self.gfx.icon(t, if view.more == Some(page) { Icon::ChevronDown } else { Icon::ChevronRight }, b.right - y(13.0), y(mid), y(10.0), brush);
+            spots.push((rect(b.left, y(rests + 8.0), b.right, y(rests + PAGE_H - 8.0)), spot, false));
+        }
+        if !home {
+            sheet::switch(t, &self.brush, s, RIGHT - PAD, mid, k, 1.0);
+            spots.push((rect(y(RIGHT - 64.0), y(rests), y(RIGHT), y(rests + PAGE_H)), Spot::Do(Action::TabToggle(page)), false));
+            spots.push((rect(y(LEFT), y(rests), y(RIGHT - 64.0), y(rests + PAGE_H)), grip, false));
+        }
+    }
+
+    /// The window layouts of your own, and the one that's being made. Where that is in the window, px.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_own(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, view: &PrefsView, row: &Row, made: Option<&Vec<tiles::Zone>>, big: (f32, f32), top: f32, a: f32, spots: &mut Vec<(D2D_RECT_F, Spot, bool)>) -> D2D_RECT_F {
+        let (s, own) = (self.dpi_scale, &self.prefs.own_tiles);
+        let y = |v: f32| v * s;
+        let left = LEFT + PAD;
+        self.ink(0xFFFFFF, 0.55 * a);
+        self.gfx.text(t, &row.note, &self.gfx.fonts.bubble_text, rect(y(left), y(top + 10.0), y(RIGHT - PAD), y(top + 27.0)), brush);
+        let parts = |zones: &[tiles::Zone], b: &D2D_RECT_F, space: f32, round: f32, shade: &dyn Fn(usize) -> f32| for (i, z) in zones.iter().enumerate() {
+            self.ink(0xFFFFFF, shade(i) * a);
+            self.round_box(t, brush, tiles::part_box(b, z, y(space)), round);
+        };
+        for i in 0..(own.len() + 1).min(tiles::MOST_OWN) {
+            let x = left + i as f32 * (OWN.0 + 12.0);
+            let b = rect(y(x), y(top + OWN_HEAD), y(x + OWN.0), y(top + OWN_HEAD + OWN.1));
+            let hot = view.hover == Some(Spot::Own(i));
+            match own.get(i) {
+                Some(zones) => parts(zones, &b, 3.0, 5.0, &|_| if i == view.own { 0.5 } else if hot { 0.28 } else { 0.18 }),
+                None => {
+                    self.ink(0xFFFFFF, a * if hot { 0.14 } else { 0.07 });
+                    self.round_box(t, brush, b, 8.0);
+                    self.ink(0xFFFFFF, a * if hot { 1.0 } else { 0.6 });
+                    self.gfx.icon(t, Icon::Plus, (b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0, y(13.0), brush);
+                }
+            }
+            spots.push((b, Spot::Own(i), false));
+        }
+        let Some(zones) = made else { return view.canvas };
+        let at = top + OWN_HEAD + OWN.1 + PAD;
+        let b = rect(y(left), y(at), y(left + big.0), y(at + big.1));
+        let held = view.edge.as_ref().map(|e| tiles::Line { at: e.2, ..e.0 });
+        let lit = held.or(match view.hover { Some(Spot::Edge(l)) => Some(l), _ => None });
+        parts(zones, &b, 6.0, 8.0, &|i| if view.hover == Some(Spot::Part(i)) { 0.22 } else { 0.12 });
+        if let Some(l) = lit {
+            let on = |v: u16, from: f32, to: f32| from + (to - from) * v as f32 / 1000.0;
+            let r = if l.upright { rect(on(l.at, b.left, b.right) - y(1.5), on(l.from, b.top, b.bottom) + y(6.0), on(l.at, b.left, b.right) + y(1.5), on(l.to, b.top, b.bottom) - y(6.0)) } else { rect(on(l.from, b.left, b.right) + y(6.0), on(l.at, b.top, b.bottom) - y(1.5), on(l.to, b.left, b.right) - y(6.0), on(l.at, b.top, b.bottom) + y(1.5)) };
+            self.ink(0xFFFFFF, 0.95);
+            self.round_box(t, brush, r, 1.5);
+        }
+        // Lines first: they're over the parts.
+        for z in zones {
+            let mid = |a: u16, b: u16| (a as f32 + b as f32) / 2.0;
+            for (p, upright) in [((z[2] as f32, mid(z[1], z[3])), true), ((mid(z[0], z[2]), z[3] as f32), false)] {
+                let Some(l) = tiles::line_at(zones, p, (1.0, 1.0)).filter(|l| l.upright == upright) else { continue };
+                let c = tiles::part_box(&b, z, 0.0);
+                let r = if upright { rect(c.right - y(7.0), c.top, c.right + y(7.0), c.bottom) } else { rect(c.left, c.bottom - y(7.0), c.right, c.bottom + y(7.0)) };
+                spots.push((r, Spot::Edge(l), false));
+            }
+        }
+        spots.extend(zones.iter().enumerate().map(|(i, z)| (tiles::part_box(&b, z, 0.0), Spot::Part(i), false)));
+        for (i, (word, spot)) in [("Reset", Spot::Fresh), ("Remove", Spot::Gone)].into_iter().enumerate() {
+            let (x, top) = (left + i as f32 * 92.0, at + big.1 + 12.0);
+            let r = rect(y(x), y(top), y(x + 84.0), y(top + CONTROL_H));
+            self.ink(0xFFFFFF, a * if view.hover.as_ref() == Some(&spot) { 0.2 } else { 0.12 });
+            self.round_box(t, brush, r, 8.0);
+            self.ink(0xFFFFFF, 0.95 * a);
+            self.gfx.text(t, word, &self.gfx.fonts.choice, r, brush);
+            spots.push((r, spot, false));
+        }
+        rect(b.left + MARGIN * s, b.top + MARGIN * s, b.right + MARGIN * s, b.bottom + MARGIN * s)
+    }
+
+    /// The choices of the list that's open, below its button or above it: what can be clicked there.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_list(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, view: &PrefsView, from: D2D_RECT_F, names: &[&'static str], chosen: usize, choose: fn(usize) -> Action) -> Vec<(D2D_RECT_F, Spot, bool)> {
+        const ITEM: f32 = 28.0;
+        let (s, fonts) = (self.dpi_scale, &self.gfx.fonts);
+        let y = |v: f32| v * s;
+        let wide = names.iter().map(|n| self.gfx.measure(n, &fonts.artist)).fold(0.0, f32::max) + y(56.0);
+        let (wide, tall) = (wide.max(from.right - from.left), y(names.len() as f32 * ITEM + 8.0));
+        let below = from.bottom + y(4.0) + tall <= y(H - 8.0);
+        let top = if below { from.bottom + y(4.0) } else { from.top - y(4.0) - tall };
+        let b = rect(from.right - wide, top, from.right, top + tall);
+        let k = view.slides.get("list").map_or(1.0, |v| (v.value / 100.0).clamp(0.0, 1.0));
+        let mut items = Vec::new();
+        self.arriving(t, (k, (1.0 - k) * if below { -6.0 } else { 6.0 }), || {
+            // Solid: what's under it isn't to be read through it.
+            self.ink(0x000000, 1.0);
+            self.round_box(t, brush, b, 10.0);
+            self.ink(0xFFFFFF, 0.17);
+            self.round_box(t, brush, b, 10.0);
+            for (i, name) in names.iter().enumerate() {
+                let r = rect(b.left + y(4.0), b.top + y(4.0 + i as f32 * ITEM), b.right - y(4.0), b.top + y(4.0 + (i + 1) as f32 * ITEM));
+                let spot = Spot::Choose(choose(i));
+                if view.hover.as_ref() == Some(&spot) {
+                    self.ink(0xFFFFFF, 0.16);
+                    self.round_box(t, brush, r, 7.0);
+                }
+                self.ink(0xFFFFFF, 0.95);
+                self.gfx.text(t, name, &fonts.artist, rect(r.left + y(10.0), r.top, r.right, r.bottom), brush);
+                if i == chosen {
+                    self.gfx.icon(t, Icon::Check, r.right - y(15.0), (r.top + r.bottom) / 2.0, y(12.0), brush);
+                }
+                items.push((r, spot, false));
+            }
+        });
+        items
     }
 
     unsafe fn prefs_move(&mut self, at: Option<(f32, f32)>) {
@@ -817,30 +956,48 @@ impl App {
             return self.slider_to(what, slid_to(x, ends, most_of(what)));
         }
         if let (Some((from, grab)), Some((_, py))) = (view.moved, at) {
-            let count = self.prefs.order.len();
-            let top = (py / s - MARGIN - grab).clamp(page_top(1) - 6.0, page_top(count) + 6.0);
-            if (top - page_top(from + 1)).abs() > 4.0 {
-                view.pressed = None; // dragged, so it's no click
-            }
-            let to = place_of(top, count);
-            if let Some(page) = self.prefs.order.get(from) {
-                view.slides.insert(format!("at {}", settings::name(*page)), Spring::new(top));
-            }
-            if to != from {
-                self.prefs.reorder(from, to);
-                view.moved = Some((to, grab));
-            }
-            return self.prefs_changed();
+            return self.drag_page(from, grab, py);
         }
-        let found = at.and_then(|(x, y)| view.spots.iter().find(|(r, _)| contains(r, x, y)).cloned());
+        let open = view.list.is_some();
+        // While a list is open nothing under it is there.
+        let found = at.and_then(|(x, y)| view.spots.iter().find(|(r, spot, _)| contains(r, x, y) && (!open || matches!(spot, Spot::Choose(_)))).cloned());
         let to = found.as_ref().map(|f| f.1.clone());
         if to == view.hover {
             return;
         }
-        // The highlight goes behind whole rows with a switch.
-        let row = found.filter(|(r, s)| matches!(s, Spot::Do(_)) && r.right - r.left > (W - SIDEBAR - 2.0 * PAD - 2.0) * self.dpi_scale).map(|f| f.0);
-        view.glide.to(row.map(|r| rect(r.left - MARGIN * s, r.top - MARGIN * s, r.right - MARGIN * s, r.bottom - MARGIN * s)));
+        // A whole row is lit up, a little in from its box.
+        let (row, by) = (found.filter(|f| f.2).map(|f| f.0), 4.0 * s);
+        view.glide.to(row.map(|r| rect(r.left - MARGIN * s + by, r.top - MARGIN * s + by, r.right - MARGIN * s - by, r.bottom - MARGIN * s - by)));
         view.hover = to;
+        self.prefs_changed();
+    }
+
+    /// A tab of the notch is dragged by `grab` px into its row; the pointer is at `py` in the window.
+    unsafe fn drag_page(&mut self, from: usize, grab: f32, py: f32) {
+        let (s, count) = (self.dpi_scale, self.prefs.order.len());
+        let Some(view) = &mut self.prefs_view else { return };
+        let top = (py / s - MARGIN - grab).clamp(page_top(1) - 6.0, page_top(count) + 6.0);
+        if (top - page_top(from + 1)).abs() > 4.0 {
+            view.pressed = None; // dragged, so it's no click
+        }
+        let to = place_of(top, count);
+        let shift = |page: Page| format!("shift {}", settings::name(page));
+        if to != from {
+            // Those it goes past make room from where they are.
+            for i in from.min(to)..=from.max(to) {
+                if let Some(page) = self.prefs.order.get(i).copied().filter(|_| i != from) {
+                    let was = view.slides.get(&shift(page)).map_or(0.0, |v| v.value);
+                    let mut spring = Spring::new(was + if to > from { PAGE_H } else { -PAGE_H });
+                    spring.set_target(0.0, MOVE);
+                    view.slides.insert(shift(page), spring);
+                }
+            }
+            self.prefs.reorder(from, to);
+            view.moved = Some((to, grab));
+        }
+        if let Some(page) = self.prefs.order.get(to) {
+            view.slides.insert(shift(*page), Spring::new(top - page_top(to + 1)));
+        }
         self.prefs_changed();
     }
 
@@ -848,16 +1005,28 @@ impl App {
         self.prefs_move(Some((x, y)));
         let s = self.dpi_scale;
         let Some(view) = &mut self.prefs_view else { return };
+        if view.list.is_some() && !matches!(view.hover, Some(Spot::Choose(_))) {
+            // Beside a list that's open: that only closes it.
+            (view.list, view.pressed) = (None, None);
+            self.prefs_move(Some((x, y)));
+            return self.prefs_changed();
+        }
         view.pressed = view.hover.clone();
+        view.finds = view.hover == Some(Spot::Find) || view.finds && !view.query.blank();
         view.glide.press(true);
         match view.hover {
             Some(Spot::Do(Action::TabGrip(i))) => {
-                view.moved = Some((i, y / s - MARGIN - page_top(i + 1)));
+                // The others are all as tall as each other then.
+                if view.more.take().is_some() {
+                    view.slides.retain(|k, _| !k.starts_with("fold"));
+                }
+                view.scroll = Spring::new(0.0);
+                view.moved = Some((i, (y / s - MARGIN - page_top(i + 1)).clamp(0.0, PAGE_H)));
                 SetCapture(view.sheet.hwnd);
             }
             Some(Spot::Slide(what)) => {
                 let of = 9.0 * s;
-                view.slid = view.spots.iter().find(|p| p.1 == Spot::Slide(what)).map(|(r, _)| (what, (r.left + of, r.right - of)));
+                view.slid = view.spots.iter().find(|p| p.1 == Spot::Slide(what)).map(|(r, ..)| (what, (r.left + of, r.right - of)));
                 SetCapture(view.sheet.hwnd);
                 self.prefs_move(Some((x, y)));
             }
@@ -883,7 +1052,7 @@ impl App {
         view.glide.press(false);
         if view.held.take().is_some() {
             let _ = ReleaseCapture();
-            return;
+            return self.prefs_changed(); // the box to search in may have lost the keyboard
         }
         if let Some((line, _, at)) = view.edge.take() {
             let _ = ReleaseCapture();
@@ -895,6 +1064,11 @@ impl App {
             return self.prefs_changed();
         }
         let clicked_row = view.moved.filter(|_| view.pressed.take().is_some()).and_then(|m| self.prefs.order.get(m.0).copied());
+        if let Some(page) = view.moved.and_then(|m| self.prefs.order.get(m.0)) {
+            if let Some(shift) = view.slides.get_mut(&format!("shift {}", settings::name(*page))) {
+                shift.set_target(0.0, MOVE);
+            }
+        }
         if view.moved.take().is_some() | view.slid.take().is_some() {
             let _ = ReleaseCapture();
             if let Some(page) = clicked_row {
@@ -906,17 +1080,35 @@ impl App {
         self.prefs_move(Some((x, y)));
         let Some(view) = self.prefs_view.as_mut().filter(|v| !v.pour.closing()) else { return };
         match clicked(view.pressed.take(), &view.hover) {
-            Some(Spot::Tab(tab)) if tab != view.tab => {
-                view.tab = tab;
-                view.scroll = Spring::new(0.0);
-                view.pour.again();
-                view.glide.to(None);
+            Some(Spot::Tab(tab)) => {
+                if tab != view.tab || !view.query.blank() {
+                    turn_to(view, tab);
+                }
             }
             Some(Spot::Close) => return self.close_prefs(true),
-            Some(Spot::Do(action @ (Action::DelayBox | Action::CityBox))) => {
-                view.typed.get_or_insert_with(|| (action, Default::default()));
+            Some(Spot::Do(Action::CityBox)) => {
+                let empty = field::Field::default;
+                view.typed.get_or_insert_with(|| (Action::CityBox, empty()));
+                view.finds = false;
             }
             Some(Spot::Do(action)) => self.act(action, x),
+            Some(Spot::List(row)) => {
+                view.list = Some(row);
+                let mut comes = Spring::new(0.0);
+                comes.set_target(100.0, spring::APPEAR);
+                view.slides.insert("list".into(), comes);
+                view.glide.to(None);
+            }
+            Some(Spot::Choose(action)) => {
+                (view.list, view.hover) = (None, None);
+                self.act(action, x);
+            }
+            Some(Spot::More(page)) => view.more = if view.more == Some(page) { None } else { Some(page) },
+            Some(Spot::Go(i)) => {
+                if let Some((tab, row)) = view.found.get(i).map(|f| (f.tab, f.row.clone())) {
+                    return self.prefs_go(tab, row);
+                }
+            }
             Some(spot @ (Spot::Own(_) | Spot::Part(_) | Spot::Fresh | Spot::Gone)) => {
                 let (own, wide) = (&mut self.prefs.own_tiles, view.wide);
                 match spot {
@@ -925,6 +1117,7 @@ impl App {
                             own.push(vec![tiles::ALL]);
                         }
                         view.own = i;
+                        view.show = Some("Custom layouts".into());
                     }
                     Spot::Part(i) => own[view.own] = tiles::split(&own[view.own], i, wide),
                     Spot::Fresh => own[view.own] = vec![tiles::ALL],
@@ -946,8 +1139,8 @@ impl App {
         let (h, len) = (self.prefs.dock_h, self.prefs.dock_len);
         match what {
             Slide::Clear => return self.set_clear(to),
-            Slide::TileGap => {
-                self.prefs.tile_gap = to;
+            Slide::Delay => {
+                self.prefs.hover_ms = settings::HOVER_MIN_MS + to * DELAY_STEP;
                 return self.prefs_changed();
             }
             // As tall as the taskbar is the usual, and stays so if that changes.
@@ -971,13 +1164,12 @@ impl App {
     }
 
     unsafe fn prefs_wheel(&mut self, delta: i32) {
-        let Some(tab) = self.prefs_view.as_ref().map(|v| v.tab) else { return };
-        let far = most(self.prefs_rows(tab).len());
-        let Some(view) = self.prefs_view.as_mut().filter(|_| far > 0.0) else { return };
-        view.scroll.set_target((view.scroll.target - delta as f32 / 120.0 * (ROW + GAP)).clamp(0.0, far), MOVE);
+        // Not while something is dragged: it would slip away from under the pointer.
+        let Some(view) = self.prefs_view.as_mut().filter(|v| v.far > 0.0 && v.held.is_none() && v.moved.is_none() && v.slid.is_none() && v.edge.is_none()) else { return };
+        view.scroll.set_target((view.scroll.target - delta as f32 / 120.0 * 60.0).clamp(0.0, view.far), MOVE);
         // The rows move under a pointer that doesn't.
         view.glide.to(None);
-        view.hover = None;
+        (view.hover, view.list) = (None, None);
         self.start_animation();
     }
 
@@ -1001,6 +1193,14 @@ impl App {
             Part::Calendar => (self.cal, self.cal_day) = (None, None),
             Part::Bar | Part::Dock | Part::Start | Part::Strips => self.update_parts(),
             Part::Tiles => self.update_tiles(),
+            Part::Wall | Part::Overview => {
+                if self.prefs.has(part) && behind::blind() {
+                    behind::give_up(false); // it didn't work before: another try
+                    self.prefs.glass.clear();
+                    self.prefs.save();
+                }
+                self.update_key_catcher();
+            }
             Part::Updates if self.prefs.has(part) => update::seek(self.hwnd),
             _ => {}
         }
@@ -1009,43 +1209,106 @@ impl App {
         self.follow_looks();
     }
 
-    /// Done typing: keep the hover delay if it's a number, look for the city.
+    /// Done typing a city: look for it.
     unsafe fn end_typed(&mut self, keep: bool) {
-        let Some((what, field)) = self.prefs_view.as_mut().and_then(|v| v.typed.take()) else { return };
-        if keep && what == Action::CityBox {
-            // Nothing typed: it stays as it was. Clicked by mistake, most likely.
-            if !field.blank() {
-                self.find_city(&field.text);
-            }
-        } else if let Some(ms) = settings::parse_delay(&field.text).filter(|_| keep) {
-            self.prefs.hover_ms = ms;
-            self.prefs.save();
+        let Some((_, field)) = self.prefs_view.as_mut().and_then(|v| v.typed.take()) else { return };
+        // Nothing typed: it stays as it was. Clicked by mistake, most likely.
+        if keep && !field.blank() {
+            self.find_city(&field.text);
         }
         self.prefs_changed();
     }
 
+    /// A key: for the city if that's being typed, else to look for a setting. Esc goes back one thing at a time.
     unsafe fn prefs_type(&mut self, c: u32) {
+        /// Neither what's looked for nor a city's name is longer.
+        const MOST: usize = 60;
+        const ESC: u32 = 0x1B;
         let hwnd = self.hwnd;
-        let Some((what, field)) = self.prefs_view.as_mut().and_then(|v| v.typed.as_mut()) else {
-            if c == 0x1B {
-                self.close_prefs(true);
+        let Some(view) = self.prefs_view.as_mut().filter(|v| !v.pour.closing()) else { return };
+        if view.list.take().is_some() && c == ESC {
+            return self.prefs_changed();
+        }
+        if let Some((_, field)) = &mut view.typed {
+            let was = field.clone();
+            match field.key(c, || clip::clipboard_text(hwnd)) {
+                field::Typed::Enter => return self.end_typed(true),
+                field::Typed::Escape => return self.end_typed(false),
+                _ => {}
             }
-            return;
-        };
-        let was = field.clone();
-        match field.key(c, || clip::clipboard_text(hwnd)) {
-            field::Typed::Enter => return self.end_typed(true),
-            field::Typed::Escape => return self.end_typed(false),
+            if field.text.chars().count() > MOST {
+                *field = was;
+            }
+            return self.prefs_changed();
+        }
+        if c == ESC && view.query.blank() {
+            return self.close_prefs(true);
+        }
+        if view.query.blank() && !view.finds && (c <= 0x20 && c != 0x16) {
+            return; // a space, Enter or the like doesn't begin it
+        }
+        let was = view.query.clone();
+        match view.query.key(c, || clip::clipboard_text(hwnd)) {
+            field::Typed::Enter => {
+                if let Some((tab, row)) = view.found.first().map(|f| (f.tab, f.row.clone())) {
+                    self.prefs_go(tab, row);
+                }
+                return;
+            }
+            field::Typed::Escape => view.query = Default::default(),
             _ => {}
         }
-        // The delay is a short number; a city's name isn't that long either.
-        let number = |t: &str| t.len() <= 5 && t.chars().all(|c| c == '.' || c.is_ascii_digit());
-        if *what == Action::DelayBox && !number(&field.text) || field.text.chars().count() > 80 {
-            *field = was;
+        if view.query.text.chars().count() > MOST {
+            view.query = was;
         }
+        (view.finds, view.hover) = (true, None);
+        (view.scroll, view.far) = (Spring::new(0.0), 0.0);
+        view.glide.to(None);
+        self.find_again();
         self.prefs_changed();
     }
+
+    /// What's looked for was changed. Not with each frame: it takes a look at the sign-ins of the AI tools.
+    unsafe fn find_again(&mut self) {
+        let Some(query) = self.prefs_view.as_ref().map(|v| v.query.text.clone()) else { return };
+        let found = self.find_rows(&query);
+        if let Some(view) = &mut self.prefs_view {
+            view.found = found;
+        }
+    }
 }
+
+/// Another page, from its top; what was looked for is done with.
+fn turn_to(view: &mut PrefsView, tab: Tab) {
+    (view.tab, view.scroll) = (tab, Spring::new(0.0));
+    (view.query, view.found, view.finds) = (Default::default(), Vec::new(), false);
+    (view.list, view.more, view.hover) = (None, None, None);
+    // What folds there is as it is, not on its way.
+    view.slides.retain(|k, _| !k.starts_with("fold"));
+    view.pour.again();
+    view.glide.to(None);
+}
+
+/// Which of the notch's tabs row `i` is, Home being 0.
+fn nth_page(rows: &[Row], i: usize) -> usize {
+    rows[..i].iter().filter(|r| matches!(r.control, Control::Page(..))).count()
+}
+
+/// How wide each of some choices side by side is, by the widest.
+fn choice_wide(widest: f32) -> f32 {
+    (widest + 26.0).max(72.0)
+}
+
+/// Before a line of the release notes, for "New" or "Fixed".
+const NEWS_TAG: f32 = 50.0;
+
+/// What Start's layouts look like: boxes, by left and width in hundredths of the picture and top and height in design px.
+const PICTURES: [&[[f32; 4]]; start::LOOKS.len()] = [
+    &[[14.0, 16.0, 12.0, 14.0], [34.0, 16.0, 12.0, 14.0], [54.0, 16.0, 12.0, 14.0], [74.0, 16.0, 12.0, 14.0], [14.0, 42.0, 12.0, 14.0], [34.0, 42.0, 12.0, 14.0], [54.0, 42.0, 12.0, 14.0], [74.0, 42.0, 12.0, 14.0]],
+    &[[14.0, 14.0, 72.0, 6.0], [14.0, 26.0, 72.0, 6.0], [14.0, 38.0, 72.0, 6.0], [14.0, 50.0, 44.0, 6.0]],
+    &[[14.0, 12.0, 34.0, 21.0], [52.0, 12.0, 34.0, 21.0], [14.0, 39.0, 34.0, 21.0], [52.0, 39.0, 34.0, 21.0]],
+    &[[14.0, 12.0, 24.0, 48.0], [44.0, 12.0, 42.0, 10.0], [44.0, 31.0, 42.0, 10.0], [44.0, 50.0, 42.0, 10.0]],
+];
 
 /// Do other windows lie over most of it?
 unsafe fn covered(hwnd: HWND) -> bool {

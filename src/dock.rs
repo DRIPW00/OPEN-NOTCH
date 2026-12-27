@@ -82,7 +82,7 @@ unsafe trait IApplicationResolver: IUnknown {
 
 /// The taskbar we've hidden (0: none), for putting it back if we crash.
 static HIDDEN: AtomicIsize = AtomicIsize::new(0);
-/// Ours is in its place (Settings > Dock and Start); without it Windows' own can be seen.
+/// Ours is in its place (Settings > Dock, Start menu); without it Windows' own can be seen.
 static WANT: AtomicBool = AtomicBool::new(true);
 
 pub(crate) fn stand_in(on: bool) {
@@ -909,7 +909,7 @@ pub(crate) unsafe fn listed() -> Vec<(HWND, String)> {
 
 /// ...with those that have none. Most of them are nobody's business: whether one is a window you'd call
 /// that, only Windows' taskbar knows (`nameless`).
-unsafe fn every() -> Vec<(HWND, String)> {
+pub(crate) unsafe fn every() -> Vec<(HWND, String)> {
     unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
         let out = &mut *(out.0 as *mut Vec<(HWND, String)>);
         let mut pid = 0;

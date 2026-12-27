@@ -504,7 +504,7 @@ impl App {
         Shown { state: u.state, plan: u.plan, updated: u.updated, limits: u.limits.into_iter().map(|l| (l.name, Some((l.used, l.reset)), l.len)).collect() }
     }
 
-    /// What's switched on in Settings > AI changed.
+    /// What's switched on in Settings > AI usage changed.
     pub(crate) unsafe fn ai_chosen(&mut self) {
         self.prefs.save();
         self.update_ai();

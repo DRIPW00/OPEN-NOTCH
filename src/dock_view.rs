@@ -106,7 +106,7 @@ pub(crate) struct DockView {
     /// Windows' menu for an app was asked for, and has opened.
     menu: (bool, bool),
     spots: Vec<(D2D_RECT_F, Spot)>,
-    /// Settings > Dock > Hide it.
+    /// Settings > Dock > Hide automatically.
     pub(crate) hides: bool,
     /// No window is open: there's nothing to hide from.
     pub(crate) alone: bool,

@@ -1,6 +1,6 @@
 //! Screen time: how long each app was open while you were there, today and the days before, on the
 //! System page. (The user, 26 Dec 2026: all open apps count, not only the one in front.)
-//! Counted only once it's switched on (Settings > Extras), and kept on this PC only, for two
+//! Counted only once it's switched on (Settings > General), and kept on this PC only, for two
 //! weeks: apps and minutes, never what was in them.
 //!
 //! Open is what has a window, minimised or not; what only sits in the tray has none. Those that are
@@ -384,7 +384,7 @@ pub(crate) unsafe fn went_dark(wparam: WPARAM, lparam: LPARAM) -> Option<bool> {
 }
 
 impl App {
-    /// Settings > Extras > Screen time, or the look, may have changed.
+    /// Settings > General > Screen time, or the look, may have changed.
     pub(crate) unsafe fn update_usage(&mut self) {
         let on = self.prefs.screen_time && self.fancy();
         if self.usage.on == on {

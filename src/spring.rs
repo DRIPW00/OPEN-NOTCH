@@ -19,6 +19,10 @@ pub const MOVE: SpringConfig = SpringConfig { response: 0.3, damping_fraction: 0
 /// Something lights up or changes colour in place.
 pub const TOUCH: SpringConfig = SpringConfig { response: 0.24, damping_fraction: 1.0 };
 
+/// Alt+Tab's wall alone (user, 27 Dec 2026: "like this", of a recording, "smooth out the anims", then twice
+/// "faster"): the shape of its motion is measured from there, frame by frame, where it takes 0.45.
+pub const WALL: SpringConfig = SpringConfig { response: 0.2, damping_fraction: 1.0 };
+
 // Classic's, as they always were.
 /// Opening: quick, with a small overshoot.
 pub const EXPAND: SpringConfig = SpringConfig { response: 0.42, damping_fraction: 0.74 };
@@ -48,6 +52,11 @@ impl Spring {
         let mut spring = Self { value, target: value, velocity: 0.0, stiffness: 0.0, damping: 0.0 };
         spring.configure(EXPAND);
         spring
+    }
+
+    /// How fast it is, a second.
+    pub fn velocity(&self) -> f32 {
+        self.velocity
     }
 
     /// Head for a new target. Keeps the current velocity, so changing direction

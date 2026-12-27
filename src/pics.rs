@@ -103,6 +103,23 @@ fn weights(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
         .collect()
 }
 
+/// A copied picture as it's shown on the Clipboard page: so tall, px, and its width by its height within these.
+const VIEW_H: u32 = 160;
+pub(crate) const SHAPES: (f32, f32) = (0.6, 2.3);
+
+/// ...rows of blue, green, red and nothing.
+pub(crate) struct View {
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) px: Vec<u8>,
+}
+
+pub(crate) struct Seen {
+    pub(crate) size: (u32, u32),
+    pub(crate) small: Pic,
+    pub(crate) view: View,
+}
+
 /// Turns icons into pictures. Needs COM on its thread.
 pub(crate) struct Pics(IWICImagingFactory);
 
@@ -136,16 +153,29 @@ impl Pics {
     }
 
     unsafe fn middle(&self, frame: &IWICBitmapSource, side: u32) -> Option<Pic> {
-        let (mut w, mut h) = (0, 0);
-        frame.GetSize(&mut w, &mut h).ok()?;
-        let least = w.min(h).max(1) as u64;
-        let (tw, th) = [w, h].map(|v| (v as u64 * side as u64 / least).clamp(side as u64, 8 * side as u64) as i32).into();
+        self.square(&self.cover(frame, (side, side))?.into())
+    }
+
+    /// As much of it as goes in a box that large, its middle.
+    unsafe fn cover(&self, frame: &IWICBitmapSource, (w, h): (u32, u32)) -> Option<IWICBitmapClipper> {
+        let (mut fw, mut fh) = (0, 0);
+        frame.GetSize(&mut fw, &mut fh).ok()?;
+        let [w, h, fw, fh] = [w, h, fw.max(1), fh.max(1)].map(u64::from);
+        let (tw, th) = if w * fh >= h * fw { (w, (fh * w / fw).clamp(h, 8 * h)) } else { ((fw * h / fh).clamp(w, 8 * w), h) };
         let small = self.0.CreateBitmapScaler().ok()?;
         small.Initialize(frame, tw as u32, th as u32, WICBitmapInterpolationModeFant).ok()?;
         let cut = self.0.CreateBitmapClipper().ok()?;
-        let side = side as i32;
-        cut.Initialize(&small, &WICRect { X: (tw - side) / 2, Y: (th - side) / 2, Width: side, Height: side }).ok()?;
-        self.square(&cut)
+        cut.Initialize(&small, &WICRect { X: (tw - w) as i32 / 2, Y: (th - h) as i32 / 2, Width: w as i32, Height: h as i32 }).ok()?;
+        Some(cut)
+    }
+
+    /// How large a picture is, and what's shown of it: its middle, `side` px large, and all of it.
+    unsafe fn seen(&self, frame: &IWICBitmapSource, side: u32) -> Option<Seen> {
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        let wide = (w as f32 / h.max(1) as f32).clamp(SHAPES.0, SHAPES.1);
+        let (px, vw, vh) = self.pixels(&self.cover(frame, ((wide * VIEW_H as f32) as u32, VIEW_H))?.into())?;
+        Some(Seen { size: (w, h), small: self.middle(frame, side)?, view: View { w: vw, h: vh, px } })
     }
 
     unsafe fn frame(&self, bytes: &[u8]) -> Option<IWICBitmapFrameDecode> {
@@ -154,12 +184,10 @@ impl Pics {
         self.0.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad).ok()?.GetFrame(0).ok()
     }
 
-    /// A copied picture (CF_DIB) as a PNG, its size, and a small one of `side` px.
-    pub(crate) unsafe fn shrink(&self, dib: &[u8], side: u32) -> Option<(Vec<u8>, (u32, u32), Pic)> {
+    /// A copied picture (CF_DIB) as a PNG, and what's shown of it.
+    pub(crate) unsafe fn shrink(&self, dib: &[u8], side: u32) -> Option<(Vec<u8>, Seen)> {
         let file = bmp(dib)?;
         let frame = self.frame(&file)?;
-        let (mut w, mut h) = (0, 0);
-        frame.GetSize(&mut w, &mut h).ok()?;
         let plain = self.0.CreateFormatConverter().ok()?;
         plain.Initialize(&frame, &GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
         let out = SHCreateMemStream(None)?;
@@ -178,15 +206,12 @@ impl Pics {
         let (mut png, mut read) = (vec![0u8; size as usize], 0u32);
         out.Read(png.as_mut_ptr().cast(), png.len() as u32, Some(&mut read)).ok().ok()?;
         png.truncate(read as usize);
-        Some((png, (w, h), self.middle(&plain, side)?))
+        Some((png, self.seen(&plain, side)?))
     }
 
-    /// A PNG's size and small picture.
-    pub(crate) unsafe fn look(&self, png: &[u8], side: u32) -> Option<((u32, u32), Pic)> {
-        let frame = self.frame(png)?;
-        let (mut w, mut h) = (0, 0);
-        frame.GetSize(&mut w, &mut h).ok()?;
-        Some(((w, h), self.middle(&frame, side)?))
+    /// The same of a PNG.
+    pub(crate) unsafe fn look(&self, png: &[u8], side: u32) -> Option<Seen> {
+        self.seen(&self.frame(png)?.into(), side)
     }
 
     /// The way back: a PNG as CF_DIB has it, rows from the bottom up.
@@ -203,17 +228,22 @@ impl Pics {
     }
 
     unsafe fn square(&self, from: &IWICBitmapSource) -> Option<Pic> {
+        let (px, w, h) = self.pixels(from).filter(|(_, w, h)| *w.max(h) <= 256)?;
+        let (size, px) = squared(px, w as usize, h as usize);
+        Some(Pic::new(size as u32, px))
+    }
+
+    unsafe fn pixels(&self, from: &IWICBitmapSource) -> Option<(Vec<u8>, u32, u32)> {
         let to = self.0.CreateFormatConverter().ok()?;
         to.Initialize(from, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
         let (mut w, mut h) = (0, 0);
         to.GetSize(&mut w, &mut h).ok()?;
-        if w == 0 || h == 0 || w.max(h) > 256 {
+        if w == 0 || h == 0 || w.max(h) > 512 {
             return None;
         }
         let mut px = vec![0u8; (w * h * 4) as usize];
         to.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
-        let (size, px) = squared(px, w as usize, h as usize);
-        Some(Pic::new(size as u32, px))
+        Some((px, w, h))
     }
 }
 
