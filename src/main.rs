@@ -215,7 +215,7 @@ const TAB_GENERAL: usize = 0;
 const TAB_MOTION: usize = 1;
 const TAB_PAGES: usize = 2;
 /// Shown under About in Settings.
-const ABOUT_VERSION: &str = "V-R2.0";
+const ABOUT_VERSION: &str = "V-R2.1";
 const ABOUT_AUTHOR: &str = "DRIPWOO";
 /// The notch while files are dragged over it (the drop zone).
 const DROP: (f32, f32) = (CARD_W, 140.0);

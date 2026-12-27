@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## R2.1
 
 ### New
 - **Start is tidy, and has layouts** (Redesigned desktop). It listed everything Windows has shortcuts for, manuals and uninstallers among your apps. Now:
