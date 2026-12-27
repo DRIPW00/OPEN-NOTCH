@@ -135,7 +135,17 @@ impl App {
         // Right to left: weekly, then session; each [label] [percent] [ring].
         let mut x = right - 15.0 * s;
         let (r, width) = (7.5 * s, 2.5 * s);
-        for (label, window) in at_a_glance(self.shown(who).limits).into_iter().rev() {
+        let mut limits = at_a_glance(self.shown(who).limits);
+        let said = |window: &Option<(f32, i64)>| window.map_or("–".to_string(), |w| format!("{}%", (w.0 * 100.0).round() as u32));
+        // A long name, two full ones and the dots don't fit beside each other: then it's the fuller one. (Claude's do.)
+        let takes = |l: &(String, Option<(f32, i64)>)| self.gfx.measure(&l.0, &fonts.marker) + self.gfx.measure(&said(&l.1), &fonts.marker) + 2.0 * r + 21.0 * s;
+        let dots = self.privacy_colours().len() as f32 * 11.0 * s;
+        if who != Who::Claude && limits.len() > 1 && 16.0 * s + self.gfx.measure(name, &fonts.clock) + dots + limits.iter().map(takes).sum::<f32>() + 15.0 * s > w {
+            let used = |l: &(String, Option<(f32, i64)>)| l.1.map_or(-1.0, |u| u.0);
+            let less = if used(&limits[0]) >= used(&limits[1]) { 1 } else { 0 };
+            limits.remove(less);
+        }
+        for (label, window) in limits.into_iter().rev() {
             let label = label.as_str();
             let used = window.map_or(0.0, |w| w.0);
             let ring_cx = x - r;

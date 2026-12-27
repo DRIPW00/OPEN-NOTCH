@@ -79,7 +79,8 @@ fn program(target: &str) -> String {
 }
 
 /// Not an app: a manual, a website, an uninstaller, a helper that nobody starts by hand. It's found by
-/// typing, but isn't in the way before that. Never a Store app, and never Windows' own.
+/// typing, but isn't in the way before that. Never a Store app, and never Windows' own. When in doubt it's an
+/// app: one too many does less harm than a missing one ("Google Docs", "Data Recovery", "Driver Updater").
 pub(crate) fn aside(name: &str, id: &str, target: &str, folder: &str) -> bool {
     if target.is_empty() && !id.contains("://") || folder == TOOLS_FOLDER {
         return false;
@@ -93,10 +94,11 @@ pub(crate) fn aside(name: &str, id: &str, target: &str, folder: &str) -> bool {
         return true;
     }
     let name = name.to_lowercase();
-    ["uninstall", "setup", "readme", "read me", "about ", "visit ", "check for "].iter().any(|w| name.starts_with(w))
-        || ["samples", "more..."].contains(&name.as_str())
-        || [" help", " manual", " manuals", " documentation", " docs", " faq", " license", " website", " web site", " reference", " tutorial", " samples", " updater", " recovery", " error reporter", " uninstall"].iter().any(|w| name.ends_with(w))
-        || ["module docs", "manuals (", "release notes", "what is new", "what's new", "bug report", "user manual", "license (", "documentation for ", "sample ", "(online)", "install additional"].iter().any(|w| name.contains(w))
+    ["uninstall", "setup - ", "readme", "read me", "about ", "visit ", "check for "].iter().any(|w| name.starts_with(w))
+        || ["samples", "setup", "more..."].contains(&name.as_str())
+        || name.starts_with("sample ") && name.ends_with(" apps")
+        || [" help", " manual", " manuals", " documentation", " faq", " license", " website", " web site", " reference", " tutorial", " samples", " error reporter", " uninstall"].iter().any(|w| name.ends_with(w))
+        || ["module docs", "manuals (", "release notes", "what is new", "what's new", "bug report", "user manual", "license (", "documentation for ", "(online)", "install additional"].iter().any(|w| name.contains(w))
 }
 
 /// Which of `GROUPS` it's in. `theirs`: Windows' number for it, if it has one.
