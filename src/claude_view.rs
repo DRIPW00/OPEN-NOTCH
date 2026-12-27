@@ -82,32 +82,66 @@ fn offer(who: Who, there: bool, step: Option<Step>) -> Offer {
     }
 }
 
+/// For the closed notch: how long each of the limits runs, and it. Two at most, the fullest of those that
+/// run as long as each other.
+fn at_a_glance(limits: Vec<Ring>) -> Vec<(String, Option<(f32, i64)>)> {
+    let runs = |len: i64| if len <= 0 { String::new() } else if len < 86_400 { format!("{}h", (len + 1800) / 3600) } else { format!("{}d", (len + 43_200) / 86_400) };
+    let mut out: Vec<Ring> = Vec::new();
+    for l in limits {
+        match out.iter_mut().find(|o| runs(o.2) == runs(l.2)) {
+            Some(o) if o.1.map_or(-1.0, |u| u.0) < l.1.map_or(-1.0, |u| u.0) => *o = l,
+            Some(_) => {}
+            None => out.push(l),
+        }
+    }
+    fullest(out, 2).into_iter().map(|l| (runs(l.2), l.1)).collect()
+}
+
 impl App {
-    /// The Claude app is focused and there are numbers to show.
-    pub(crate) fn claude_shown(&self) -> bool {
-        self.claude_focus && self.prefs.has(Part::ClaudeBar) && (self.claude_usage.session.is_some() || self.claude_usage.weekly.is_some())
+    /// Whose app is in front, of those that have a tab. It's looked at again and again: only a program's
+    /// path is asked for, and only if there's a tab at all.
+    pub(crate) unsafe fn ai_in_front(&self, front: HWND) -> Option<Who> {
+        let shown = if self.prefs.ai_wanted().is_empty() { Vec::new() } else { self.ai_shown() };
+        if shown.is_empty() {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(front, Some(&mut pid));
+        ai::whose_app(&privacy::process_path(pid)?).filter(|w| shown.contains(w))
     }
 
-    /// Closed while the Claude app is focused: "Claude" … [dots] 5h 42% ◔  7d 12% ◔
-    pub(crate) unsafe fn draw_claude_closed(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    /// Whose limits are on the closed notch in place of the clock: the one's whose app is in front, if
+    /// there are numbers to show. However many of them are open, there's only one in front.
+    pub(crate) fn ai_closed(&self) -> Option<Who> {
+        self.ai_focus.filter(|w| self.prefs.has(w.bar()) && self.prefs.ai_wanted().contains(w) && self.shown(*w).limits.iter().any(|l| l.1.is_some()))
+    }
+
+    pub(crate) fn ai_shown_closed(&self) -> bool {
+        self.ai_closed().is_some()
+    }
+
+    /// Closed while an AI app is in front: "Claude" … [dots] 5h 42% ◔  7d 12% ◔
+    pub(crate) unsafe fn draw_ai_closed(&self, who: Who, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
         let s = self.dpi_scale;
         let w = self.layout.0 * s;
         let cx = self.px_w as f32 / 2.0;
         let (left, right) = (cx - w / 2.0, cx + w / 2.0);
         let h = 32.0 * s;
         let fonts = &self.gfx.fonts;
+        let (name, colour, _) = who.about();
         self.brush.SetOpacity(alpha);
-        self.brush.SetColor(&rgb(CLAUDE_ORANGE, 1.0));
-        self.gfx.text(t, "Claude", &fonts.clock, rect(left + 16.0 * s, 0.0, cx, h), brush);
+        self.brush.SetColor(&rgb(colour, 1.0));
+        self.gfx.text(t, name, &fonts.clock, rect(left + 16.0 * s, 0.0, cx, h), brush);
         // Right to left: weekly, then session; each [label] [percent] [ring].
         let mut x = right - 15.0 * s;
         let (r, width) = (7.5 * s, 2.5 * s);
-        for (label, window) in [("7d", self.claude_usage.weekly), ("5h", self.claude_usage.session)] {
+        for (label, window) in at_a_glance(self.shown(who).limits).into_iter().rev() {
+            let label = label.as_str();
             let used = window.map_or(0.0, |w| w.0);
             let ring_cx = x - r;
             self.brush.SetColor(&rgb(0x3A3A3C, 1.0));
             t.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: ring_cx, Y: h / 2.0 }, radiusX: r, radiusY: r }, brush, width, None);
-            self.brush.SetColor(&rgb(CLAUDE_ORANGE, 1.0));
+            self.brush.SetColor(&rgb(colour, 1.0));
             self.gfx.arc(t, ring_cx, h / 2.0, r, width, used, brush);
             x = ring_cx - r - 5.0 * s;
             let pct = window.map_or("–".to_string(), |w| format!("{}%", (w.0 * 100.0).round() as u32));
@@ -125,7 +159,7 @@ impl App {
 
     /// The same on a left/right edge (a tall pill): "5h", a ring, "42%", then the same for 7d,
     /// camera/mic dots at the bottom.
-    pub(crate) unsafe fn draw_claude_closed_side(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_ai_closed_side(&self, who: Who, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let h = self.layout.1 * s;
@@ -133,13 +167,13 @@ impl App {
         let fonts = &self.gfx.fonts;
         let (r, width) = (9.0 * s, 3.0 * s);
         self.brush.SetOpacity(alpha);
-        for (top, label, window) in [(8.0, "5h", self.claude_usage.session), (78.0, "7d", self.claude_usage.weekly)] {
+        for ((label, window), top) in at_a_glance(self.shown(who).limits).into_iter().zip([8.0, 78.0]) {
             self.brush.SetColor(&rgb(0x8E8E93, 1.0));
-            self.gfx.text(t, label, &fonts.caption, col(top, top + 13.0), brush);
+            self.gfx.text(t, &label, &fonts.caption, col(top, top + 13.0), brush);
             let ring_cy = (top + 29.0) * s;
             self.brush.SetColor(&rgb(0x3A3A3C, 1.0));
             t.DrawEllipse(&D2D1_ELLIPSE { point: Vector2 { X: cx, Y: ring_cy }, radiusX: r, radiusY: r }, brush, width, None);
-            self.brush.SetColor(&rgb(CLAUDE_ORANGE, 1.0));
+            self.brush.SetColor(&rgb(who.about().1, 1.0));
             self.gfx.arc(t, cx, ring_cy, r, width, window.map_or(0.0, |w| w.0), brush);
             let pct = window.map_or("–".to_string(), |w| format!("{}%", (w.0 * 100.0).round() as u32));
             self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
@@ -476,15 +510,18 @@ impl App {
         let on = self.prefs.ai_wanted().contains(&Who::Claude);
         self.claude.set_on(on);
         self.claude_present = on && claude::present();
-        self.claude_focus &= on;
         let who: &[Who] = if self.fancy() { self.prefs.ai_wanted() } else { &[] };
         self.ai.want(who, self.hwnd);
+        self.ai_focus = self.ai_focus.filter(|w| self.ai_shown().contains(w));
         self.after_shelf_change(before); // pages came or went
         self.update_stats_wanted();
     }
 
     /// New numbers: draw them, and say so once if a limit is nearly used up.
     pub(crate) unsafe fn on_ai(&mut self) {
+        if self.ai_focus.is_some_and(|w| w != Who::Claude) {
+            self.claude_resize(); // the first of them take the clock's place
+        }
         for who in self.prefs.ai.clone().into_iter().filter(|w| *w != Who::Claude) {
             let (name, colour, sign) = who.about();
             for l in self.ai.get(who).limits.into_iter().filter(|l| l.used >= 0.9) {

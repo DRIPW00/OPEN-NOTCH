@@ -95,6 +95,8 @@ pub struct Prefs {
     pub rates: bool,
     /// Settings > Extras: how long each app is used (usage.rs).
     pub screen_time: bool,
+    /// Which of `start::LOOKS`.
+    pub start_look: usize,
     /// The Windows on which Acrylic works; "?" before it: it was being tried (look.rs, `try_glass`).
     pub glass: String,
     /// Settings > Shortcuts: those switched off, by their place in shortcuts::SHORTCUTS.
@@ -201,9 +203,9 @@ pub const BAR_ITEMS: [(BarItem, &str, &str, &str); 9] = [
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
     Notes, Song, Brightness, Caps, Battery, Device, Download, Limits,
-    Colours, Shadow, Wave, Dots, Chip, ClaudeBar, Calendar, Facts,
+    Colours, Shadow, Wave, Dots, Chip, ClaudeBar, CodexBar, CopilotBar, AntigravityBar, Calendar, Facts,
     Mixer, Mic, Awake, Dark, Lock, ScreenOff, Shot, Desktop, GrabText, GrabColour, Mirror, Layouts,
-    Bar, Dock, Start, Previews, Strips, Tiles,
+    Bar, Dock, Start, Tidy, Previews, Strips, Tiles,
     Forecast, Drives,
     Updates,
 }
@@ -213,7 +215,7 @@ pub enum Part {
 pub enum Place { PopUps, Looks, Closed, Home, Controls, Desk, Extras, About }
 
 /// (part, name in the file, where it is, label, note), as listed in Settings.
-pub const PARTS: [(Part, &str, Place, &str, &str); 37] = [
+pub const PARTS: [(Part, &str, Place, &str, &str); 41] = [
     (Part::Notes, "notes", Place::PopUps, "Notifications", "In the notch instead of Windows' own pop-ups"),
     (Part::Song, "song", Place::PopUps, "New song", "Its cover, title and artist as it starts; not in the top bar"),
     (Part::Brightness, "brightness", Place::PopUps, "Brightness", "The notch's slider as you change it"),
@@ -228,6 +230,9 @@ pub const PARTS: [(Part, &str, Place, &str, &str); 37] = [
     (Part::Dots, "dots", Place::Closed, "Camera and microphone dots", "Green and orange, while an app uses them"),
     (Part::Chip, "chip", Place::Closed, "Timer", "Counts down beside the clock or the song"),
     (Part::ClaudeBar, "claude_bar", Place::Closed, "Claude's limits", "In place of the clock while the Claude app is in front"),
+    (Part::CodexBar, "codex_bar", Place::Closed, "Codex's limits", "In place of the clock while the Codex app is in front"),
+    (Part::CopilotBar, "copilot_bar", Place::Closed, "Copilot's limits", "In place of the clock while VS Code or the Copilot app is in front"),
+    (Part::AntigravityBar, "antigravity_bar", Place::Closed, "Antigravity's limits", "In place of the clock while Antigravity is in front"),
     (Part::Calendar, "calendar", Place::Home, "Calendar", "A click on the date opens it"),
     (Part::Facts, "facts", Place::Home, "Facts about today", "A click on the clock shows them"),
     (Part::Mixer, "mixer", Place::Controls, "Apps", "A volume for each app"),
@@ -245,6 +250,7 @@ pub const PARTS: [(Part, &str, Place, &str, &str); 37] = [
     (Part::Bar, "bar", Place::Desk, "Top bar", "Two pieces in the top corners"),
     (Part::Dock, "dock", Place::Desk, "Dock", "Without it Windows' own taskbar is back"),
     (Part::Start, "start", Place::Desk, "Start and search", "Without it the Windows key opens Windows' own"),
+    (Part::Tidy, "tidy", Place::Desk, "Tidy Start", "Without manuals and uninstallers; what belongs together is in a folder"),
     (Part::Previews, "previews", Place::Desk, "Live pictures", "Of an app's windows, when you point at it in the dock"),
     (Part::Strips, "strips", Place::Desk, "Window colours", "The bar and the dock take those of a maximised window"),
     (Part::Tiles, "tiles", Place::Desk, "Layout bar", "Drag a window to the top and drop it on a part of a layout"),
@@ -294,7 +300,7 @@ impl Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, clear: CLEAR, off: Vec::new(), redesigned: false, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, dock_h: 0, dock_len: 0, tile_gap: 0, own_tiles: Vec::new(), pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, glass: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
+        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, clear: CLEAR, off: Vec::new(), redesigned: true, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, dock_h: 0, dock_len: 0, tile_gap: 0, own_tiles: Vec::new(), pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, start_look: 0, glass: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
     }
 }
 
@@ -493,6 +499,7 @@ impl Prefs {
                 "city" => prefs.city = crate::online::Place::parse(v),
                 "rates" => prefs.rates = v.trim() == "1",
                 "screen_time" => prefs.screen_time = v.trim() == "1",
+                "start_look" => prefs.start_look = choice(v, crate::start::LOOKS.len(), 0),
                 "glass" => prefs.glass = v.trim().to_string(),
                 "keys_off" => prefs.keys_off = v.split(',').filter_map(|i| i.trim().parse().ok()).filter(|i| *i < crate::shortcuts::SHORTCUTS.len()).collect(),
                 "middle_closes" => prefs.middle_closes = v.trim() != "0",
@@ -504,7 +511,8 @@ impl Prefs {
                 "tile_gap" => prefs.tile_gap = v.trim().parse().unwrap_or(0).min(crate::tiles::MOST_GAP),
                 "own_tiles" => prefs.own_tiles = crate::tiles::parse(v),
                 "dock_length" => prefs.dock_len = v.trim().parse().ok().filter(|l| crate::onepiece::LENGTHS.contains(l)).unwrap_or(0),
-                "mac" => prefs.redesigned = v.trim() == "1",
+                // "mac" up to 2.0, when it was off at first: read no more, so it's on after the update (user, 27 Dec 2026).
+                "desktop" => prefs.redesigned = v.trim() == "1",
                 "bar" => prefs.bar = BAR_ITEMS.iter().filter(|b| v.split(',').any(|k| k.trim() == b.1)).map(|b| b.0).collect(),
                 "pins" => prefs.pins = Some(ids(v)),
                 "dock_more" => prefs.dock.more = ids(v),
@@ -584,7 +592,7 @@ impl Prefs {
         let songs = self.song_nudges.iter().map(|(song, by)| format!("{song}:{by}")).collect::<Vec<_>>().join("|");
         let pins = pins + &if songs.is_empty() { songs } else { format!("song_nudges={songs}\n") };
         let text = format!(
-            "order={}\nhidden={}\nlast={}\nalways_show={}\nspeed={}\nhover_ms={}\nopen={}\npaused_hide={}\nedge={}\nflyouts={}\nlyrics={}\nmusic_full={}\nlook={}\nlyrics_nudge={}\nmac={}\neq={}\nbar={bar}\n",
+            "order={}\nhidden={}\nlast={}\nalways_show={}\nspeed={}\nhover_ms={}\nopen={}\npaused_hide={}\nedge={}\nflyouts={}\nlyrics={}\nmusic_full={}\nlook={}\nlyrics_nudge={}\nmac={}\ndesktop={}\neq={}\nbar={bar}\n",
             list(&self.order),
             list(&self.hidden),
             key(self.last),
@@ -599,6 +607,7 @@ impl Prefs {
             self.music_full as u8,
             if self.classic { "classic" } else { "new" },
             self.nudges.iter().map(|(app, by)| format!("{app}:{by}")).collect::<Vec<_>>().join("|"),
+            self.redesigned as u8, // for an earlier version, should you go back to one
             self.redesigned as u8,
             self.eq
         );
@@ -607,7 +616,7 @@ impl Prefs {
         let glass = if self.glass.is_empty() { String::new() } else { format!("glass={}\n", self.glass) };
         let theirs = match self.their_hiding { crate::dock::Hides::Off => "", crate::dock::Hides::On => "taskbar_hides=on\n", crate::dock::Hides::Held => "taskbar_hides=held\n" };
         let own = if self.own_tiles.is_empty() { String::new() } else { format!("own_tiles={}\n", crate::tiles::text(&self.own_tiles)) };
-        let size = [("dock_height", self.dock_h), ("dock_length", self.dock_len), ("tile_gap", self.tile_gap)].iter().filter(|v| v.1 > 0).map(|v| format!("{}={}\n", v.0, v.1)).collect::<String>();
+        let size = [("dock_height", self.dock_h), ("dock_length", self.dock_len), ("tile_gap", self.tile_gap), ("start_look", self.start_look as u32)].iter().filter(|v| v.1 > 0).map(|v| format!("{}={}\n", v.0, v.1)).collect::<String>();
         text + &looks + &glass + &pins + theirs + &size + &own + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides"), (self.dock_start, "dock_start"), (self.weather, "weather"), (self.rates, "rates"), (self.screen_time, "screen_time")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
     }
 

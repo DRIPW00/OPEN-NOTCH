@@ -136,6 +136,7 @@ impl App {
                 quick::set_transparency(!quick::transparency());
                 return self.prefs_changed();
             }
+            Action::StartLook(look) => self.set_start_look(look),
             Action::ScreenTime => {
                 self.prefs.screen_time = !self.prefs.screen_time;
                 self.prefs.save();
@@ -745,7 +746,7 @@ impl App {
     pub(crate) unsafe fn set_bar_mode(&mut self, on: bool) {
         // Always show: never the thin bar. Click to open: the bar takes clicks (and hovers,
         // through the normal mouse path), so it isn't see-through to the mouse.
-        let on = on && !self.prefs.always_show && !self.prefs.click_opens() && !self.fullscreen && !self.music_holds() && !self.claude_shown();
+        let on = on && !self.prefs.always_show && !self.prefs.click_opens() && !self.fullscreen && !self.music_holds() && !self.ai_shown_closed();
         self.dwell_since = None;
         if on == self.click_through {
             return;

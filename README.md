@@ -83,7 +83,9 @@ its left or right edge); the pages go round in a loop, and it opens on the page 
   ahead, or when you'd run out at this rate. Shows when Claude Code is signed in with a Claude
   account (Pro or Max) on this PC. At 90% the closed notch shows a short warning, once per limit.
   While the Claude app is the active window, the closed notch (and the thin bar over a maximised
-  Claude) shows both limits instead of the clock.
+  Claude) shows both limits instead of the clock. The same goes for Codex, Copilot (its app or VS Code) and
+  Antigravity while they have a tab: with several open, it's the one you're in. Settings > On the notch
+  has a switch for each.
 - **Notifications** pop up in the notch: click one to open it, answer in its box, or press one of its
   buttons. Point at it to read all of it, or close it with its cross.
 - **Pin** (top right of the open notch): keeps it open.
@@ -91,7 +93,7 @@ its left or right edge); the pages go round in a loop, and it opens on the page 
 **Settings** (the gear in the top bar; without the bar, the one beside the pin, or the tray icon's menu):
 
 - **General**: launch at startup; Start before other apps, which starts it ahead of the usual
-  startup apps; Redesigned desktop, which swaps Windows' taskbar, Start and search for
+  startup apps; Redesigned desktop (on until you turn it off), which swaps Windows' taskbar, Start and search for
   OpenNotch's own (see below); Always show, which keeps the notch full size even over
   full-screen and maximised apps; Full size with music, which
   keeps the notch full size over maximised apps while music plays (turn it off to let it shrink
@@ -116,16 +118,19 @@ its left or right edge); the pages go round in a loop, and it opens on the page 
   screen, +P picks a colour, +M switches the microphone; Windows+V opens the Clipboard page. Switch off any you don't want.
 - **Top bar** and **Dock and Start** (with Redesigned desktop on): switch the bar, the dock, or Start and search off by
   themselves; hide either until the pointer comes to its
-  edge; how tall and long the dock is; whether it has a Start button; whether a middle click in it closes an app; and what the top bar holds. The app in front, Start, search, tray
+  edge; how tall and long the dock is; whether it has a Start button; how Start is laid out, and whether it's tidied; whether a middle click in it closes an app; and what the top bar holds. The app in front, Start, search, tray
   icons, notifications, keyboard language, battery, date and time, and the power menu.
 - **Windows** (with Redesigned desktop on): the layout bar that comes out when you drag a window to the top of the
   screen, in place of Windows' own; the gap between windows; and layouts of your own.
+- **What's new**: what this version brought and fixed, in a few plain words.
 
 **Redesigned desktop**: two black pieces in the top corners are the bar, and your taskbar's apps
 stand in a dock at the bottom. Point at an icon for its name or live pictures of its windows,
 and rest on a picture to see the whole window where it is; right-click an icon for the app's tasks and
-recent files, and to pin it to the dock or unpin it; Ctrl+click goes through its windows, Shift+click opens another, and a middle click closes it. The Windows key opens Start in the middle of the screen: type
-to find apps, Windows settings and files. Under the best match, and in any app's right-click menu, is what else can be
+recent files, and to pin it to the dock or unpin it; Ctrl+click goes through its windows, Shift+click opens another, and a middle click closes it. The Windows key opens Start in the middle of the screen: your pins and all
+your apps, as Icons, a List, Groups (games, chat, work…) or Two sides; click the layout's name for the next one. Manuals,
+websites and uninstallers are left out, and apps that belong together are in a folder. Type
+to find apps, Windows settings and files, those left out too. Under the best match, and in any app's right-click menu, is what else can be
 done with it: its own tasks, run as administrator, open file location, pin, uninstall. Windows+S opens
 the search alone. Every other Windows shortcut works as before, but for those in Settings > Shortcuts. Turn it off or quit and everything is
 Windows' own again.

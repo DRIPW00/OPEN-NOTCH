@@ -115,8 +115,8 @@ impl App {
     /// Closed, no slider showing: the clock, or (while music plays) now playing, cross-faded.
     pub(crate) unsafe fn draw_idle_closed(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
         let side = self.prefs.edge.sideways();
-        if self.claude_shown() {
-            return if side { self.draw_claude_closed_side(t, brush, alpha) } else { self.draw_claude_closed(t, brush, alpha) };
+        if let Some(who) = self.ai_closed() {
+            return if side { self.draw_ai_closed_side(who, t, brush, alpha) } else { self.draw_ai_closed(who, t, brush, alpha) };
         }
         let mix = self.music_mix.value.clamp(0.0, 1.0);
         // One goes up and out, the other comes from below (new look).

@@ -64,6 +64,7 @@ features = [
     "Win32_System_Diagnostics_ToolHelp", # which apps are running (tray icons)
     "Win32_System_Time", # when the timer ends
     "Win32_System_Variant",
+    "Win32_Storage_Compression", # Windows' table of what kind of app each is (sorting.rs)
     "Win32_System_WinRT",
     "Win32_System_Wmi",
     "Win32_UI_Accessibility",

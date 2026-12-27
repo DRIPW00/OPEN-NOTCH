@@ -172,7 +172,7 @@ impl App {
             && self.width.is_settled() && self.height.is_settled()
             && self.hud.is_none() && rests(&self.hud_mix, 0.0) && rests(&self.music_mix, 1.0) && rests(&self.song_in, 100.0)
             && rests(&self.bubble, 0.0) && self.drop_mix.value <= 0.0
-            && self.openness() <= 0.0 && self.off_bar() >= 1.0 && self.hero().is_none() && !self.claude_shown()
+            && self.openness() <= 0.0 && self.off_bar() >= 1.0 && self.hero().is_none() && !self.ai_shown_closed()
     }
 
     /// The line on the closed notch, once it's in its place. (0: none; None: it still moves.)

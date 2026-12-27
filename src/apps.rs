@@ -11,6 +11,7 @@ use windows::core::{w, Interface, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Variant::{VARENUM, VT_UI1, VT_VECTOR};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW, ASFW_ANY, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL};
 
@@ -18,6 +19,8 @@ use crate::audio::take_string;
 use crate::gfx::Icon;
 use crate::helper::Helper;
 use crate::jump;
+use crate::sorting;
+use crate::start::Show;
 use crate::pics::{Pic, Pics};
 
 /// Big enough for the dock's icons when they swell.
@@ -33,7 +36,33 @@ pub(crate) struct InstalledApp {
     pub(crate) name: String,
     /// What Windows starts it by (its AppUserModelID).
     pub(crate) id: String,
+    pub(crate) sort: Sort,
     pub(crate) pic: Option<Arc<Pic>>,
+}
+
+/// Where it goes in Start (sorting.rs).
+#[derive(Clone, Default, PartialEq, Debug)]
+pub(crate) struct Sort {
+    /// The folder it's in, if any.
+    pub(crate) folder: String,
+    /// Which of `sorting::GROUPS`.
+    pub(crate) group: usize,
+    /// Not an app, but a manual, a website, an uninstaller.
+    pub(crate) aside: bool,
+}
+
+impl InstalledApp {
+    /// A line of the copy's answer.
+    pub(crate) fn line(&self) -> String {
+        let s = &self.sort;
+        format!("{}\t{}\t{}\t{}\t{}\n", self.id, self.name, s.folder, s.group, s.aside as u8)
+    }
+
+    fn from_line(line: &str) -> Option<InstalledApp> {
+        let [id, name, folder, group, aside] = line.split('\t').collect::<Vec<_>>()[..] else { return None };
+        let group = group.parse().ok().filter(|g| *g < sorting::GROUPS.len()).unwrap_or(sorting::OTHER);
+        Some(InstalledApp { name: name.into(), id: id.into(), sort: Sort { folder: folder.into(), group, aside: aside == "1" }, pic: None })
+    }
 }
 
 pub(crate) type Apps = Arc<Mutex<Vec<InstalledApp>>>;
@@ -57,7 +86,7 @@ static ASK: Mutex<Option<Sender<Ask>>> = Mutex::new(None);
 /// Read the list anew, names first and pictures after, beginning with those Start shows first.
 /// `tell` gets `msg` whenever there's more to show. `open`: for Start, with all the pictures and
 /// whatever else it asks until `leave`; otherwise only what it will show first.
-pub(crate) fn load(apps: &Apps, pins: Vec<String>, open: bool, tell: HWND, msg: u32) {
+pub(crate) fn load(apps: &Apps, show: Show, open: bool, tell: HWND, msg: u32) {
     let mut asked = None;
     if open {
         let Ok(mut ask) = ASK.lock() else { return };
@@ -71,7 +100,7 @@ pub(crate) fn load(apps: &Apps, pins: Vec<String>, open: bool, tell: HWND, msg: 
     let _ = std::thread::Builder::new().name("apps".into()).spawn(move || {
         // SAFETY: COM for this thread, should it have to look itself; and a plain message.
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        read(&apps, &pins, asked, || {
+        read(&apps, &show, asked, || {
             let _ = unsafe { PostMessageW(Some(HWND(tell as *mut _)), msg, WPARAM(0), LPARAM(0)) };
         });
         // SAFETY: what COM gave is gone.
@@ -100,7 +129,7 @@ pub(crate) fn offers(id: &str, target: Option<String>, wanted: Weak<()>) -> Opti
     from.recv().ok()
 }
 
-fn read(apps: &Apps, pins: &[String], asked: Option<Receiver<Ask>>, done: impl Fn()) {
+fn read(apps: &Apps, show: &Show, asked: Option<Receiver<Ask>>, done: impl Fn()) {
     let mut helper = Helper::default();
     // Pictures still to get: their places in the copy's list, and whose.
     let mut todo: VecDeque<(usize, String)> = VecDeque::new();
@@ -110,7 +139,7 @@ fn read(apps: &Apps, pins: &[String], asked: Option<Receiver<Ask>>, done: impl F
     loop {
         match next.take() {
             Some(Ask::List) => {
-                todo = names(apps, pins, asked.is_some(), &mut helper);
+                todo = names(apps, show, asked.is_some(), &mut helper);
                 done();
             }
             Some(Ask::Sooner(ids)) => {
@@ -157,20 +186,20 @@ fn read(apps: &Apps, pins: &[String], asked: Option<Receiver<Ask>>, done: impl F
 }
 
 /// The names, and which pictures are missing.
-fn names(apps: &Apps, pins: &[String], all: bool, helper: &mut Helper) -> VecDeque<(usize, String)> {
+fn names(apps: &Apps, show: &Show, all: bool, helper: &mut Helper) -> VecDeque<(usize, String)> {
     let [mut list] = helper.ask('L', "");
     if list.is_empty() {
         [list] = helper.ask('L', ""); // from another copy
     }
-    let found: Vec<(String, String)> = String::from_utf8_lossy(&list).lines().filter_map(|l| l.split_once('\t').map(|(id, name)| (id.into(), name.into()))).collect();
+    let found: Vec<InstalledApp> = String::from_utf8_lossy(&list).lines().filter_map(InstalledApp::from_line).collect();
     let Ok(mut apps) = apps.lock() else { return VecDeque::new() };
     // No answer: what we know stays.
     if found.is_empty() {
         return VecDeque::new();
     }
     let old = std::mem::take(&mut *apps);
-    *apps = found.into_iter().map(|(id, name)| InstalledApp { pic: old.iter().find(|o| o.id == id).and_then(|o| o.pic.clone()), name, id }).collect();
-    let mut order = crate::start::first_view(&apps, pins);
+    *apps = found.into_iter().map(|a| InstalledApp { pic: old.iter().find(|o| o.id == a.id).and_then(|o| o.pic.clone()), ..a }).collect();
+    let mut order = crate::start::first_view(&apps, show);
     if all {
         order.extend(0..apps.len());
     }
@@ -192,9 +221,39 @@ pub(crate) unsafe fn list() -> windows::core::Result<Vec<(InstalledApp, IShellIt
         let Some(item) = next[0].take() else { continue };
         let said = |what| take_string(item.GetDisplayName(what).ok()?);
         if let (Some(name), Some(id)) = (said(SIGDN_NORMALDISPLAY), said(SIGDN_PARENTRELATIVEPARSING)) {
-            out.push((InstalledApp { name, id, pic: None }, item));
+            out.push((InstalledApp { name, id, sort: Sort::default(), pic: None }, item));
         }
     }
+}
+
+/// The same by name, each with where it goes in Start. Only for the copy.
+pub(crate) unsafe fn sorted() -> windows::core::Result<Vec<InstalledApp>> {
+    let mut found = list()?;
+    found.sort_by_cached_key(|(app, _)| app.name.to_lowercase());
+    // An app's own ID, or what comes before the "!" in a Store app's.
+    let key = |id: &str| id.split('!').next().unwrap_or(id).to_lowercase();
+    let theirs = sorting::theirs(&found.iter().map(|(a, _)| key(&a.id)).collect());
+    Ok(found.into_iter().map(|(app, item)| {
+        let target = target_of(&item).unwrap_or_default();
+        let folder = shortcut_of(&item).map(|s| sorting::folder(&s)).unwrap_or_default();
+        let group = sorting::group(&app.name, &target, &folder, theirs.get(&key(&app.id)).copied(), || crate::games::known(&target));
+        InstalledApp { sort: Sort { aside: sorting::aside(&app.name, &app.id, &target, &folder), group, folder }, ..app }
+    }).collect())
+}
+
+/// The shortcut Windows has chosen for an app.
+unsafe fn shortcut_of(app: &IShellItem) -> Option<String> {
+    const BEST_SHORTCUT: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 10 };
+    let kept = app.cast::<IShellItem2>().ok()?.GetProperty(&BEST_SHORTCUT).ok()?;
+    let is = &kept.Anonymous.Anonymous;
+    const BYTES: VARENUM = VARENUM(VT_VECTOR.0 | VT_UI1.0);
+    // SAFETY: bytes are what it says it has: an item's place in the shell, which is a list of its own.
+    if is.vt != BYTES || is.Anonymous.caub.cElems < 2 {
+        return None;
+    }
+    let mut path = [0u16; 260];
+    SHGetPathFromIDListW(is.Anonymous.caub.pElems.cast(), &mut path).ok().ok()?;
+    Some(String::from_utf16_lossy(path.split(|c| *c == 0).next()?))
 }
 
 /// A path that may start with a known folder's ID, "{6D809377-…}\\App\\app.exe", in full.

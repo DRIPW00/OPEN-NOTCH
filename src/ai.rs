@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::claude::{self, field, State};
 use crate::connect;
+use crate::settings::Part;
 use crate::gfx::Icon;
 use crate::when;
 
@@ -50,6 +51,31 @@ impl Who {
     pub(crate) fn about(self) -> (&'static str, u32, Icon) {
         let one = ALL.iter().find(|a| a.0 == self).unwrap_or(&ALL[0]);
         (one.2, one.3, one.4)
+    }
+
+    /// The switch for its limits in place of the clock.
+    pub(crate) fn bar(self) -> Part {
+        match self {
+            Who::Claude => Part::ClaudeBar,
+            Who::Codex => Part::CodexBar,
+            Who::Copilot => Part::CopilotBar,
+            Who::Antigravity => Part::AntigravityBar,
+        }
+    }
+}
+
+/// Whose app that program is. Copilot is mostly used in VS Code. Codex' is a Store app, and what it's
+/// called isn't said anywhere: so by its folder too.
+pub(crate) fn whose_app(path: &str) -> Option<Who> {
+    let path = path.to_lowercase();
+    let name = path.rsplit(['\\', '/']).next()?.strip_suffix(".exe")?;
+    match name {
+        "claude" => Some(Who::Claude),
+        "antigravity" => Some(Who::Antigravity),
+        "code" | "github copilot" | "github-copilot" | "copilot-app" => Some(Who::Copilot),
+        "codex" => Some(Who::Codex),
+        _ if path.contains("\\openai.codex_") => Some(Who::Codex),
+        _ => None,
     }
 }
 
@@ -127,6 +153,12 @@ pub(crate) struct Monitor {
 }
 
 impl Monitor {
+    /// Made-up numbers.
+    #[cfg(test)]
+    pub(crate) fn put(&self, who: Who, plan: Plan) {
+        self.plans.lock().unwrap().insert(who, plan);
+    }
+
     pub(crate) fn want(&mut self, who: &[Who], notify: HWND) {
         let who: Vec<Who> = who.iter().copied().filter(|w| *w != Who::Claude).collect();
         if who.is_empty() && self.say.is_none() {

@@ -358,7 +358,7 @@ impl App {
             // Not before the strip is ours: taking it needs the tray window out of the way, and
             // an app that answers in that moment would be missed.
             desk.tray.ask();
-            apps::load(&desk.apps, self.pins(), false, desk.sheet.hwnd, WM_MENU);
+            apps::load(&desk.apps, self.show(), false, desk.sheet.hwnd, WM_MENU);
         }
         self.position_window();
         self.covered = !self.covered; // look again: maximised apps count differently now

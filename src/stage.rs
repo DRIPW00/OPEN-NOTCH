@@ -65,7 +65,7 @@ impl App {
             && self.hud_mix.value < 0.01
             && self.drop_mix.value < 0.01
             && self.music_mix.value > 0.99
-            && !self.claude_shown()
+            && !self.ai_shown_closed()
             && self.page_pos.is_settled()
             && self.page_kind() == Page::Music
             && open > 0.02

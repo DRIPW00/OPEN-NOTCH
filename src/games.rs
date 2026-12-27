@@ -64,6 +64,12 @@ unsafe fn seen_by_windows(path: &str) -> bool {
     found
 }
 
+/// Is that program one, by where it is or by what Windows has seen?
+pub(crate) fn known(path: &str) -> bool {
+    // SAFETY: reads the registry.
+    !path.is_empty() && (in_a_shop(path) || unsafe { seen_by_windows(path) })
+}
+
 /// `path`: the program in front, as far as it can be told.
 pub(crate) fn is_game(path: Option<&str>) -> bool {
     // SAFETY: asks Windows, and reads the registry.

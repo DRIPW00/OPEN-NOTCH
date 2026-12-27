@@ -77,6 +77,7 @@ mod notes_view;
 mod osd;
 mod online;
 mod network_page;
+mod news;
 mod pics;
 mod privacy;
 mod quick;
@@ -98,6 +99,7 @@ mod todo;
 mod shelf;
 mod strip;
 mod songclock;
+mod sorting;
 mod spectrum;
 mod spring;
 mod startup;
@@ -628,7 +630,7 @@ struct App {
     /// Claude Code is signed in on this PC (checked at start).
     claude_present: bool,
     /// The Claude app is the focused window: the closed notch shows Claude usage, not the bar.
-    claude_focus: bool,
+    ai_focus: Option<ai::Who>,
     /// Reset times the 90% pop-up already showed for (session, weekly).
     claude_warned: (i64, i64),
     // File shelf
@@ -876,7 +878,7 @@ impl App {
             claude_usage: claude::Usage::default(),
             claude_present: claude::present() && prefs.ai_wanted().contains(&ai::Who::Claude),
             claude_warned: (0, 0),
-            claude_focus: false,
+            ai_focus: None,
             shelf: Vec::new(),
             shelf_art: HashMap::new(),
             thumbs: shelf::Thumbs::new(hwnd),

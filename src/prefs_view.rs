@@ -24,7 +24,7 @@ const PAGE_ROW: f32 = 43.0;
 const PAGE_GAP: f32 = 5.0;
 const CONTROL_W: f32 = 230.0;
 const CONTROL_H: f32 = 28.0;
-const TAB_H: f32 = 31.0;
+const TAB_H: f32 = 29.0;
 const TAB_GAP: f32 = 3.0;
 /// Around it, for the moment it's a little larger than itself.
 const MARGIN: f32 = 20.0;
@@ -45,10 +45,11 @@ enum Tab {
     Ai,
     Extras,
     Keys,
+    News,
     About,
 }
 
-const TABS: [(Tab, &str, Icon); 15] = [
+const TABS: [(Tab, &str, Icon); 16] = [
     (Tab::General, "General", Icon::Gear),
     (Tab::Looks, "Appearance", Icon::Palette),
     (Tab::Motion, "Opening", Icon::Bolt),
@@ -63,6 +64,7 @@ const TABS: [(Tab, &str, Icon); 15] = [
     (Tab::Ai, "AI", Icon::Star),
     (Tab::Extras, "Extras", Icon::Globe),
     (Tab::Keys, "Shortcuts", Icon::Keyboard),
+    (Tab::News, "What's new", Icon::Refresh),
     (Tab::About, "About", Icon::Info),
 ];
 
@@ -106,6 +108,8 @@ enum Control {
     Slider(Slide, u32, u32, String),
     /// A button; none while there's nothing to do.
     Button(Option<&'static str>, Action),
+    /// Only a word, in its colour.
+    Tag(&'static str, u32),
 }
 
 struct Row {
@@ -365,16 +369,31 @@ impl App {
                 }
                 rows
             }
-            Tab::Notch => parts(Place::Closed).chain(parts(Place::Home)).collect(),
+            Tab::Notch => {
+                // An AI service's limits can only be there while it has a tab.
+                let without = |a: &Action| ai::ALL.iter().any(|w| *a == Action::Part(w.0.bar()) && !p.ai_wanted().contains(&w.0));
+                parts(Place::Closed).filter(|r| !matches!(&r.control, Control::Switch(_, a) if without(a))).chain(parts(Place::Home)).collect()
+            }
+            Tab::News => {
+                let row = |tag, colour| move |(name, note): &(&str, &'static str)| Row { name: name.to_string(), note: (*note).into(), control: Control::Tag(tag, colour) };
+                news::NEW.iter().map(row("New", CAMERA_GREEN)).chain(news::FIXED.iter().map(row("Fixed", WIFI_BLUE))).collect()
+            }
             Tab::Controls => parts(Place::Controls).collect(),
             Tab::Bar => part(Part::Bar).into_iter().chain([switch("Hide the top bar", "It comes out when the pointer reaches the top edge", p.bar_hides, Action::BarHides)]).chain(BAR_ITEMS.iter().map(|(item, _, name, note)| switch(name, note, p.bar.contains(item), Action::InBar(*item)))).collect(),
             Tab::Dock => {
-                let mut rows: Vec<Row> = [Part::Dock, Part::Start, Part::Previews, Part::Strips].into_iter().filter_map(part).collect();
+                let mut rows: Vec<Row> = [Part::Dock, Part::Start, Part::Tidy, Part::Previews, Part::Strips].into_iter().filter_map(part).collect();
                 rows.splice(1..1, [
                     switch("Hide the dock", if p.their_hiding == dock::Hides::Held { "Windows' taskbar hides too; that's off while the dock is here" } else { "It comes out when the pointer reaches the bottom edge" }, p.dock_hides, Action::DockHides),
                     switch("Show the whole window", "Rest on a window's picture to see the window itself", p.peeks, Action::Peeks),
                     switch("Middle click closes", "An app, or one window in its preview; Shift opens another", p.middle_closes, Action::MiddleCloses),
                 ]);
+                // How Start looks is under its switch, and gone with it.
+                let tidy = rows.iter().position(|r| matches!(r.control, Control::Switch(_, Action::Part(Part::Tidy)))).unwrap_or(0);
+                if p.has(Part::Start) {
+                    rows.insert(tidy, pills("Start layout", "Or click its name in Start", &start::LOOKS, p.start_look, Action::StartLook));
+                } else {
+                    rows.remove(tidy);
+                }
                 if p.has(Part::Dock) && p.has(Part::Start) {
                     rows.insert(2, switch("Start button", "In the dock, left of the apps", p.dock_start, Action::DockStart));
                 }
@@ -626,6 +645,10 @@ impl App {
                         spots.push((rect(l - y(9.0), control.top, r + y(9.0), control.bottom), Spot::Slide(*what)));
                     }
                     Control::Button(None, _) => {}
+                    Control::Tag(word, colour) => {
+                        self.ink(*colour, 0.95 * a);
+                        self.gfx.text(t, word, &fonts.time_right, rect(control.left, control.top, control.right - y(4.0), control.bottom), brush);
+                    }
                     Control::Button(Some(label), action) => {
                         let r = rect(control.right - y(150.0), control.top, control.right, control.bottom);
                         let spot = Spot::Do(action.clone());

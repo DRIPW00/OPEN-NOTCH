@@ -196,9 +196,7 @@ impl Desk {
                 }
                 // The installed apps.
                 'L' => {
-                    let mut found = apps::list().unwrap_or_default();
-                    found.sort_by_cached_key(|(app, _)| app.name.to_lowercase());
-                    vec![found.iter().map(|(a, _)| format!("{}\t{}\n", a.id, a.name)).collect::<String>().into()]
+                    vec![apps::sorted().unwrap_or_default().iter().map(apps::InstalledApp::line).collect::<String>().into()]
                 }
                 // What can be done with one: its ID and, if it's known, its program.
                 'J' => about.split_once('\t').map(|(id, target)| vec![crate::jump::look(id, Some(target).filter(|t| !t.is_empty()))]).unwrap_or_default(),

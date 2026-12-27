@@ -232,9 +232,9 @@ impl App {
         if full != self.covered_whole() {
             self.set_fullscreen(full);
         }
-        let focus = self.claude_present && claude::is_claude_window(GetForegroundWindow());
-        if focus != self.claude_focus {
-            self.claude_focus = focus;
+        let focus = self.ai_in_front(GetForegroundWindow());
+        if focus != self.ai_focus {
+            self.ai_focus = focus;
             self.update_stats_wanted();
             self.claude_resize();
         }

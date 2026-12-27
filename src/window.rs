@@ -807,14 +807,14 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         app.claude_present = signed_in;
                         app.after_shelf_change(before); // the page came or went
                     }
-                    let was_shown = app.claude_shown();
+                    let was_shown = app.ai_shown_closed();
                     app.claude_usage = app.claude.get();
                     if claude::should_warn(&app.claude_usage, &mut app.claude_warned) && app.prefs.has(Part::Limits) {
                         app.show_hud(Hud::Claude);
                     }
-                    if app.claude_shown() != was_shown {
+                    if app.ai_shown_closed() != was_shown {
                         app.claude_resize(); // first numbers turn the bar into the status
-                    } else if app.claude_focus || (app.hovered && app.page_kind() == Page::Claude) {
+                    } else if app.ai_focus == Some(ai::Who::Claude) || (app.hovered && app.page_kind() == Page::Claude) {
                         app.redraw();
                     }
                 });

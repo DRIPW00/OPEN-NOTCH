@@ -122,25 +122,6 @@ impl Monitor {
     }
 }
 
-/// Is this window the Claude desktop app (claude.exe)?
-pub fn is_claude_window(hwnd: HWND) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
-    unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
-        let mut buf = [0u16; 260];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-        let _ = CloseHandle(process);
-        ok && is_claude_exe(&String::from_utf16_lossy(&buf[..len as usize]))
-    }
-}
-
-pub(crate) fn is_claude_exe(path: &str) -> bool {
-    path.rsplit(['\\', '/']).next().is_some_and(|name| name.eq_ignore_ascii_case("claude.exe"))
-}
-
 /// Claude Code is signed in with a Claude account on this PC (the page hides otherwise;
 /// API-key sign-ins have no plan limits to show).
 pub fn present() -> bool {

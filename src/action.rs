@@ -72,6 +72,8 @@ pub(crate) enum Action {
     CityBox,
     Rates,
     ScreenTime,
+    /// Settings > Dock and Start: how Start is laid out.
+    StartLook(usize),
     /// Windows' own setting, for all of it.
     Transparency,
     /// Settings > Shortcuts: one of them, by its place in shortcuts::SHORTCUTS.

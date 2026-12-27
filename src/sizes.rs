@@ -124,7 +124,7 @@ impl App {
             return (w, h);
         }
         // Room for the timer beside the clock or the song.
-        let idle = self.hud.is_none() && h > BAR.1 && !self.prefs.edge.sideways() && !self.claude_shown();
+        let idle = self.hud.is_none() && h > BAR.1 && !self.prefs.edge.sideways() && !self.ai_shown_closed();
         let w = if idle && self.fancy() && self.prefs.has(Part::Chip) { w + self.timer.chip_w() } else { w };
         // In the top bar everything closed is the bar's own height, so nothing hangs below it.
         (w, if self.in_bar() { h.min(desk::BAR_H) } else { h })
@@ -164,11 +164,11 @@ impl App {
             (self.note.wide, toast::SIDE_SMALL.1)
         } else if self.hud.is_some() {
             if side { SIDE_CLOSED } else { HUD }
-        } else if self.covered && !self.prefs.always_show && !self.music_holds() && !self.claude_shown() {
+        } else if self.covered && !self.prefs.always_show && !self.music_holds() && !self.ai_shown_closed() {
             if side { (BAR.1, BAR.0) } else { BAR }
         } else if side {
             SIDE_CLOSED
-        } else if self.fancy() && self.music && !self.claude_shown() && (self.lyric_lines().is_some() || self.awaits_lyrics()) && self.current().is_some_and(|s| s.status == Status::Playing) {
+        } else if self.fancy() && self.music && !self.ai_shown_closed() && (self.lyric_lines().is_some() || self.awaits_lyrics()) && self.current().is_some_and(|s| s.status == Status::Playing) {
             LYRIC_CLOSED // room for the line being sung
         } else if !self.shelf.is_empty() {
             (CLOSED.0 + SHELF_CLOSED_EXTRA, CLOSED.1)
@@ -274,7 +274,7 @@ impl App {
         self.update_ticker(); // another page may have nothing on it that moves
         self.stats.set_wanted(self.hovered && self.page_kind() == Page::System);
         self.update_notes();
-        self.claude.set_fast(self.claude_focus || (self.hovered && self.page_kind() == Page::Claude));
+        self.claude.set_fast(self.ai_focus == Some(ai::Who::Claude) || (self.hovered && self.page_kind() == Page::Claude));
         self.ai.set_fast(self.hovered && (matches!(self.page_kind(), Page::Codex | Page::Copilot | Page::Antigravity) || self.page_kind() == Page::Claude && self.ai_together()));
     }
 

@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### New
+- **Start is tidy, and has layouts** (Redesigned desktop). It listed everything Windows has shortcuts for, manuals and uninstallers among your apps. Now:
+  - Only apps are shown. Manuals, websites, uninstallers and helper tools are left out, and still found by typing.
+  - Apps that belong together are in a folder, and so are Windows' own tools.
+  - Four layouts: **Icons**, **List** (by letter), **Groups** (Games, Chat, Music and video, Pictures, Internet, Work, Coding, Tools, Windows) and **Two sides** (all apps on the left, your pins on the right). Click the layout's name in Start, or pick one in Settings > Dock and Start. Tidy Start there switches the tidying off.
+- **What's new** in Settings: what this version brought and fixed, in a few plain words.
+- **Limits in place of the clock for every AI service** (new look): Codex, Copilot and Antigravity too, while their app is in front. With several open it's the one you're in. Each has its switch under Settings > On the notch, there while the service has a tab.
 - **OpenNotch tells you when there's a new version**: a dot on the gear, and a line in Settings > About. It looks each time it starts, and never installs anything by itself. Settings > About > Look for updates switches it off.
 - **Dock and notch in one piece** (new look, with the notch on the bottom edge and the dock on). The notch is the dock's right end: your apps on the left, the clock or the song on the right, one shape in the middle of the screen. The open card, a new song and a notification you point at come up out of that end, and the apps stay where they are. A dock that hides takes the notch with it.
 - **A new layout for the left and right edges** (new look). The tabs are a column beside the screen's edge that stays where it is, and every page is as wide as the next, with everything on it upright: a large cover on Music, the clock over the week on Home, all of Controls' buttons, your drives and screen time on System. The closed notch shows the time under the cover, where the song's title ran down sideways.
@@ -12,6 +18,7 @@
 - **Your own dock size** (Settings > Dock and Start): Height and Length. The icons share the room there is, so they get larger in a taller dock and smaller when there are many. Maximised windows end where the dock begins.
 
 ### Changed
+- **Redesigned desktop is on** from the start, and comes on once with this update if you had it off. Settings > General switches it off, and then it stays off.
 - A click on a tab further off goes straight there; the pages between no longer flash by (new look).
 - On the bottom edge a page stays above the tabs while the card opens, where it ran over them for a moment.
 - **Screen time is marked as in testing**, and stays off until you turn it on (Settings > Extras). How it counts has changed:

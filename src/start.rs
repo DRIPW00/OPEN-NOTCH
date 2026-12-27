@@ -1,7 +1,8 @@
 //! Start and search, in one window that takes shape in the middle of the screen. The Windows
 //! key opens it with your pinned apps and all the others; Windows+S with the search field
 //! alone. What's typed finds apps, Windows' settings and files. Only with the redesigned
-//! desktop on: otherwise both keys are Windows' own (keys.rs). Under the best match among the apps
+//! desktop on: otherwise both keys are Windows' own (keys.rs). What there is to show is laid out in one of
+//! four ways (`LOOKS`, `lay_out`), tidied by what sorting.rs says of each app. Under the best match among the apps
 //! is what else can be done with it: its own tasks and recent files, and what Windows offers.
 
 use super::*;
@@ -25,6 +26,20 @@ const CELL_H: f32 = 86.0;
 const ICON: f32 = 40.0;
 const HEAD: f32 = 30.0;
 const ROW: f32 = 46.0;
+/// An app or a folder in a list, and the letter over them.
+const LINE_H: f32 = 38.0;
+const LETTER_H: f32 = 26.0;
+/// Groups: how many boxes beside each other, the space between them, their first line and their icons.
+const BOXES: usize = 3;
+const BETWEEN: f32 = 10.0;
+const TITLE_H: f32 = 32.0;
+const SPOT_H: f32 = 56.0;
+const SPOTS: usize = 4;
+/// Two sides: how wide the list is, and how many pins there are in a row.
+const LEFT: f32 = 236.0;
+const SIDE_COLS: usize = 4;
+/// Icons on a folder.
+const MINIS: usize = 4;
 /// What can be done with the best match: two in a row, this tall and this far in.
 const DEED_H: f32 = 34.0;
 const DEED_IN: f32 = 44.0;
@@ -78,9 +93,59 @@ const SETTINGS: [(&str, &str, &str); 40] = [
     ("Windows Update", "windowsupdate", "updates"),
 ];
 
+/// How it's laid out with nothing typed (Settings > Dock and Start, or a click on its name in Start).
+pub(crate) const LOOKS: [&str; 4] = ["Icons", "List", "Groups", "Two sides"];
+
+/// What Start shows, and how.
+#[derive(Clone, Default)]
+pub(crate) struct Show {
+    pub(crate) pins: Vec<String>,
+    /// Which of `LOOKS`.
+    pub(crate) look: usize,
+    /// Without manuals and the like, and what belongs together in a folder.
+    pub(crate) tidy: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum What {
+    App(usize),
+    /// Several, to be opened: its name and what's in it.
+    Folder(String, Vec<usize>),
+    /// Out of the folder that's open.
+    Back(String),
+}
+
+/// Left, top, width and height.
+type Place = (f32, f32, f32, f32);
+
+/// All of it with nothing typed, in its place.
+#[derive(Default)]
+struct Laid {
+    /// (what, where, does it stay there while the rest is scrolled?)
+    things: Vec<(What, Place, bool)>,
+    heads: Vec<Head>,
+    /// Behind groups.
+    boxes: Vec<Place>,
+    long: f32,
+    /// How many aren't there because they're no apps.
+    left_out: usize,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct Head {
+    at: (f32, f32),
+    text: String,
+    still: bool,
+    /// The one with the layout's name at its other end.
+    look: bool,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 enum Want {
     App(String),
+    /// Start's own: open a folder or a group, or leave it.
+    Folder(String),
+    Back,
     /// Something else to do with an app.
     Deed(String, Deed),
     Page(String),
@@ -103,6 +168,8 @@ enum Deed {
 enum Spot {
     Entry(usize),
     Power(Power),
+    /// The next layout.
+    Look,
 }
 
 /// Something to open: a cell of the grid, or a row of the results.
@@ -112,8 +179,12 @@ struct Entry {
     detail: String,
     pic: Option<Arc<pics::Pic>>,
     icon: Option<Icon>,
-    /// Where it is, before scrolling: left, top, width, height.
+    /// Where it is, before scrolling: left, top, width, height. Its height says what it looks like.
     at: (f32, f32, f32, f32),
+    /// It isn't scrolled.
+    still: bool,
+    /// A folder's: the first of its apps.
+    minis: Vec<(String, Option<Arc<pics::Pic>>)>,
 }
 
 pub(crate) struct Start {
@@ -126,7 +197,13 @@ pub(crate) struct Start {
     front: HWND,
     typed: String,
     entries: Vec<Entry>,
-    heads: Vec<(f32, &'static str)>,
+    heads: Vec<Head>,
+    boxes: Vec<(f32, f32, f32, f32)>,
+    /// The folder or group that's open, and how far what's shown now has come in since it changed.
+    inside: Option<String>,
+    turn: Spring,
+    /// Where you were before you went into it: how far down, and on what.
+    before: Option<(f32, usize)>,
     /// How tall all of it is, and how far it's scrolled.
     long: f32,
     scroll: Spring,
@@ -193,7 +270,11 @@ fn find_pages(typed: &str) -> Vec<usize> {
 fn step(at: &[(f32, f32, f32, f32)], on: usize, (dx, dy): (i32, i32)) -> usize {
     let Some(from) = at.get(on) else { return 0 };
     if dy == 0 {
-        return (on as i32 + dx).clamp(0, at.len() as i32 - 1) as usize;
+        // The nearest beside it; at the end of a row the next, or the one before.
+        let beside = |a: &(f32, f32, f32, f32)| (a.0 - from.0) * dx as f32 > 1.0 && a.1 < from.1 + from.3 - 1.0 && a.1 + a.3 > from.1 + 1.0;
+        let far = |a: &(f32, f32, f32, f32)| ((a.0 - from.0).abs(), (a.1 + a.3 / 2.0 - from.1 - from.3 / 2.0).abs());
+        let near = (0..at.len()).filter(|i| beside(&at[*i])).min_by(|a, b| far(&at[*a]).partial_cmp(&far(&at[*b])).unwrap_or(std::cmp::Ordering::Equal));
+        return near.unwrap_or((on as i32 + dx).clamp(0, at.len() as i32 - 1) as usize);
     }
     let further = |a: &(f32, f32, f32, f32)| (a.1 - from.1) * dy as f32;
     let row = at.iter().map(further).filter(|d| *d > 1.0).fold(f32::MAX, f32::min);
@@ -224,27 +305,138 @@ fn rows(list: &mut [Entry], mut top: f32) -> f32 {
 
 /// Cells of the grid from `top` on, and where it ends.
 fn grid(n: usize, top: f32) -> (Vec<(f32, f32, f32, f32)>, f32) {
-    let w = (W - 2.0 * PAD) / COLS as f32;
-    let cell = |i: usize| (PAD + (i % COLS) as f32 * w, top + (i / COLS) as f32 * CELL_H, w, CELL_H);
-    ((0..n).map(cell).collect(), top + n.div_ceil(COLS) as f32 * CELL_H)
+    cells(n, (PAD, top), W - 2.0 * PAD, COLS, CELL_H)
 }
 
-/// What Start shows with nothing typed.
-fn listed(all: &[apps::InstalledApp], pins: &[String]) -> [(&'static str, Vec<usize>); 2] {
+/// `n` places `cols` in a row, from `(left, top)` on, `wide` in all, and where they end.
+fn cells(n: usize, (left, top): (f32, f32), wide: f32, cols: usize, h: f32) -> (Vec<(f32, f32, f32, f32)>, f32) {
+    let w = wide / cols as f32;
+    ((0..n).map(|i| (left + (i % cols) as f32 * w, top + (i / cols) as f32 * h, w, h)).collect(), top + n.div_ceil(cols) as f32 * h)
+}
+
+/// The apps that are shown, and in how many cases something isn't an app.
+fn shown(all: &[apps::InstalledApp], show: &Show) -> (Vec<usize>, usize) {
     let names: Vec<&str> = all.iter().map(|a| a.name.as_str()).collect();
-    let pinned = pins.iter().filter_map(|id| all.iter().position(|a| a.id.eq_ignore_ascii_case(id))).collect();
-    [("Pinned", pinned), ("All apps", apps::find(&names, ""))]
+    if !show.tidy {
+        return (apps::find(&names, ""), 0);
+    }
+    let there: Vec<usize> = (0..all.len()).filter(|i| !all[*i].sort.aside).collect();
+    let less = all.len() - there.len();
+    (there, less)
+}
+
+/// By name, those of one folder as one. A folder with a single app in it is that app, as in Windows' Start.
+fn things(all: &[apps::InstalledApp], there: &[usize], tidy: bool) -> Vec<What> {
+    let mut out: Vec<(String, What)> = Vec::new();
+    for i in there {
+        let folder = &all[*i].sort.folder;
+        let mates = || there.iter().copied().filter(|j| all[*j].sort.folder == *folder);
+        if !tidy || folder.is_empty() || mates().count() < 2 {
+            out.push((all[*i].name.to_lowercase(), What::App(*i)));
+        } else if mates().next() == Some(*i) {
+            out.push((folder.to_lowercase(), What::Folder(folder.clone(), mates().collect())));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.into_iter().map(|o| o.1).collect()
+}
+
+fn called<'a>(all: &'a [apps::InstalledApp], what: &'a What) -> &'a str {
+    match what {
+        What::App(i) => &all[*i].name,
+        What::Folder(name, _) | What::Back(name) => name,
+    }
+}
+
+/// What Start shows with nothing typed, all in its place. `inside`: the folder or group that's open.
+fn lay_out(all: &[apps::InstalledApp], show: &Show, inside: Option<&str>) -> Laid {
+    let mut laid = Laid::default();
+    let (there, less) = shown(all, show);
+    let wide = W - 2.0 * PAD;
+    let head = |text: &str, at, still, look| Head { at, text: text.into(), still, look };
+    let groups = || sorting::GROUPS.iter().enumerate().map(|(g, name)| (*name, there.iter().copied().filter(|i| all[*i].sort.group == g).collect::<Vec<_>>())).filter(|g| !g.1.is_empty());
+    if let Some(name) = inside {
+        let mut within: Vec<usize> = groups().find(|g| show.look == 2 && g.0 == name).map(|g| g.1).unwrap_or_default();
+        if within.is_empty() {
+            within = there.iter().copied().filter(|i| all[*i].sort.folder == name).collect();
+        }
+        let (cells, end) = grid(within.len(), ROW + 6.0);
+        laid.things = [(What::Back(name.into()), (PAD, 0.0, wide, ROW), false)].into_iter().chain(within.into_iter().map(What::App).zip(cells).map(|(w, at)| (w, at, false))).collect();
+        laid.long = end + 6.0;
+        return laid;
+    }
+    let pinned: Vec<usize> = show.pins.iter().filter_map(|id| all.iter().position(|a| a.id.eq_ignore_ascii_case(id))).collect();
+    let mut top = 0.0;
+    if show.look == 3 {
+        // They stay beside the list; the ones there's no room for are in it all the same.
+        let left = PAD + LEFT + 16.0;
+        let rows = ((H - FOOT - TOP - HEAD) / CELL_H) as usize;
+        laid.heads.push(head("Pinned", (left + 8.0, 0.0), true, false));
+        let (cells, _) = cells(pinned.len().min(rows * SIDE_COLS), (left, HEAD), W - PAD - left, SIDE_COLS, CELL_H);
+        laid.things.extend(pinned.iter().map(|i| What::App(*i)).zip(cells).map(|(w, at)| (w, at, true)));
+    } else if !pinned.is_empty() {
+        laid.heads.push(head("Pinned", (PAD + 8.0, 0.0), false, false));
+        let (cells, end) = grid(pinned.len(), HEAD);
+        laid.things.extend(pinned.iter().map(|i| What::App(*i)).zip(cells).map(|(w, at)| (w, at, false)));
+        top = end + 6.0;
+    }
+    if there.is_empty() {
+        laid.long = top;
+        return laid;
+    }
+    laid.heads.push(head(if show.look == 2 { "Groups" } else { "All apps" }, (PAD + 8.0, top), false, true));
+    top += HEAD;
+    match show.look {
+        2 => {
+            let w = (wide - (BOXES - 1) as f32 * BETWEEN) / BOXES as f32;
+            let h = TITLE_H + SPOT_H + 8.0;
+            let n = groups().count();
+            for (k, (name, mut within)) in groups().enumerate() {
+                let (x, y) = (PAD + (k % BOXES) as f32 * (w + BETWEEN), top + (k / BOXES) as f32 * (h + BETWEEN));
+                laid.boxes.push((x, y, w, h));
+                laid.things.push((What::Folder(name.into(), within.clone()), (x, y, w, TITLE_H), false));
+                // Those you've pinned first, then those that stand by themselves: you know them.
+                within.sort_by_key(|i| (!pinned.contains(i), !all[*i].sort.folder.is_empty()));
+                let (spots, _) = cells(SPOTS, (x + 6.0, y + TITLE_H), w - 12.0, SPOTS, SPOT_H);
+                let alone = if within.len() > SPOTS { SPOTS - 1 } else { within.len() };
+                laid.things.extend(within[..alone].iter().zip(&spots).map(|(i, at)| (What::App(*i), *at, false)));
+                if within.len() > SPOTS {
+                    laid.things.push((What::Folder(name.into(), within.split_off(alone)), spots[alone], false));
+                }
+            }
+            top += n.div_ceil(BOXES) as f32 * (h + BETWEEN);
+        }
+        1 | 3 => {
+            let (wide, cols) = if show.look == 1 { (wide, 2) } else { (LEFT, 1) };
+            let list = things(all, &there, show.tidy);
+            let letter = |w: &What| called(all, w).chars().next().filter(|c| c.is_alphabetic()).map_or("#".to_string(), |c| c.to_uppercase().collect());
+            for some in list.chunk_by(|a, b| letter(a) == letter(b)) {
+                laid.heads.push(head(&letter(&some[0]), (PAD + 8.0, top), false, false));
+                let (cells, end) = cells(some.len(), (PAD, top + LETTER_H), wide, cols, LINE_H);
+                laid.things.extend(some.iter().cloned().zip(cells).map(|(w, at)| (w, at, false)));
+                top = end + 4.0;
+            }
+        }
+        _ => {
+            let list = things(all, &there, show.tidy);
+            let (cells, end) = grid(list.len(), top);
+            laid.things.extend(list.into_iter().zip(cells).map(|(w, at)| (w, at, false)));
+            top = end;
+        }
+    }
+    laid.left_out = less;
+    laid.long = top + if less > 0 { HEAD } else { 0.0 } + 6.0;
+    laid
 }
 
 /// Those of them you see before scrolling.
-pub(crate) fn first_view(all: &[apps::InstalledApp], pins: &[String]) -> Vec<usize> {
-    let (mut top, mut out) = (0.0, Vec::new());
-    for (_, list) in listed(all, pins).into_iter().filter(|l| !l.1.is_empty()) {
-        let (cells, end) = grid(list.len(), top + HEAD);
-        out.extend(list.into_iter().zip(cells).filter(|(_, at)| at.1 < H - FOOT - TOP).map(|(i, _)| i));
-        top = end + 6.0;
-    }
-    out
+pub(crate) fn first_view(all: &[apps::InstalledApp], show: &Show) -> Vec<usize> {
+    let seen = lay_out(all, show, None).things.into_iter().filter(|t| t.1 .1 < H - FOOT - TOP);
+    seen.flat_map(|t| match t.0 {
+        What::App(i) => vec![i],
+        What::Folder(_, within) if t.1 .3 != TITLE_H => within.into_iter().take(MINIS).collect(),
+        _ => Vec::new(),
+    }).collect()
 }
 
 impl App {
@@ -262,13 +454,16 @@ impl App {
         if let Some(start) = &mut self.start {
             start.back(search, front); // it was closing
         } else {
+            if self.desk.is_none() {
+                return;
+            }
             let Ok(start) = self.new_start(search, front) else { return };
             self.start = Some(start);
         }
         let Some(hwnd) = self.start.as_ref().map(|s| s.sheet.hwnd) else { return };
         self.in_use();
         if let Some(desk) = &self.desk {
-            apps::load(&desk.apps, self.pins(), true, desk.sheet.hwnd, WM_MENU);
+            apps::load(&desk.apps, self.show(), true, desk.sheet.hwnd, WM_MENU);
             winsettings::load(desk.sheet.hwnd, WM_MENU);
         }
         self.fill_start(true);
@@ -309,7 +504,6 @@ impl App {
     }
 
     unsafe fn new_start(&self, search: bool, front: HWND) -> Result<Start> {
-        let desk = self.desk.as_ref().ok_or(E_FAIL)?;
         let s = self.dpi_scale;
         let mut sheet = Sheet::new(w!("OpenNotchStart"), start_proc, WINDOW_EX_STYLE(0))?;
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -327,6 +521,10 @@ impl App {
             typed: String::new(),
             entries: Vec::new(),
             heads: Vec::new(),
+            boxes: Vec::new(),
+            inside: None,
+            turn: Spring::new(100.0),
+            before: None,
             long: 0.0,
             scroll: Spring::new(0.0),
             tall: Spring::new(if search { TOP + 34.0 } else { H }),
@@ -342,7 +540,7 @@ impl App {
             note: None,
             spots: Vec::new(),
             _floor: if self.covered_whole() && !self.game { self.floor(m).ok() } else { None },
-            files: Finder::start(desk.sheet.hwnd, WM_MENU),
+            files: Finder::start(self.desk.as_ref().map(|d| d.sheet.hwnd).unwrap_or_default(), WM_MENU),
             user: std::env::var("USERNAME").unwrap_or_default(),
             face: face(),
         })
@@ -390,42 +588,70 @@ impl App {
         self.prefs.pins.clone().unwrap_or_else(|| self.desk.as_ref().map(|d| d.dock.ids()).unwrap_or_default())
     }
 
+    /// What Start shows with nothing typed, and how.
+    pub(crate) fn show(&self) -> Show {
+        Show { pins: self.pins(), look: self.prefs.start_look, tidy: self.prefs.has(Part::Tidy) }
+    }
+
+    /// Another layout.
+    pub(crate) unsafe fn set_start_look(&mut self, look: usize) {
+        self.prefs.start_look = look % LOOKS.len();
+        self.prefs.save();
+        self.start_turns(None);
+        self.prefs_changed();
+    }
+
+    /// Into a folder or group, out of it, or on to another layout: what's shown now comes in anew.
+    unsafe fn start_turns(&mut self, inside: Option<String>) {
+        let Some(start) = &mut self.start else { return };
+        // Back to where you were; or in it, on the first after the way back.
+        let into = inside.is_some();
+        let was = std::mem::replace(&mut start.before, into.then_some((start.scroll.target, start.on)));
+        let (scroll, on) = if into { (0.0, 1) } else { was.unwrap_or_default() };
+        start.inside = inside;
+        start.turn = Spring::new(0.0);
+        start.turn.set_target(100.0, MOVE);
+        self.fill_start(true);
+        if let Some(start) = &mut self.start {
+            start.scroll = Spring::new(scroll);
+            start.on = on.min(start.entries.len().saturating_sub(1));
+            start.aim();
+            start.hurry();
+        }
+        let _ = self.draw_start();
+    }
+
     /// Lay out what there is to show. `fresh`: for something newly typed, from its top.
     unsafe fn fill_start(&mut self, fresh: bool) {
-        let pins = self.pins();
+        let show = self.show();
+        let pins = &show.pins;
         // What's chosen stays so when something comes in above it.
         let chosen = self.start.as_ref().filter(|_| !fresh).and_then(|s| s.entries.get(s.on)).map(|e| e.want.clone());
         let Some(desk) = &self.desk else { return };
         let Some(start) = &mut self.start else { return };
         let all = desk.apps.lock().map(|a| a.clone()).unwrap_or_default();
         let names: Vec<&str> = all.iter().map(|a| a.name.as_str()).collect();
-        let app = |i: usize, at| Entry { want: Want::App(all[i].id.clone()), name: all[i].name.clone(), detail: String::new(), pic: all[i].pic.clone().or_else(|| desk.dock.button(&all[i].id)?.pic.clone()), icon: None, at };
-        (start.entries, start.heads) = (Vec::new(), Vec::new());
+        let pic = |i: usize| all[i].pic.clone().or_else(|| desk.dock.button(&all[i].id)?.pic.clone());
+        let app = |i: usize, at| an_app(&all[i], pic(i), at);
+        (start.entries, start.heads, start.boxes) = Default::default();
         let mut top = 0.0;
         if start.typed.trim().is_empty() {
             if !start.search {
-                for (head, list) in listed(&all, &pins) {
-                    if list.is_empty() {
-                        continue;
-                    }
-                    start.heads.push((top, head));
-                    let (cells, end) = grid(list.len(), top + HEAD);
-                    start.entries.extend(list.into_iter().zip(cells).map(|(i, at)| app(i, at)));
-                    top = end + 6.0;
-                }
+                top = start.put(lay_out(&all, &show, start.inside.as_deref()), &all, &pic);
             }
         } else {
+            start.inside = None;
             let mut put = |head: &'static str, mut list: Vec<Entry>| {
                 if list.is_empty() {
                     return;
                 }
-                start.heads.push((top, head));
+                start.heads.push(Head { at: (PAD + 8.0, top), text: head.into(), still: false, look: false });
                 top = rows(&mut list, top + HEAD) + 6.0;
                 start.entries.extend(list);
             };
             let none = (0.0, 0.0, 0.0, 0.0);
             // What it comes to, before anything else: Enter copies it.
-            let answer = |name: String, detail: String, want| Entry { want, name, detail, pic: None, icon: None, at: none };
+            let answer = |name: String, detail: String, want| Entry { want, name, detail, pic: None, icon: None, at: none, still: false, minis: Vec::new() };
             let found = answers::answer(&start.typed, when::unix_now()).map(|a| answer(a.say, format!("{}  ·  Enter copies it", a.how), Want::Answer(Some(a.copy))));
             let found = found.or_else(|| {
                 let money = answers::money(&start.typed)?;
@@ -440,7 +666,9 @@ impl App {
                 })
             });
             put("Answer", found.into_iter().collect());
-            let mut found: Vec<Entry> = apps::find(&names, &start.typed).into_iter().take(APPS).map(|i| app(i, none)).collect();
+            let mut found = apps::find(&names, &start.typed);
+            found.sort_by_key(|i| all[*i].sort.aside); // an app before its manual
+            let mut found: Vec<Entry> = found.into_iter().take(APPS).map(|i| app(i, none)).collect();
             match found.first().map(|e| e.want.clone()) {
                 Some(Want::App(id)) => {
                     if start.best.as_ref().is_none_or(|b| b.0 != id) {
@@ -457,7 +685,7 @@ impl App {
                 _ => start.best = None,
             }
             put("Apps", found);
-            let page = |(name, page): (&str, &str)| Entry { want: Want::Page(page.to_string()), name: name.to_string(), detail: "Windows settings".into(), pic: None, icon: None, at: none };
+            let page = |(name, page): (&str, &str)| Entry { want: Want::Page(page.to_string()), name: name.to_string(), detail: "Windows settings".into(), pic: None, icon: None, at: none, still: false, minis: Vec::new() };
             let index = winsettings::all();
             // Until Windows' own index has been read, or without one: the most usual pages.
             let found: Vec<_> = if index.is_empty() {
@@ -466,7 +694,7 @@ impl App {
                 winsettings::find(&index, &start.typed).into_iter().take(PAGES).map(|i| (index[i].name, index[i].page)).collect()
             };
             put("Settings", found.into_iter().map(page).collect());
-            let file = |f: finder::Found| Entry { detail: f.path.rsplit_once('\\').map(|(folder, _)| folder.to_string()).unwrap_or_default(), want: Want::File(f.path), name: f.name, pic: f.pic, icon: None, at: none };
+            let file = |f: finder::Found| Entry { detail: f.path.rsplit_once('\\').map(|(folder, _)| folder.to_string()).unwrap_or_default(), want: Want::File(f.path), name: f.name, pic: f.pic, icon: None, at: none, still: false, minis: Vec::new() };
             put("Files", start.files.found(&start.typed).into_iter().map(file).collect());
         }
         start.long = top;
@@ -491,10 +719,10 @@ impl App {
     pub(crate) unsafe fn step_start(&mut self, dt: f32) -> bool {
         let Some(start) = &mut self.start else { return false };
         let gliding = start.glide.step(dt);
-        if !start.pour.step(dt) && start.scroll.is_settled() && start.tall.is_settled() && !gliding {
+        if !start.pour.step(dt) && start.scroll.is_settled() && start.tall.is_settled() && start.turn.is_settled() && !gliding {
             return false;
         }
-        for spring in [&mut start.scroll, &mut start.tall] {
+        for spring in [&mut start.scroll, &mut start.tall, &mut start.turn] {
             spring.step(dt);
         }
         if start.pour.gone() {
@@ -559,26 +787,54 @@ impl App {
             let shift = y(TOP - scroll);
             let moved = |m: &Matrix3x2, dy: f32| Matrix3x2 { M32: m.M32 + dy * m.M22, ..*m };
             t.SetTransform(&moved(&whole, shift));
-            self.arriving(t, (row(1).0, 0.0), || {
+            // After a turn each comes in a little later than the one before it, as when it opens.
+            let turned = |n: usize| ((start.turn.value / 100.0) * 1.5 - 0.04 * n.min(12) as f32).clamp(0.0, 1.0);
+            self.arriving(t, (row(1).0 * turned(0), 0.0), || {
+                for (x, top, w, h) in &start.boxes {
+                    self.ink(0xFFFFFF, 0.06);
+                    self.round_box(t, brush, rect(y(*x), y(*top), y(x + w), y(top + h)), 14.0);
+                }
                 self.draw_lit(t, brush, &start.glide, 14.0);
-                for (top, head) in &start.heads {
-                    self.ink(0xFFFFFF, 0.55);
-                    self.gfx.text(t, head, &fonts.pill, rect(y(PAD + 8.0), y(*top), y(W - PAD), y(top + HEAD)), brush);
+                for head in &start.heads {
+                    let (x, top) = (head.at.0, head.at.1 + if head.still { scroll } else { 0.0 });
+                    let (font, deep) = if head.text.chars().count() == 1 { (&fonts.pill, LETTER_H) } else if head.at.1 > 0.0 && head.text.len() > 40 { (&fonts.time, HEAD) } else { (&fonts.pill, HEAD) };
+                    self.ink(0xFFFFFF, if deep == HEAD && head.text.len() > 40 { 0.4 } else { 0.55 });
+                    self.gfx.text(t, &head.text, font, rect(y(x), y(top), y(W - PAD), y(top + deep)), brush);
+                    if head.look {
+                        let on = start.hover == Some(Spot::Look);
+                        self.ink(0xFFFFFF, if on { 1.0 } else { 0.55 });
+                        self.gfx.text(t, &format!("Layout: {}", LOOKS[self.prefs.start_look]), &fonts.time_right, rect(y(W - PAD - 190.0), y(top), y(W - PAD - 24.0), y(top + HEAD)), brush);
+                        self.gfx.icon(t, Icon::ChevronRight, y(W - PAD - 14.0), y(top + HEAD / 2.0), y(11.0), brush);
+                        let at = TOP + top - scroll;
+                        if at >= TOP - 4.0 && at + HEAD <= bottom {
+                            spots.push((rect(ox + y(W - PAD - 150.0), oy + y(at), ox + y(W - PAD), oy + y(at + HEAD)), Spot::Look));
+                        }
+                    }
                 }
             });
             let view = (scroll - CELL_H, scroll + bottom - TOP);
             let mut seen = 0;
             for (i, e) in start.entries.iter().enumerate() {
                 let (x, top, w, h) = e.at;
+                let top = if e.still { top + scroll } else { top };
                 if top < view.0 || top > view.1 {
                     continue;
                 }
                 // From the first corner to the last when it opens.
                 let grid = h == CELL_H;
-                let (enter, dy) = row(1 + if grid { seen / COLS + seen % COLS } else { seen });
+                let nth = match h {
+                    CELL_H => seen / COLS + seen % COLS,
+                    // A group's all at once, and lines by how far down they are.
+                    TITLE_H | SPOT_H => ((top - scroll).max(0.0) / (TITLE_H + SPOT_H + 8.0 + BETWEEN) + (x - PAD) / (W / BOXES as f32)) as usize,
+                    LINE_H => ((top - scroll).max(0.0) / LINE_H) as usize,
+                    _ => seen,
+                };
+                let (enter, dy) = row(1 + nth);
+                let come = turned(nth);
+                let (enter, dy) = (enter * come, dy + (1.0 - come) * 14.0);
                 seen += 1;
                 let deed = h == DEED_H;
-                let (cx, cy, size) = if grid { (x + w / 2.0, top + 12.0 + ICON / 2.0, ICON) } else if deed { (x + 18.0, top + h / 2.0, 18.0) } else { (x + 26.0, top + h / 2.0, 26.0) };
+                let (cx, cy, size) = if grid { (x + w / 2.0, top + 12.0 + ICON / 2.0, ICON) } else if h == SPOT_H { (x + w / 2.0, top + h / 2.0, 34.0) } else if deed { (x + 18.0, top + h / 2.0, 18.0) } else if h == LINE_H { (x + 22.0, top + h / 2.0, 22.0) } else { (x + 26.0, top + h / 2.0, 26.0) };
                 // The chosen one stands out a little.
                 let chosen = if i == start.on { start.glide.strength() } else { 0.0 };
                 let rest = y(size).round();
@@ -586,7 +842,19 @@ impl App {
                 let mid = (y(cx), y(cy + dy));
                 let r = rect(mid.0 - half, mid.1 - half, mid.0 + half, mid.1 + half);
                 let cy = cy + dy;
-                if let Some(icon) = e.icon {
+                if h == TITLE_H {
+                    // Only its words, below.
+                } else if matches!(e.want, Want::Folder(_)) {
+                    self.ink(0xFFFFFF, 0.1 * enter);
+                    self.round_box(t, brush, r, size * 0.28);
+                    // Two by two, on whole pixels.
+                    let (small, step) = ((rest * 0.36).round(), (rest * 0.42).round());
+                    let first = ((r.left + r.right - step - small) / 2.0, (r.top + r.bottom - step - small) / 2.0);
+                    for (k, (_, pic)) in e.minis.iter().enumerate() {
+                        let (l, u) = ((first.0 + (k % 2) as f32 * step).round(), (first.1 + (k / 2) as f32 * step).round());
+                        self.draw_pic(t, brush, pic.as_deref(), "", rect(l, u, l + small, u + small), enter);
+                    }
+                } else if let Some(icon) = e.icon {
                     self.ink(0xFFFFFF, 0.75 * enter);
                     self.gfx.icon(t, icon, y(cx), y(cy), y(15.0), brush);
                 } else if matches!(e.want, Want::Page(_) | Want::Answer(_) | Want::Extras) {
@@ -596,7 +864,22 @@ impl App {
                     self.draw_pic(t, brush, e.pic.as_deref(), &e.name, r, enter);
                 }
                 self.ink(0xFFFFFF, 0.92 * enter);
-                if grid {
+                if h == SPOT_H {
+                    // Its name is said at the bottom, once it's pointed at.
+                } else if h == TITLE_H {
+                    self.gfx.text(t, &e.name, &fonts.pill, rect(y(x + 12.0), y(top + 2.0), y(x + w - 40.0), y(top + h)), brush);
+                    self.ink(0xFFFFFF, 0.45 * enter);
+                    self.gfx.text(t, &e.detail, &fonts.time_right, rect(y(x + w - 60.0), y(top + 2.0), y(x + w - 26.0), y(top + h)), brush);
+                    self.gfx.icon(t, Icon::ChevronRight, y(x + w - 16.0), y(top + h / 2.0 + 1.0), y(10.0), brush);
+                } else if h == LINE_H {
+                    let folder = matches!(e.want, Want::Folder(_));
+                    self.gfx.text(t, &e.name, &fonts.bubble_text, rect(y(x + 42.0), y(top + dy), y(x + w - if folder { 48.0 } else { 8.0 }), y(top + dy + h)), brush);
+                    if folder {
+                        self.ink(0xFFFFFF, 0.45 * enter);
+                        self.gfx.text(t, &e.detail, &fonts.time_right, rect(y(x + w - 60.0), y(top + dy), y(x + w - 26.0), y(top + dy + h)), brush);
+                        self.gfx.icon(t, Icon::ChevronRight, y(x + w - 16.0), y(top + dy + h / 2.0), y(10.0), brush);
+                    }
+                } else if grid {
                     self.gfx.text(t, &e.name, &fonts.small_center, rect(y(x + 5.0), y(top + 58.0), y(x + w - 5.0), y(top + 78.0)), brush);
                 } else if deed {
                     let sure = matches!(&e.want, Want::Deed(id, Deed::Verb(Verb::Uninstall)) if start.unsure.is(id));
@@ -654,7 +937,9 @@ impl App {
                     let first: String = start.user.chars().take(1).flat_map(char::to_uppercase).collect();
                     self.gfx.text(t, &first, &fonts.ring_value, face, brush);
                 }
-                let hint = start.note.unwrap_or("Right-click an app for more");
+                // In a group an app has no name beside it.
+                let nameless = |i: usize| start.entries.get(i).filter(|e| e.at.3 == SPOT_H && start.note.is_none()).map(|e| e.name.as_str());
+                let hint = start.note.or(match start.hover { Some(Spot::Entry(i)) => nameless(i), _ => nameless(start.on).filter(|_| start.glide.strength() > 0.5) }).unwrap_or("Right-click an app for more");
                 self.ink(0xFFFFFF, 0.92);
                 self.gfx.text(t, &start.user, &fonts.pill, rect(y(PAD + 46.0), y(mid - 17.0), y(300.0), y(mid + 1.0)), brush);
                 self.ink(0xFFFFFF, 0.45);
@@ -730,6 +1015,7 @@ impl App {
             }
             _ if right => {}
             Some(Spot::Entry(i)) => self.start_open(i),
+            Some(Spot::Look) => self.set_start_look(self.prefs.start_look + 1),
             Some(Spot::Power(what)) if what.asks() && !start.sure.go_ahead(what, Instant::now(), apps::double_click()) => {
                 let _ = self.draw_start();
             }
@@ -765,6 +1051,8 @@ impl App {
         let Some((want, name)) = self.start.as_ref().and_then(|s| s.entries.get(i)).map(|e| (e.want.clone(), e.name.clone())) else { return };
         match &want {
             Want::Answer(None) => return,
+            Want::Folder(name) => return self.start_turns(Some(name.clone())),
+            Want::Back => return self.start_turns(None),
             // Start stays open for these two.
             Want::Deed(id, Deed::PinStart) => return self.toggle_pin(id.clone()),
             Want::Deed(id, Deed::PinDock) => {
@@ -796,7 +1084,7 @@ impl App {
                 }
             }
             Want::Extras => self.show_extras(),
-            Want::Deed(..) => {}
+            Want::Deed(..) | Want::Folder(_) | Want::Back => {}
             Want::App(id) => {
                 apps::start(&id);
                 self.dock_hop(&id);
@@ -813,6 +1101,7 @@ impl App {
                 start.typed.clear();
                 return self.fill_start(true);
             }
+            VK_ESCAPE if start.inside.is_some() => return self.start_turns(None),
             VK_ESCAPE => return self.close_start(true),
             VK_RETURN => {
                 let on = start.on;
@@ -824,10 +1113,11 @@ impl App {
             VK_RIGHT => (1, 0),
             _ => return,
         };
-        let at: Vec<_> = start.entries.iter().map(|e| e.at).collect();
+        let by_hand = start.scroll.target;
+        let at: Vec<_> = start.entries.iter().map(|e| if e.still { (e.at.0, e.at.1 + by_hand, e.at.2, e.at.3) } else { e.at }).collect();
         start.on = step(&at, start.on, by);
         // Bring it into view.
-        if let Some((_, top, _, h)) = at.get(start.on) {
+        if let Some((_, top, _, h)) = at.get(start.on).filter(|_| !start.entries[start.on].still) {
             let room = start.bottom() - TOP;
             let to = start.scroll.target.clamp((top + h - room).max(0.0), if start.on < COLS { 0.0f32.max(top + h - room) } else { (top - HEAD).max(0.0) }.max((top + h - room).max(0.0)));
             start.scroll.set_target(to, MOVE);
@@ -843,6 +1133,7 @@ impl App {
         let to = (start.scroll.target - delta as f32 / 120.0 * CELL_H).clamp(0.0, most);
         start.scroll.set_target(to, MOVE);
         start.hurry();
+        start.aim(); // what's lit may be beside the list, and stay
         self.start_animation();
     }
 
@@ -850,6 +1141,7 @@ impl App {
         let Some(start) = self.start.as_mut().filter(|s| !s.pour.closing()) else { return };
         match c {
             '\u{8}' if start.typed.pop().is_some() => {}
+            '\u{8}' if start.inside.is_some() => return self.start_turns(None),
             c if !c.is_control() && start.typed.chars().count() < 60 && !(c == ' ' && start.typed.is_empty()) => start.typed.push(c),
             _ => return,
         }
@@ -863,7 +1155,7 @@ impl App {
 
 /// What can be done with an app besides opening it.
 fn deeds(id: &str, known: &jump::Found, in_start: bool, docked: bool) -> Vec<Entry> {
-    let one = |deed, icon, name: &str| Entry { want: Want::Deed(id.to_string(), deed), name: name.to_string(), detail: String::new(), pic: None, icon: Some(icon), at: (0.0, 0.0, 0.0, 0.0) };
+    let one = |deed, icon, name: &str| Entry { want: Want::Deed(id.to_string(), deed), name: name.to_string(), detail: String::new(), pic: None, icon: Some(icon), at: (0.0, 0.0, 0.0, 0.0), still: false, minis: Vec::new() };
     let verb = |v: Verb| known.verbs.contains(&v).then(|| one(Deed::Verb(v), menu::verb_name(v).0, menu::verb_name(v).1));
     let mut out: Vec<Entry> = known.lines.iter().filter_map(|l| Some(Entry { pic: l.pic.clone(), icon: l.pic.is_none().then_some(Icon::ChevronRight), ..one(Deed::Own(l.at?), Icon::Clip, &l.name) })).take(OWN).collect();
     out.extend([Verb::Admin, Verb::Folder].into_iter().filter_map(verb));
@@ -873,7 +1165,29 @@ fn deeds(id: &str, known: &jump::Found, in_start: bool, docked: bool) -> Vec<Ent
     out
 }
 
+fn an_app(app: &apps::InstalledApp, pic: Option<Arc<pics::Pic>>, at: (f32, f32, f32, f32)) -> Entry {
+    Entry { want: Want::App(app.id.clone()), name: app.name.clone(), detail: String::new(), pic, icon: None, at, still: false, minis: Vec::new() }
+}
+
 impl Start {
+    /// Everything with nothing typed, as it was laid out, and how tall that is.
+    fn put(&mut self, laid: Laid, all: &[apps::InstalledApp], pic: &dyn Fn(usize) -> Option<Arc<pics::Pic>>) -> f32 {
+        self.entries = laid.things.into_iter().map(|(what, at, still)| match what {
+            What::App(i) => Entry { still, ..an_app(&all[i], pic(i), at) },
+            What::Folder(name, within) => {
+                let minis = within.iter().take(MINIS).map(|i| (all[*i].id.clone(), pic(*i))).collect();
+                Entry { want: Want::Folder(name.clone()), name, detail: within.len().to_string(), pic: None, icon: None, at, still, minis }
+            }
+            What::Back(name) => Entry { want: Want::Back, name, detail: "Esc goes back".into(), pic: None, icon: Some(Icon::ChevronLeft), at, still, minis: Vec::new() },
+        }).collect();
+        (self.heads, self.boxes) = (laid.heads, laid.boxes);
+        if laid.left_out > 0 {
+            let text = format!("{} manuals, websites and uninstallers aren't here. Type their name to find them.", laid.left_out);
+            self.heads.push(Head { at: (PAD + 8.0, laid.long - HEAD - 2.0), text, still: false, look: false });
+        }
+        laid.long
+    }
+
     /// Opened again while it was closing: it turns round where it is, as empty as a new one. It may have
     /// been Start and be a search now, or the other way.
     fn back(&mut self, search: bool, front: HWND) {
@@ -881,6 +1195,7 @@ impl Start {
         (self.search, self.front) = (search, front);
         self.typed.clear();
         (self.best, self.note, self.hover, self.pressed) = (None, None, None, None);
+        (self.inside, self.turn, self.before) = (None, Spring::new(100.0), None);
         (self.sure, self.unsure) = (Asked::default(), Asked::default());
         self.scroll = Spring::new(0.0);
         self.tall.set_target(if search { TOP + 34.0 } else { H }, MOVE);
@@ -894,16 +1209,21 @@ impl Start {
     /// Pictures that aren't there yet: first those you're looking at.
     fn hurry(&self) {
         let (from, to) = (self.scroll.target, self.scroll.target + self.bottom() - TOP);
-        let seen = self.entries.iter().filter(|e| e.pic.is_none() && e.at.1 < to && e.at.1 + e.at.3 > from);
-        apps::sooner(seen.filter_map(|e| if let Want::App(id) = &e.want { Some(id.clone()) } else { None }).collect());
+        let seen = self.entries.iter().filter(|e| e.still || e.at.1 < to && e.at.1 + e.at.3 > from);
+        apps::sooner(seen.flat_map(|e| match &e.want {
+            Want::App(id) if e.pic.is_none() => vec![id.clone()],
+            _ => e.minis.iter().filter(|m| m.1.is_none()).map(|m| m.0.clone()).collect(),
+        }).collect());
     }
 
     /// Send the highlight to the chosen one.
     fn aim(&mut self) {
         // The text height in px was scaled when it was laid out; the highlight is scaled here.
         let s = (self.sheet.size.0 as f32) / (W + 40.0);
+        let down = self.scroll.target;
         self.glide.to(self.entries.get(self.on).map(|e| {
             let (x, y, w, h) = e.at;
+            let y = if e.still { y + down } else { y };
             rect(x * s, y * s, (x + w) * s, (y + h) * s)
         }));
     }
@@ -981,10 +1301,10 @@ impl crate::App {
     pub(crate) unsafe fn rest_start(&mut self) {
         apps::leave();
         // The names stay, and the pictures it opens with; those the dock has too are only there once.
-        let pins = self.pins();
+        let show = self.show();
         let dock = self.desk.as_ref().map(|d| &d.dock);
         if let Some(mut all) = self.desk.as_ref().and_then(|d| d.apps.lock().ok()) {
-            let first = first_view(&all, &pins);
+            let first = first_view(&all, &show);
             for (i, app) in all.iter_mut().enumerate() {
                 let theirs = || dock.and_then(|d| d.button(&app.id)?.pic.clone());
                 app.pic = if first.contains(&i) { theirs().or(app.pic.take()) } else { None };
