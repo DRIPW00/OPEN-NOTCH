@@ -11,10 +11,12 @@
 //! Nothing here knows of the app: the Material Lab (lab/) is made with this very file.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, Result};
 use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureDirtyRegionMode, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
@@ -342,39 +344,80 @@ pub(crate) struct Eyes {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     _item: GraphicsCaptureItem,
-    /// The one that's shown: its picture is Windows' again once this goes. And the newest, if it isn't to be shown yet.
+    /// The one that's shown: its picture is Windows' again once this goes.
     shown: Option<Direct3D11CaptureFrame>,
-    next: Option<Direct3D11CaptureFrame>,
+    /// The newest that's another, put there by a thread of Windows'.
+    next: Arc<Mutex<Next>>,
     until: Option<Instant>,
+    thin: bool,
+}
+
+struct Next {
+    frame: Option<Direct3D11CaptureFrame>,
+    ended: bool,
 }
 
 /// Told what's there, Windows leaves some of it out for a frame or two.
 const THERE: Duration = Duration::from_millis(50);
-/// No more pictures than this many a second: a film behind it has fewer.
-const APART: Duration = Duration::from_millis(12);
+/// Pictures come no closer together than this: a film behind it has fewer. Each costs half a millisecond of our time, most of it
+/// to hand over what was drawn of it.
+const APART: Duration = Duration::from_millis(16);
+/// The same for what's only as deep as the closed notch: nothing can be followed in there.
+const THIN: Duration = Duration::from_millis(33);
 
 impl Drop for Eyes {
     fn drop(&mut self) {
-        (self.shown, self.next) = (None, None);
+        self.shown = None;
+        if let Ok(mut n) = self.next.lock() {
+            (n.frame, n.ended) = (None, true);
+        }
         let _ = (self.session.Close(), self.pool.Close());
     }
 }
 
 impl Eyes {
-    /// `came` is called on another thread.
+    /// `came` is called on another thread, whenever there's one to look at.
     pub(crate) unsafe fn new(gpu: &Gpu, on: &Visual, size: (i32, i32), came: impl Fn() + Send + 'static) -> Result<Eyes> {
         let item = GraphicsCaptureItem::CreateFromVisual(on)?;
         // One that's shown, one that's ready and one that's being made.
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&gpu.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, SizeInt32 { Width: size.0.max(1), Height: size.1.max(1) })?;
-        pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
-            came();
+        let session = pool.CreateCaptureSession(&item)?;
+        let next = Arc::new(Mutex::new(Next { frame: None, ended: false }));
+        let (into, first) = (next.clone(), AtomicBool::new(true));
+        pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, _>::new(move |pool, _| {
+            let (Ok(pool), Ok(mut n)) = (pool.ok(), into.lock()) else { return Ok(()) };
+            if n.ended {
+                return Ok(());
+            }
+            // Each is taken at once, or there's no room for the last one, which is the one that counts.
+            let mut new = false;
+            while let Ok(frame) = pool.TryGetNextFrame() {
+                // (Before Windows 11 24H2 it doesn't say, and each counts.)
+                let other = first.swap(false, Relaxed) || frame.DirtyRegions().and_then(|r| r.Size()).map_or(true, |n| n > 0);
+                if other || n.frame.is_some() {
+                    n.frame = Some(frame);
+                }
+                new |= other;
+            }
+            drop(n);
+            if new {
+                came();
+            }
             Ok(())
         }))?;
-        let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(false);
-        let _ = session.SetMinUpdateInterval(APART.into()); // Windows 11 24H2 and later
+        // Both since Windows 11 24H2.
+        let _ = session.SetMinUpdateInterval(APART.into());
+        let _ = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
         session.StartCapture()?;
-        Ok(Eyes { pool, session, _item: item, shown: None, next: None, until: None })
+        Ok(Eyes { pool, session, _item: item, shown: None, next, until: None, thin: false })
+    }
+
+    /// It's for something thin now, or for something that can be looked into.
+    pub(crate) fn thin(&mut self, on: bool) {
+        if std::mem::replace(&mut self.thin, on) != on {
+            let _ = self.session.SetMinUpdateInterval(if on { THIN } else { APART }.into());
+        }
     }
 
     /// It was told that something else is there: what comes now isn't whole.
@@ -389,15 +432,11 @@ impl Eyes {
 
     /// The newest picture, if there's one since the last time.
     pub(crate) unsafe fn look(&mut self) -> Option<ID3D11Texture2D> {
-        // Each is taken at once, or there's no room for the last one, which is the one that counts.
-        while let Ok(frame) = self.pool.TryGetNextFrame() {
-            self.next = Some(frame);
-        }
         if self.until.is_some_and(|t| Instant::now() < t) {
             return None;
         }
         self.until = None;
-        let frame = self.next.take()?;
+        let frame = self.next.lock().ok()?.frame.take()?;
         let picture = frame.Surface().ok()?.cast::<IDirect3DDxgiInterfaceAccess>().ok()?.GetInterface::<ID3D11Texture2D>().ok();
         self.shown = Some(frame);
         picture

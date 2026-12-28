@@ -529,6 +529,13 @@ impl View {
         Ok(true)
     }
 
+    /// How closely it has to look (`Eyes::thin`).
+    pub(crate) fn thin(&mut self, on: bool) {
+        if let Some(eyes) = &mut self.layers.eyes {
+            eyes.thin(on);
+        }
+    }
+
     /// Does it look for Liquid?
     pub(crate) fn looks(&self) -> bool {
         self.layers.eyes.is_some()
@@ -661,6 +668,8 @@ unsafe fn tell(calls: &Calls, picture: isize, these: &[Placed], all: &[Placed], 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Seen,
+    /// The same, and nothing shines through it: it's maximised, and draws all of itself the plain way.
+    Solid,
     /// The colours behind our bar or dock (`Desk::strip`): only those lie over them, and the notch.
     /// They come and go as a menu opens, which would make its picture anew right then.
     Strip,
@@ -691,6 +700,8 @@ unsafe fn stack() -> Vec<Placed> {
                     Kind::Nothing
                 } else if one_of(&[w!("OpenNotchBarStrip"), w!("OpenNotchStrip")]) {
                     Kind::Strip
+                } else if !layered && IsZoomed(hwnd).as_bool() && !WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32).contains(WS_EX_NOREDIRECTIONBITMAP) {
+                    Kind::Solid
                 } else {
                     Kind::Seen
                 };
@@ -717,7 +728,16 @@ fn under(stack: &[Placed], pane: HWND, window: HWND, of: RECT, strips: bool) -> 
     let (pane, window) = (pane.0 as isize, window.0 as isize);
     let last = stack.iter().rposition(|w| w.0 == pane || w.0 == window).map_or(0, |i| i + 1);
     let there = |r: (i32, i32, i32, i32)| r.0 < of.right && r.2 > of.left && r.1 < of.bottom && r.3 > of.top;
-    stack[last..].iter().filter(|w| (w.2 == Kind::Seen || strips && w.2 == Kind::Strip) && there(w.1)).copied().collect()
+    let all = |r: (i32, i32, i32, i32)| r.0 <= of.left && r.2 >= of.right && r.1 <= of.top && r.3 >= of.bottom;
+    let mut seen: Vec<Placed> = Vec::new();
+    for w in stack[last..].iter().filter(|w| (matches!(w.2, Kind::Seen | Kind::Solid) || strips && w.2 == Kind::Strip) && there(w.1)) {
+        seen.push(*w);
+        // What's under one that covers all of it can't be seen: a film there would have the picture made anew all the time.
+        if w.2 == Kind::Solid && all(w.1) {
+            break;
+        }
+    }
+    seen
 }
 
 #[derive(Clone, PartialEq)]

@@ -615,6 +615,7 @@ impl Pane {
     /// Draw Liquid, unless it's as it was. True while the light is on its way.
     unsafe fn pour(&mut self, gpu: &Gpu, dt: f32) -> Result<bool> {
         let (at, s, black) = (self.at, GetDpiForWindow(self.hwnd) as f32 / 96.0, self.black());
+        self.view.thin(self.shapes.iter().map(Shape::deep).fold(0.0, f32::max) < 90.0 * s);
         let Some(p) = &mut self.view.poured else { return Ok(false) };
         // The light follows the pointer while that's on it, more so the further it's from the middle.
         let (mut pointer, mut to) = (POINT::default(), LAMP);
