@@ -74,6 +74,7 @@ impl App {
             self.rest_drawing();
             self.rest_start();
             self.rest_desk();
+            glass::rest();
             trim();
         }
     }

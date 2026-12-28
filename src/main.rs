@@ -64,6 +64,7 @@ mod mirror;
 mod usage;
 mod keys;
 mod look;
+mod liquid;
 mod lyrics;
 mod lyrics_view;
 mod media;
@@ -938,6 +939,7 @@ impl App {
             shadow_canvas: Vec::new(),
         };
         glass::set_clear(app.prefs.clear);
+        glass::tune(app.prefs.tuning);
         glass::choose(if app.fancy() { app.prefs.material } else { 0 });
         app.judge_calls();
         app.try_glass();

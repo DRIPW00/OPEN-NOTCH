@@ -62,7 +62,7 @@ pub(crate) fn parts(p: &Prefs, w: f32, blind: bool) -> [f32; PARTS] {
         long += 44.0;
     }
     let (top, end) = (TALL - gap - tall + down, if pill { TALL - gap + down } else { TALL + DOCK + down });
-    let solid = if p.material != 0 && !blind && !p.classic { 100.0 - p.clear as f32 * 0.8 } else { 100.0 };
+    let solid = if matches!(p.material, glass::ACRYLIC | glass::LIQUID) && !blind && !p.classic { 100.0 - p.clear as f32 * 0.8 } else { 100.0 };
     let desk = if p.redesigned { 100.0 } else { 0.0 };
     let [a, b, c, d] = notch;
     [a, b, c, d, gap - past, up - past, gap + left, up + BAR, w - gap - right, up - past, w - gap + past, up + BAR, (w - long) / 2.0, top, (w + long) / 2.0, end, solid, if joined { 0.0 } else { 100.0 }, desk]

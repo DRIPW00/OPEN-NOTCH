@@ -33,18 +33,23 @@ const DIM: f32 = 0.32;
 const SHADE: f32 = 0.45;
 /// Dark shades are few, and as large and soft as in frosted glass each shows its edge: a grain this strong (of 255),
 /// too fine to see, breaks them up. It's in tiles so large, px. (Also over the glass of all other windows: `fill_shape`.)
-const GRAIN: u32 = 5;
+pub(crate) const GRAIN: u32 = 5;
 pub(crate) const TILE: i32 = 256;
 
 /// One tile of it, pixel after pixel.
 pub(crate) fn grain() -> impl FnMut() -> u32 {
+    grain_of(GRAIN)
+}
+
+/// The same this strong, of 255.
+pub(crate) fn grain_of(most: u32) -> impl FnMut() -> u32 {
     let mut any = 0x2545_F491u32;
     move || {
         // Each colour by itself, and never more than what covers it.
         any ^= any << 13;
         any ^= any >> 17;
         any ^= any << 5;
-        [0, 8, 16].iter().fold(GRAIN << 24, |p, at| p | (((any >> (at + 4)) % (GRAIN + 1)) << at))
+        [0, 8, 16].iter().fold(most << 24, |p, at| p | (((any >> (at + 4)) % (most + 1)) << at))
     }
 }
 

@@ -806,6 +806,24 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 LRESULT(0)
             }
 
+            behind::WM_BEHIND if wparam.0 == 3 => {
+                if glass::see() {
+                    with_app(|app| app.keep_going());
+                }
+                LRESULT(0)
+            }
+
+            behind::WM_BEHIND if wparam.0 == 4 => {
+                if glass::gpu_came() {
+                    with_app(|app| {
+                        app.redraw();
+                        app.redraw_desk();
+                        app.prefs_changed();
+                    });
+                }
+                LRESULT(0)
+            }
+
             behind::WM_BEHIND => {
                 if wparam.0 == 0 {
                     glass::go_blind();

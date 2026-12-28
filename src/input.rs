@@ -310,13 +310,22 @@ impl App {
             Action::Material(k) => {
                 self.hold_look(k != self.prefs.material);
                 self.prefs.material = k;
-                if k != 0 && behind::blind() {
+                if matches!(k, glass::ACRYLIC | glass::LIQUID) && behind::blind() {
                     behind::give_up(false); // it didn't work before: another try
                     self.prefs.glass.clear();
                 }
                 self.prefs.save();
                 self.follow_looks();
                 return self.try_glass();
+            }
+            Action::Glass(k) => {
+                let Some((_, clear, tuning)) = glass::GLASSES.get(k).copied() else { return };
+                self.hold_look((clear, tuning) != (self.prefs.clear, self.prefs.tuning));
+                (self.prefs.clear, self.prefs.tuning) = (clear, tuning);
+                self.prefs.save();
+                self.follow_looks();
+                let _ = (self.draw_menu(), self.draw_start());
+                return;
             }
             Action::Shape(k) => {
                 self.hold_look(self.prefs.pill != (k == 1));

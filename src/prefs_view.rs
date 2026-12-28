@@ -1139,6 +1139,11 @@ impl App {
         let (h, len) = (self.prefs.dock_h, self.prefs.dock_len);
         match what {
             Slide::Clear => return self.set_clear(to),
+            Slide::Blur => return self.set_glass(|t| &mut t.blur, to),
+            Slide::Vivid => return self.set_glass(|t| &mut t.vivid, to),
+            Slide::Grain => return self.set_glass(|t| &mut t.grain, to),
+            Slide::Bend => return self.set_glass(|t| &mut t.bend, to),
+            Slide::Shine => return self.set_glass(|t| &mut t.shine, to),
             Slide::Delay => {
                 self.prefs.hover_ms = settings::HOVER_MIN_MS + to * DELAY_STEP;
                 return self.prefs_changed();
@@ -1158,6 +1163,14 @@ impl App {
     unsafe fn set_clear(&mut self, to: u32) {
         if self.prefs.clear != to {
             self.prefs.clear = to;
+            self.follow_looks();
+            let _ = (self.draw_menu(), self.draw_start());
+        }
+    }
+
+    /// The same for the rest of how glass looks.
+    unsafe fn set_glass(&mut self, what: fn(&mut glass::Tuning) -> &mut u32, to: u32) {
+        if std::mem::replace(what(&mut self.prefs.tuning), to) != to {
             self.follow_looks();
             let _ = (self.draw_menu(), self.draw_start());
         }

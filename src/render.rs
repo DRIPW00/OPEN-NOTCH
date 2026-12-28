@@ -149,6 +149,10 @@ impl App {
     /// The music timer fired. On the closed notch only the waveform has moved, as a rule: then
     /// that's all that is drawn, and handed to Windows.
     pub(crate) unsafe fn tick_music(&mut self) -> Result<()> {
+        let plays = self.current().is_some_and(|s| s.status == Status::Playing);
+        if self.card_out && plays && glass::liquid() && theme::flow(self.tick_ms as f32 / 1000.0) {
+            glass::flow();
+        }
         if self.wave_alone() {
             self.keep_size(); // it may have waited for lyrics long enough
             if !self.animating {

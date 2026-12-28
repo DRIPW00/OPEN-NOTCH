@@ -21,6 +21,7 @@
 //!   plain grey for windows that never come to the front, whatever Transparency effects says.
 
 use super::*;
+use liquid::{Eyes, Gpu};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -34,7 +35,7 @@ use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{Compositor, ContainerVisual, SpriteVisual, Visual};
 
 /// Posted to the notch. WPARAM 0: there can't be any glass; 1: all of it has to be made again; 2:
-/// something behind it has changed.
+/// something behind it has changed; 3: there's another picture for Liquid; 4: the graphics card is ready for it.
 pub(crate) const WM_BEHIND: u32 = WM_APP + 23;
 
 /// A new picture is there after so long, at the latest.
@@ -51,17 +52,26 @@ const SLOW: u32 = 320;
 /// In game mode, with nothing of ours to be seen, it only waits to be stirred.
 const ASLEEP: u32 = 60_000;
 
-/// The blur, px; a picture goes this much further than what it's for, as the blur reaches there.
-const BLUR: f32 = 21.0;
+/// The blur, px, as it is unless it's set otherwise (`glass::blur`); a picture goes this much further than what it's
+/// for, as the blur reaches there.
+pub(crate) const BLUR: f32 = 21.0;
 /// All of the screen needs more, or lines of text are left as stripes.
 const BLUR_ALL: f32 = 56.0;
 const AROUND: i32 = 64;
+/// The notch opens faster than another picture comes: for Liquid there's one from the start that's enough for the open
+/// card, design px across and away from the edge.
+const OPENS: (f32, f32) = (260.0, 470.0);
 /// This much further if its window is on the move.
 const AHEAD: i32 = 200;
 /// Bright places are held back, so white words can be read over them: `v / (1 + v)`. Then colours
 /// this much stronger.
-const VIVID: f32 = 2.27;
+pub(crate) const VIVID: f32 = 2.27;
 const LIGHT: [f32; 3] = [0.21, 0.72, 0.07];
+
+/// How far a picture has to go beyond its window.
+fn around() -> i32 {
+    AROUND.max((3.0 * glass::blur()).ceil() as i32)
+}
 
 // ---- Windows' calls
 
@@ -179,7 +189,7 @@ impl Maker {
     }
 
     /// Hold bright places back, make colours stronger, blur.
-    unsafe fn frost(&self, blurred: f32) -> Result<IDCompositionGaussianBlurEffect> {
+    unsafe fn frost(&self, blurred: f32, vivid_now: f32) -> Result<IDCompositionGaussianBlurEffect> {
         let of = self.device.cast::<IDCompositionDevice3>()?;
         let table: Vec<f32> = (0..=16).map(|i| calm(i as f32 / 16.0)).collect();
         let held = of.CreateTableTransferEffect()?;
@@ -187,7 +197,7 @@ impl Maker {
         held.SetGreenTable(&table)?;
         held.SetBlueTable(&table)?;
         let vivid = of.CreateColorMatrixEffect()?;
-        for (from, row) in stronger().iter().enumerate() {
+        for (from, row) in stronger(vivid_now).iter().enumerate() {
             for (to, v) in row.iter().enumerate() {
                 vivid.SetMatrixElement2(from as i32, to as i32, *v)?;
             }
@@ -209,7 +219,7 @@ fn calm(v: f32) -> f32 {
 
 /// A colour as `frost` makes it.
 fn frosted(c: [f32; 3]) -> [f32; 3] {
-    let (held, m) = (c.map(calm), stronger());
+    let (held, m) = (c.map(calm), stronger(glass::vivid()));
     std::array::from_fn(|to| (0..3).map(|from| held[from] * m[from][to]).sum::<f32>().clamp(0.0, 1.0))
 }
 
@@ -222,8 +232,8 @@ unsafe fn mean(of: RECT) -> Option<[f32; 3]> {
 }
 
 /// What of red, green and blue (rows) goes into each of them.
-fn stronger() -> [[f32; 3]; 3] {
-    std::array::from_fn(|from| std::array::from_fn(|to| LIGHT[from] * (1.0 - VIVID) + if from == to { VIVID } else { 0.0 }))
+fn stronger(vivid: f32) -> [[f32; 3]; 3] {
+    std::array::from_fn(|from| std::array::from_fn(|to| LIGHT[from] * (1.0 - vivid) + if from == to { vivid } else { 0.0 }))
 }
 
 /// A live picture of part of the screen: the windows, and the desktop under them.
@@ -235,6 +245,8 @@ struct Layers {
     of: RECT,
     /// What it was told is there.
     told: Vec<Placed>,
+    /// Liquid looks at it itself.
+    eyes: Option<Eyes>,
 }
 
 impl Drop for Layers {
@@ -249,22 +261,36 @@ impl Drop for Layers {
 }
 
 impl Layers {
-    unsafe fn new(maker: &Maker, pane: HWND, window: HWND, of: RECT, blurred: f32) -> Result<Layers> {
+    /// `gpu`: its picture is for Liquid as well.
+    unsafe fn new(maker: &Maker, gpu: Option<&Gpu>, pane: HWND, window: HWND, of: RECT, blurred: f32, vivid: f32) -> Result<Layers> {
         let calls = calls().ok_or(E_NOTIMPL)?;
         let (mut raw, mut windows) = (std::ptr::null_mut(), 0);
         (calls.many)(pane, maker.device.as_raw(), &mut raw, &mut windows).ok()?;
         let front = IUnknown::from_raw(raw).cast::<IDCompositionVisual2>()?;
         let stack = stack();
         let told = under(&stack, pane, window, of, over_strip(window));
-        let mut new = Layers { all: maker.device.CreateVisual()?.cast()?, windows, desktop: 0, of, told };
+        let mut new = Layers { all: maker.device.CreateVisual()?.cast()?, windows, desktop: 0, of, told, eyes: None };
         tell(&calls, windows, &new.told, &stack, of).ok()?;
-        new.all.AddVisual(&front, true, None)?;
+        // What's looked at has a size, and nothing done to it yet.
+        let on = match gpu {
+            Some(_) => {
+                let eye: IDCompositionVisual2 = maker.device.CreateVisual()?.cast()?;
+                eye.cast::<Visual>()?.SetSize(Vector2 { X: (of.right - of.left) as f32, Y: (of.bottom - of.top) as f32 })?;
+                new.all.AddVisual(&eye, true, None)?;
+                eye
+            }
+            None => new.all.clone(),
+        };
+        on.AddVisual(&front, true, None)?;
         // Without Explorer there's no desktop.
         let (shell, mut raw) = (GetShellWindow(), std::ptr::null_mut());
         if !shell.is_invalid() && (calls.one)(pane, shell, 2, &desktop_part(shell, of), maker.device.as_raw(), &mut raw, &mut new.desktop).is_ok() {
-            new.all.AddVisual(&IUnknown::from_raw(raw).cast::<IDCompositionVisual2>()?, false, &front)?;
+            on.AddVisual(&IUnknown::from_raw(raw).cast::<IDCompositionVisual2>()?, false, &front)?;
         }
-        new.all.SetEffect(&maker.frost(blurred)?)?;
+        new.all.SetEffect(&maker.frost(blurred, vivid)?)?;
+        if let Some(gpu) = gpu {
+            new.eyes = Eyes::new(gpu, &on.cast()?, size(of), came).ok();
+        }
         new.all.cast::<IDCompositionVisual3>()?.SetOpacity2(ALMOST)?;
         Ok(new)
     }
@@ -305,7 +331,7 @@ pub(crate) struct Frost(Layers);
 
 impl Frost {
     pub(crate) unsafe fn new(maker: &Maker, pane: HWND, of: RECT) -> Result<Frost> {
-        Ok(Frost(Layers::new(maker, pane, pane, of, BLUR_ALL)?))
+        Ok(Frost(Layers::new(maker, None, pane, pane, of, BLUR_ALL, VIVID)?))
     }
 
     pub(crate) fn visual(&self) -> Result<Visual> {
@@ -334,7 +360,33 @@ pub(crate) struct View {
     before: Vec<(Layers, Instant)>,
     /// Where the pane was last.
     was: RECT,
+    /// Liquid, over all that.
+    pub(crate) poured: Option<Poured>,
     _target: DesktopWindowTarget,
+}
+
+/// Our own glass, made of the picture instead of Windows' frost.
+pub(crate) struct Poured {
+    pub(crate) glass: liquid::Glass,
+    over: IDCompositionVisual2,
+    /// Which part of the screen it has a picture of, and the how manieth that is.
+    pub(crate) of: RECT,
+    pub(crate) nth: u32,
+}
+
+static CAME: AtomicBool = AtomicBool::new(false);
+
+/// There's another picture. (On a thread of Windows'.)
+fn came() {
+    if !CAME.swap(true, Relaxed) {
+        // SAFETY: a message without anything in it, to a window of ours.
+        let _ = unsafe { PostMessageW(Some(HWND(NOTCH.load(Relaxed) as *mut _)), WM_BEHIND, WPARAM(3), LPARAM(0)) };
+    }
+}
+
+/// They're being looked at now.
+pub(crate) fn seen() {
+    CAME.store(false, Relaxed);
 }
 
 impl Drop for View {
@@ -347,9 +399,10 @@ impl Drop for View {
 
 impl View {
     /// For `pane`, right behind our `window`, which is at `place`.
-    pub(crate) unsafe fn new(maker: &Maker, pane: HWND, window: HWND, place: RECT) -> Result<View> {
+    pub(crate) unsafe fn new(maker: &Maker, gpu: Option<&Gpu>, pane: HWND, window: HWND, place: RECT) -> Result<View> {
         mark(pane);
-        let layers = Layers::new(maker, pane, window, part(place, screen_of(place), AROUND), BLUR)?;
+        NOTCH.store(window::NOTCH_HWND.with(|h| h.get()), Relaxed);
+        let layers = Layers::new(maker, gpu, pane, window, roomy(window, place, gpu.is_some()), glass::blur(), glass::vivid())?;
         let target = maker.c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(pane, false)?;
         let (root, dark) = (maker.c.CreateContainerVisual()?, maker.c.CreateSpriteVisual()?);
         dark.SetBrush(&maker.c.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: 0, G: 0, B: 0 })?)?;
@@ -363,7 +416,7 @@ impl View {
         all.InsertAtTop(&layers.all.cast::<Visual>()?)?;
         all.InsertAtTop(&dark)?;
         target.SetRoot(&root)?;
-        let view = View { pane, root, dark, base, layers, before: Vec::new(), was: place, _target: target };
+        let view = View { pane, root, dark, base, layers, before: Vec::new(), was: place, poured: None, _target: target };
         view.watched(window);
         view.aim(place)?;
         Ok(view)
@@ -392,6 +445,9 @@ impl View {
     pub(crate) unsafe fn look(&mut self, window: HWND) {
         let (stack, of) = (stack(), self.layers.of);
         let now = under(&stack, self.pane, window, of, over_strip(window));
+        if let Some(eyes) = self.layers.eyes.as_mut().filter(|_| now != self.layers.told) {
+            eyes.wait();
+        }
         if let Some(calls) = calls().filter(|_| now != self.layers.told) {
             let _ = tell(&calls, self.layers.windows, &now, &stack, of);
             self.layers.told = now;
@@ -402,17 +458,26 @@ impl View {
     /// Something behind it may have changed. True if it has, and another picture is on its way.
     pub(crate) unsafe fn renew(&mut self, maker: &Maker, window: HWND) -> Result<bool> {
         let of = self.layers.of;
+        // Nobody sees Liquid's: it's told at once, and not looked at until it's all there again.
+        if let Some(eyes) = &self.layers.eyes {
+            if eyes.waits() {
+                return Ok(false);
+            }
+            let was = self.layers.told.clone();
+            self.look(window);
+            return Ok(self.layers.told != was);
+        }
         if !self.before.is_empty() || under(&stack(), self.pane, window, of, over_strip(window)) == self.layers.told {
             return Ok(false); // the next look sees it, once that's through
         }
-        self.replace(maker, window, of)?;
+        self.replace(maker, None, window, of)?;
         self.aim(self.was)?;
         Ok(true)
     }
 
     /// Another picture, of this part of the screen, under the one there is.
-    unsafe fn replace(&mut self, maker: &Maker, window: HWND, of: RECT) -> Result<()> {
-        let layers = Layers::new(maker, self.pane, window, of, BLUR)?;
+    unsafe fn replace(&mut self, maker: &Maker, gpu: Option<&Gpu>, window: HWND, of: RECT) -> Result<()> {
+        let layers = Layers::new(maker, gpu, self.pane, window, of, glass::blur(), glass::vivid())?;
         self.root.Children()?.InsertAbove(&layers.all.cast::<Visual>()?, &self.base)?;
         self.before.push((std::mem::replace(&mut self.layers, layers), Instant::now()));
         self.watched(window);
@@ -440,20 +505,82 @@ impl View {
         if self.before.len() < n {
             let _ = maker.commit();
         }
-        !self.before.is_empty()
+        !self.before.is_empty() || self.layers.eyes.as_ref().is_some_and(Eyes::waits)
+    }
+
+    /// Liquid's next picture, if there's one. True if so.
+    pub(crate) unsafe fn sees(&mut self, maker: &Maker, gpu: &Gpu) -> Result<bool> {
+        let Some(picture) = self.layers.eyes.as_mut().and_then(|e| e.look()) else { return Ok(false) };
+        if self.poured.is_none() {
+            let (w, h) = size(self.was);
+            let glass = liquid::Glass::new(gpu, (w.max(1) as u32, h.max(1) as u32))?;
+            let over: IDCompositionVisual2 = maker.device.CreateVisual()?.cast()?;
+            over.SetContent(glass.content())?;
+            self.root.Children()?.InsertBelow(&over.cast::<Visual>()?, &self.dark)?;
+            self.poured = Some(Poured { glass, over, of: self.layers.of, nth: 0 });
+        }
+        if let Some(p) = &mut self.poured {
+            p.glass.see(gpu, &picture)?;
+            (p.of, p.nth) = (self.layers.of, p.nth.wrapping_add(1));
+            if p.nth == 1 {
+                self.layers.all.SetEffect(None::<&IDCompositionEffect>)?; // it's covered: Windows needn't blur it any more
+            }
+        }
+        Ok(true)
+    }
+
+    /// Does it look for Liquid?
+    pub(crate) fn looks(&self) -> bool {
+        self.layers.eyes.is_some()
+    }
+
+    /// The graphics card is ready: another picture, one that can be looked at.
+    pub(crate) unsafe fn open_eyes(&mut self, maker: &Maker, gpu: &Gpu, window: HWND) -> Result<()> {
+        self.replace(maker, Some(gpu), window, roomy(window, self.was, true))?;
+        self.aim(self.was)
+    }
+
+    /// It can't be seen, or the card is gone: Windows' own frost again, which costs nothing hidden.
+    pub(crate) unsafe fn close_eyes(&mut self, maker: &Maker) {
+        if let (Some(p), Ok(all)) = (self.poured.take(), self.root.Children()) {
+            let _ = p.over.cast::<Visual>().and_then(|v| all.Remove(&v));
+        }
+        self.layers.eyes = None;
+        let _ = self.refrost(maker);
+    }
+
+    /// The blur or the colours were set otherwise.
+    pub(crate) unsafe fn refrost(&self, maker: &Maker) -> Result<()> {
+        if self.poured.is_none() {
+            self.layers.all.SetEffect(&maker.frost(glass::blur(), glass::vivid())?)?;
+        }
+        Ok(())
     }
 
     /// The pane goes to `place`.
-    pub(crate) unsafe fn follow(&mut self, maker: &Maker, window: HWND, place: RECT) -> Result<()> {
+    pub(crate) unsafe fn follow(&mut self, maker: &Maker, gpu: Option<&Gpu>, window: HWND, place: RECT) -> Result<()> {
         let screen = screen_of(place);
-        let need = part(place, screen, AROUND);
+        let need = part(place, screen, around());
         if !holds(self.layers.of, need) {
             let moves = size(place) == size(self.was) && place != self.was;
-            self.replace(maker, window, next(self.layers.of, need, screen, moves))?;
+            self.replace(maker, gpu.filter(|_| self.looks()), window, next(self.layers.of, need, screen, moves))?;
         }
         self.was = place;
         self.aim(place)
     }
+}
+
+/// Which part of the screen a new picture has.
+unsafe fn roomy(window: HWND, place: RECT, looks: bool) -> RECT {
+    let screen = screen_of(place);
+    let mut to = part(place, screen, around());
+    if looks && window.0 as isize == NOTCH.load(Relaxed) {
+        let s = GetDpiForWindow(window) as f32 / 96.0;
+        let (x, y) = ((OPENS.0 * s) as i32, (OPENS.1 * s) as i32);
+        let (x, y) = if size(place).0 >= size(place).1 { (x, y) } else { (y, x) }; // on a side it opens that way
+        to = part(RECT { left: place.left - x, top: place.top - y, right: place.right + x, bottom: place.bottom + y }, screen, 0);
+    }
+    to
 }
 
 fn size(r: RECT) -> (i32, i32) {

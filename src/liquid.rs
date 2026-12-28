@@ -11,6 +11,7 @@
 //! Nothing here knows of the app: the Material Lab (lab/) is made with this very file.
 
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 use windows::core::{Interface, Result};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
@@ -249,11 +250,6 @@ impl Glass {
         &self.chain
     }
 
-    /// Is there anything behind it to show yet?
-    pub(crate) fn sees(&self) -> bool {
-        self.back.is_some()
-    }
-
     /// Room for this much. It only ever gets larger: a card that opens and closes would make it anew each time.
     pub(crate) unsafe fn fit(&mut self, size: (u32, u32)) -> Result<()> {
         let to = (size.0.max(self.size.0), size.1.max(self.size.1));
@@ -346,13 +342,20 @@ pub(crate) struct Eyes {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     _item: GraphicsCaptureItem,
-    /// The one that's shown: its picture is Windows' again once this goes.
+    /// The one that's shown: its picture is Windows' again once this goes. And the newest, if it isn't to be shown yet.
     shown: Option<Direct3D11CaptureFrame>,
+    next: Option<Direct3D11CaptureFrame>,
+    until: Option<Instant>,
 }
+
+/// Told what's there, Windows leaves some of it out for a frame or two.
+const THERE: Duration = Duration::from_millis(50);
+/// No more pictures than this many a second: a film behind it has fewer.
+const APART: Duration = Duration::from_millis(12);
 
 impl Drop for Eyes {
     fn drop(&mut self) {
-        self.shown = None;
+        (self.shown, self.next) = (None, None);
         let _ = (self.session.Close(), self.pool.Close());
     }
 }
@@ -369,17 +372,32 @@ impl Eyes {
         }))?;
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(false);
+        let _ = session.SetMinUpdateInterval(APART.into()); // Windows 11 24H2 and later
         session.StartCapture()?;
-        Ok(Eyes { pool, session, _item: item, shown: None })
+        Ok(Eyes { pool, session, _item: item, shown: None, next: None, until: None })
+    }
+
+    /// It was told that something else is there: what comes now isn't whole.
+    pub(crate) fn wait(&mut self) {
+        self.until = Some(Instant::now() + THERE);
+    }
+
+    /// Still so?
+    pub(crate) fn waits(&self) -> bool {
+        self.until.is_some()
     }
 
     /// The newest picture, if there's one since the last time.
     pub(crate) unsafe fn look(&mut self) -> Option<ID3D11Texture2D> {
-        let mut new = None;
+        // Each is taken at once, or there's no room for the last one, which is the one that counts.
         while let Ok(frame) = self.pool.TryGetNextFrame() {
-            new = Some(frame);
+            self.next = Some(frame);
         }
-        let frame = new?;
+        if self.until.is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
+        self.until = None;
+        let frame = self.next.take()?;
         let picture = frame.Surface().ok()?.cast::<IDirect3DDxgiInterfaceAccess>().ok()?.GetInterface::<ID3D11Texture2D>().ok();
         self.shown = Some(frame);
         picture

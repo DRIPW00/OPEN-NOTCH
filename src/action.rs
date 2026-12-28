@@ -171,6 +171,8 @@ pub(crate) enum Action {
     Look(usize),
     /// Settings > Appearance: index into MATERIALS, SHAPES.
     Material(usize),
+    /// ...and into GLASSES: all of the glass in one go.
+    Glass(usize),
     Shape(usize),
     /// Settings: a part of ours, on or off.
     Part(Part),

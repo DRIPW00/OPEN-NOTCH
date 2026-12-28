@@ -24,6 +24,7 @@ const NONE: Shades = Shades { on: 0.0, two: [[0.0; 3]; 2], bright: [1.0; 3] };
 
 thread_local! {
     static NOW: Cell<Shades> = const { Cell::new(NONE) };
+    static FLOWN: Cell<f32> = const { Cell::new(0.0) };
 }
 
 pub(crate) fn on() -> bool {
@@ -42,6 +43,21 @@ pub(crate) fn instead(hex: u32) -> Option<[f32; 3]> {
         return None;
     }
     Some(between([16, 8, 0].map(|s| (hex >> s & 0xFF) as f32 / 255.0), now.bright, now.on))
+}
+
+/// Graphite: from a little lighter to a little darker, as quiet as black.
+const GRAPHITE: [[f32; 3]; 2] = [[0.142, 0.146, 0.155], [0.078, 0.080, 0.087]];
+
+/// For Liquid: the colours that wander through it, and how far they have.
+pub(crate) fn flows() -> ([[f32; 3]; 3], f32) {
+    let now = NOW.get();
+    ([now.two[0], now.two[1], now.bright.map(|v| v * 0.42)], FLOWN.get())
+}
+
+/// They go on while a song plays, `s` seconds. True if there are any.
+pub(crate) fn flow(s: f32) -> bool {
+    FLOWN.set((FLOWN.get() + s) % 6000.0);
+    on()
 }
 
 /// What a grey turns into over the colours: this, as solid as the grey was light. Over black
@@ -284,21 +300,33 @@ impl App {
     /// Fill a shape of ours, whose box is `r`: black, or in the cover's colours.
     pub(crate) unsafe fn fill_shape(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, what: &ID2D1Geometry, r: &D2D_RECT_F) {
         self.ink(0x000000, glass::tint());
-        match glass::on().then(|| self.grain(t)).flatten() {
+        // Liquid has its grain, and the colours, in itself.
+        let liquid = glass::liquid();
+        match (glass::on() && !liquid).then(|| self.grain(t)).flatten() {
             Some(grain) => t.FillGeometry(what, &grain, None),
             None => t.FillGeometry(what, brush, None),
         }
-        let now = NOW.get();
-        if now.on <= 0.0 {
-            return;
+        if glass::graphite() {
+            self.sweep(t, what, r, GRAPHITE, 1.0);
+            if let Some(grain) = self.grain(t) {
+                t.FillGeometry(what, &grain, None);
+            }
         }
+        let now = NOW.get();
+        if now.on > 0.0 && !liquid {
+            self.sweep(t, what, r, now.two, now.on * glass::colour_over());
+        }
+    }
+
+    /// Fill it with one colour going over into another, so solid.
+    unsafe fn sweep(&self, t: &ID2D1RenderTarget, what: &ID2D1Geometry, r: &D2D_RECT_F, two: [[f32; 3]; 2], solid: f32) {
         // Across it, and down as far as it's tall, from whole pixels: its grain stays where it is.
         let (x, y) = (r.left.floor(), r.top.floor());
         let size = ((r.right - x).ceil().max(1.0) as u32, (r.bottom - y).ceil().max(1.0) as u32);
         let box_ = [r.left - x, r.top - y, r.right - r.left, r.bottom - r.top];
-        let Ok(image) = blend(size, box_, now.two, |px| gfx::picture(t, px.as_ptr().cast(), size.0, size.1)) else { return };
+        let Ok(image) = blend(size, box_, two, |px| gfx::picture(t, px.as_ptr().cast(), size.0, size.1)) else { return };
         let how = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
-        let place = D2D1_BRUSH_PROPERTIES { opacity: now.on * glass::colour_over(), transform: Matrix3x2::translation(x, y) };
+        let place = D2D1_BRUSH_PROPERTIES { opacity: solid, transform: Matrix3x2::translation(x, y) };
         let Ok(paint) = t.CreateBitmapBrush(&image, Some(&how), Some(&place)) else { return };
         t.FillGeometry(what, &paint, None);
     }

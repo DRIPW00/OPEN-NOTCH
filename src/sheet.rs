@@ -783,8 +783,9 @@ impl App {
 
     /// The grain over glass (pane.rs), to be laid on it again and again. No icon has its number.
     pub(crate) unsafe fn grain(&self, t: &ID2D1RenderTarget) -> Option<ID2D1BitmapBrush> {
-        let image = self.kept(0, pane::TILE as u32, || {
-            let mut next = pane::grain();
+        let much = (pane::GRAIN * self.prefs.tuning.grain).div_ceil(50).max(1); // never none: the pointer finds it by that
+        let image = self.kept(0, pane::TILE as u32 | much << 16, || {
+            let mut next = pane::grain_of(much);
             let px: Vec<u8> = (0..pane::TILE * pane::TILE).flat_map(|_| next().to_le_bytes()).collect();
             gfx::bitmap(t, &px, pane::TILE as u32).ok()
         })?;

@@ -576,6 +576,7 @@ impl App {
     /// The material, as set now; draw everything in it.
     pub(crate) unsafe fn follow_looks(&mut self) {
         glass::set_clear(self.prefs.clear);
+        glass::tune(self.prefs.tuning);
         self.follow_shadows();
         glass::choose(if self.fancy() { self.prefs.material } else { 0 });
         self.redraw();

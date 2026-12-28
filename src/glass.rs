@@ -1,28 +1,90 @@
 //! What the new look's black shapes are made of (Settings > Appearance > Material). Black needs
 //! nothing. For Acrylic the black is only a tint, and right behind each of our windows is a pane: a
 //! window that lets clicks through, cut to the same shapes, in which Windows' own window manager
-//! shows what's really behind, blurred (behind.rs). Where it doesn't, all is black.
+//! shows what's really behind, blurred (behind.rs). Where it doesn't, all is black. Graphite is a surface of its own, as
+//! solid as black. For Liquid our own shaders draw what's in the panes (liquid.rs): it begins as Acrylic, and is that where
+//! there's no graphics card for it.
 
 use super::*;
 use behind::{Maker, View};
 use shadow::Outline;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use liquid::Gpu;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::Mutex;
 use windows::core::{implement, Interface, Ref};
 use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
 use windows_numerics::Vector3;
 use windows::Win32::System::WinRT::Graphics::Direct2D::{IGeometrySource2DInterop, IGeometrySource2DInterop_Impl};
 use windows::UI::Composition::CompositionPath;
-/// The choices, as Settings names them.
-pub(crate) const MATERIALS: [&str; 2] = ["Black", "Acrylic"];
+/// The choices, as Settings names them, and as the settings' file does.
+pub(crate) const MATERIALS: [&str; 4] = ["Black", "Acrylic", "Liquid", "Graphite"];
+pub(crate) const IN_FILE: [&str; 4] = ["black", "acrylic", "liquid", "graphite"];
+pub(crate) const ACRYLIC: usize = 1;
+pub(crate) const LIQUID: usize = 2;
+pub(crate) const GRAPHITE: usize = 3;
 
 static MATERIAL: AtomicU8 = AtomicU8::new(0);
+/// There's no graphics card Liquid can be drawn with, or it failed too often.
+static NO_LIQUID: AtomicBool = AtomicBool::new(false);
+
+/// All that can be set of it, %. 50 is as it was before it could be.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Tuning {
+    /// How far what's behind is blurred, how strong its colours are, and how much grain there is.
+    pub(crate) blur: u32,
+    pub(crate) vivid: u32,
+    pub(crate) grain: u32,
+    /// Liquid's: how far its rim bends, and how strong the light is there.
+    pub(crate) bend: u32,
+    pub(crate) shine: u32,
+}
+
+impl Tuning {
+    pub(crate) const USUAL: Tuning = Tuning { blur: 50, vivid: 50, grain: 50, bend: 50, shine: 50 };
+}
+
+/// The glass as a whole: its name, how much it lets through, and the rest.
+pub(crate) const GLASSES: [(&str, u32, Tuning); 3] = [
+    ("Clear", 80, Tuning { blur: 22, vivid: 55, ..Tuning::USUAL }),
+    ("Frosted", settings::CLEAR, Tuning::USUAL),
+    ("Dense", 25, Tuning { blur: 80, vivid: 42, ..Tuning::USUAL }),
+];
+
+static TUNED: Mutex<Tuning> = Mutex::new(Tuning::USUAL);
+
+pub(crate) fn tuned() -> Tuning {
+    TUNED.lock().map_or(Tuning::USUAL, |t| *t)
+}
+
+/// The blur, px, and how much stronger colours are made.
+pub(crate) fn blur() -> f32 {
+    (behind::BLUR * tuned().blur as f32 / 50.0).max(0.6)
+}
+
+pub(crate) fn vivid() -> f32 {
+    behind::VIVID * tuned().vivid as f32 / 50.0
+}
 
 /// How much of what's behind it lets through, %.
 static CLEAR: AtomicU8 = AtomicU8::new(50);
 
 /// Is there anything behind the black?
 pub(crate) fn on() -> bool {
-    MATERIAL.load(Relaxed) != 0 && !behind::blind()
+    matches!(MATERIAL.load(Relaxed) as usize, ACRYLIC | LIQUID) && !behind::blind()
+}
+
+pub(crate) fn graphite() -> bool {
+    MATERIAL.load(Relaxed) as usize == GRAPHITE
+}
+
+/// Is it to be Liquid, as far as can be?
+pub(crate) fn liquid() -> bool {
+    on() && MATERIAL.load(Relaxed) as usize == LIQUID && !NO_LIQUID.load(Relaxed)
+}
+
+/// It was tried, and can't be here.
+pub(crate) fn no_liquid() -> bool {
+    NO_LIQUID.load(Relaxed)
 }
 
 /// Settings > Appearance > Transparency.
@@ -52,7 +114,30 @@ pub(crate) fn colour_over() -> f32 {
 
 /// Follow the setting (`kind`: index into MATERIALS).
 pub(crate) fn choose(kind: usize) {
-    MATERIAL.store(kind as u8, Relaxed);
+    let was = MATERIAL.swap(kind as u8, Relaxed) as usize;
+    if was != kind && (was == LIQUID || kind == LIQUID) {
+        NO_LIQUID.store(false, Relaxed); // chosen again is another try
+        again(); // panes are made for one or the other
+    }
+}
+
+/// Settings > Appearance: how the glass looks. What's on the screen follows at once.
+pub(crate) unsafe fn tune(to: Tuning) {
+    let was = TUNED.lock().map_or(to, |mut t| std::mem::replace(&mut *t, to));
+    if was == to {
+        return;
+    }
+    PANES.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return };
+        let Panes { maker: Some((maker, _)), gpu, all, .. } = &mut *p else { return };
+        for pane in all.values_mut() {
+            let _ = pane.view.refrost(maker);
+            if let Some(gpu) = gpu {
+                let _ = pane.pour(gpu, 0.0);
+            }
+        }
+        let _ = maker.commit();
+    });
 }
 
 /// A shape's outline as numbers, to know how far from its edge a pixel is.
@@ -104,11 +189,22 @@ struct Pane {
     /// cut in two steps, it would be somewhere else for a moment in between.
     place: RECT,
     frame: RECT,
+    /// Where its window is, as Liquid has it.
+    at: RECT,
     /// What it was last cut to, and how solid.
     shapes: Vec<Shape>,
     alpha: f32,
     shown: Option<Showing>,
+    /// Which way its light comes from, and what Liquid was last drawn of.
+    light: [f32; 2],
+    drawn: Option<Drew>,
 }
+
+/// Where its light is when the pointer isn't on it: up on the left.
+const LAMP: [f32; 2] = [-0.55, -0.835];
+
+/// What a drawing of Liquid depends on: its shapes, where it is, its look and which picture of what's behind.
+type Drew = (Vec<liquid::Form>, RECT, liquid::Look, u32, u32);
 
 /// What a pane shows: cut to what, how solid and how black.
 type Showing = (Vec<([f32; 7], [f32; 6])>, u32, u32);
@@ -126,6 +222,9 @@ impl Drop for Pane {
 struct Panes {
     /// There while there are panes, and what their outlines are drawn with.
     maker: Option<(Maker, ID2D1Factory)>,
+    /// What Liquid is drawn with, and how often it was lost.
+    gpu: Option<Gpu>,
+    lost: u32,
     /// By the window each is behind.
     all: HashMap<isize, Pane>,
     /// What was drawn last on each window, whatever it's made of; for `Still`.
@@ -239,9 +338,12 @@ pub(crate) unsafe fn step(dt: f32) -> bool {
         let Ok(mut p) = p.try_borrow_mut() else { return false };
         let p = &mut *p;
         let mut left = false;
-        if let Some((maker, _)) = &p.maker {
+        if let Some((maker, factory)) = &p.maker {
             for pane in p.all.values_mut() {
                 left |= pane.view.tidy(maker);
+                if let Some(gpu) = p.gpu.as_ref().filter(|_| pane.view.looks()) {
+                    left |= pane.next(maker, factory, gpu, dt);
+                }
             }
         }
         let Some(since) = p.stills.since else { return left };
@@ -312,21 +414,51 @@ impl Panes {
             self.maker = Some((Maker::new()?, D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?));
         }
         let Some((maker, factory)) = &self.maker else { return Ok(()) };
+        let gpu = if liquid() { self.gpu.as_ref() } else { None };
+        if liquid() && gpu.is_none() {
+            ask_for_gpu();
+        }
         let pane = match self.all.entry(key) {
             std::collections::hash_map::Entry::Occupied(pane) => pane.into_mut(),
             std::collections::hash_map::Entry::Vacant(free) => {
                 let top = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST;
                 let hwnd = window_of_glass(top | WS_EX_NOREDIRECTIONBITMAP)?;
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-                let view = View::new(maker, hwnd, window, place).inspect_err(|_| {
+                let view = View::new(maker, gpu, hwnd, window, place).inspect_err(|_| {
                     let _ = DestroyWindow(hwnd);
                 })?;
-                free.insert(Pane { hwnd, view, place: RECT::default(), frame: RECT::default(), shapes: Vec::new(), alpha: 1.0, shown: None })
+                free.insert(Pane { hwnd, view, place: RECT::default(), frame: RECT::default(), at: place, shapes: Vec::new(), alpha: 1.0, shown: None, light: LAMP, drawn: None })
             }
         };
         (pane.shapes, pane.alpha) = (shapes.to_vec(), alpha);
-        pane.view.follow(maker, window, place)?;
-        pane.cut(maker, factory, place)
+        if let Some(gpu) = gpu.filter(|_| !pane.view.looks()) {
+            let _ = pane.view.open_eyes(maker, gpu, window); // else it stays Acrylic
+        }
+        pane.view.follow(maker, gpu, window, place)?;
+        pane.cut(maker, factory, place)?;
+        if let Some(gpu) = gpu {
+            pane.at = place;
+            if pane.pour(gpu, 0.0).is_err() {
+                self.lose_gpu();
+            }
+        }
+        Ok(())
+    }
+
+    /// The graphics card is gone, or its driver was changed: Acrylic until there's another. Not for ever.
+    unsafe fn lose_gpu(&mut self) {
+        const OFTEN: u32 = 4;
+        self.gpu = None;
+        if let Some((maker, _)) = &self.maker {
+            for pane in self.all.values_mut() {
+                pane.view.close_eyes(maker);
+                (pane.drawn, pane.shown) = (None, None);
+            }
+        }
+        self.lost += 1;
+        if self.lost >= OFTEN {
+            NO_LIQUID.store(true, Relaxed);
+        }
     }
 
     /// All that `ready` changed is on the screen with the next frame. Before the window over it
@@ -345,7 +477,7 @@ impl Panes {
         if !on() {
             self.all.remove(&(window.0 as isize));
             if self.all.is_empty() {
-                self.maker = None; // nothing of it stays with Black
+                (self.maker, self.gpu) = (None, None); // nothing of it stays with Black
             }
             return Ok(());
         }
@@ -354,6 +486,9 @@ impl Panes {
         let visible = IsWindowVisible(window).as_bool();
         if visible != IsWindowVisible(pane.hwnd).as_bool() {
             put_below(pane.hwnd, window, visible);
+            if let (false, Some((maker, _))) = (visible, &self.maker) {
+                pane.close_eyes(maker);
+            }
         }
         Ok(())
     }
@@ -373,7 +508,7 @@ fn framed(frame: RECT, was: RECT, place: RECT) -> RECT {
 }
 
 impl Pane {
-    unsafe fn at(&self) -> Result<()> {
+    unsafe fn placed(&self) -> Result<()> {
         let f = self.frame;
         SetWindowPos(self.hwnd, None, f.left, f.top, f.right - f.left, f.bottom - f.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
     }
@@ -383,7 +518,7 @@ impl Pane {
         let frame = framed(self.frame, self.place, place);
         if (frame.right - frame.left, frame.bottom - frame.top) != (self.frame.right - self.frame.left, self.frame.bottom - self.frame.top) {
             (self.frame, self.place) = (frame, place);
-            self.at()?;
+            self.placed()?;
         }
         let same = (self.place.right - self.place.left, self.place.bottom - self.place.top) == (place.right - place.left, place.bottom - place.top);
         if !same {
@@ -396,14 +531,15 @@ impl Pane {
     unsafe fn go(&mut self, place: RECT) -> Result<()> {
         if self.place != place {
             (self.frame, self.place) = (framed(self.frame, self.place, place), place);
-            self.at()?;
+            self.placed()?;
         }
         Ok(())
     }
 
     /// Cut it to its shapes, for the window at `place`. The screen has that after `commit`.
     unsafe fn cut(&mut self, maker: &Maker, factory: &ID2D1Factory, place: RECT) -> Result<()> {
-        let black = self.shapes.iter().map(|s| s.shade).fold(0.0, f32::max);
+        // Liquid has it in itself, under the light at its edge.
+        let black = if self.view.poured.is_some() { 0.0 } else { self.black() };
         let cuts = self.shapes.iter().map(|s| (s.key, [s.at.M11, s.at.M12, s.at.M21, s.at.M22, s.at.M31, s.at.M32])).collect();
         let now = (cuts, self.alpha.to_bits(), black.to_bits());
         let size = Vector2 { X: (place.right - place.left) as f32, Y: (place.bottom - place.top) as f32 };
@@ -432,9 +568,196 @@ impl Pane {
         self.shown = Some(now);
         Ok(())
     }
+
+    /// How much black there is over what's behind it.
+    fn black(&self) -> f32 {
+        self.shapes.iter().map(|s| s.shade).fold(0.0, f32::max)
+    }
+
+    /// Nobody sees it: what Liquid takes goes.
+    unsafe fn close_eyes(&mut self, maker: &Maker) {
+        if self.view.looks() {
+            self.view.close_eyes(maker);
+            (self.drawn, self.shown) = (None, None);
+        }
+    }
+
+    /// Liquid's next frame, if anything of it is another. True while the light is on its way.
+    unsafe fn next(&mut self, maker: &Maker, factory: &ID2D1Factory, gpu: &Gpu, dt: f32) -> bool {
+        let first = self.view.poured.is_none();
+        let new = self.view.sees(maker, gpu).unwrap_or(false);
+        let moves = self.pour(gpu, dt).unwrap_or(false);
+        if new && first {
+            // Now it's there, and what was before it goes, in the same frame.
+            let place = self.at;
+            let _ = self.cut(maker, factory, place);
+            let _ = maker.commit();
+        }
+        moves
+    }
+
+    /// Draw Liquid, unless it's as it was. True while the light is on its way.
+    unsafe fn pour(&mut self, gpu: &Gpu, dt: f32) -> Result<bool> {
+        let (at, s, black) = (self.at, GetDpiForWindow(self.hwnd) as f32 / 96.0, self.black());
+        let Some(p) = &mut self.view.poured else { return Ok(false) };
+        // The light follows the pointer while that's on it, more so the further it's from the middle.
+        let (mut pointer, mut to) = (POINT::default(), LAMP);
+        let (w, h) = ((at.right - at.left) as f32, (at.bottom - at.top) as f32);
+        if GetCursorPos(&mut pointer).is_ok() && (at.left..at.right).contains(&pointer.x) && (at.top..at.bottom).contains(&pointer.y) {
+            let (x, y) = (((pointer.x - at.left) as f32 / w - 0.5) * 2.0, ((pointer.y - at.top) as f32 / h - 0.5) * 2.0);
+            let (x, y) = (LAMP[0] * 0.45 + x, LAMP[1] * 0.45 + y);
+            let far = x.hypot(y).max(0.001);
+            to = [x / far, y / far];
+        }
+        let k = 1.0 - (-dt * 9.0).exp();
+        let mut light: [f32; 2] = std::array::from_fn(|i| self.light[i] + (to[i] - self.light[i]) * k);
+        let away = (to[0] - light[0]).hypot(to[1] - light[1]);
+        if away < 0.01 {
+            light = to;
+        }
+        self.light = light;
+        let forms: Vec<liquid::Form> = self.shapes.iter().take(liquid::FORMS).map(Shape::form).collect();
+        let deep = self.shapes.iter().map(Shape::deep).fold(f32::MAX, f32::min);
+        let look = look_of(s, deep, black, light);
+        let (hues, time) = theme::flows();
+        let look = liquid::Look { hues, hued: hues_over(), ..look };
+        let now: Drew = (forms, at, look, p.nth, if look.hued > 0.0 { time.to_bits() } else { 0 });
+        if self.drawn.as_ref() != Some(&now) {
+            p.glass.fit((w.max(1.0) as u32, h.max(1.0) as u32))?;
+            p.glass.draw(gpu, &now.0, &look, ((p.of.left - at.left) as f32, (p.of.top - at.top) as f32), time)?;
+            self.drawn = Some(now);
+        }
+        Ok(light != to)
+    }
+}
+
+/// How much of the cover's colours there is in Liquid: about as much as lies over Acrylic.
+fn hues_over() -> f32 {
+    if theme::on() { 0.62 } else { 0.0 }
+}
+
+/// Liquid as it's set, on a shape so `deep`: its rim has to have room twice, and half as much between.
+fn look_of(s: f32, deep: f32, shade: f32, light: [f32; 2]) -> liquid::Look {
+    let t = tuned();
+    let usual = liquid::Look::new(s);
+    let rim = usual.rim.min(deep * 0.42).max(1.0);
+    let part = |v: u32| v as f32 / 50.0;
+    liquid::Look {
+        rim,
+        bend: usual.bend * (rim / usual.rim) * part(t.bend),
+        parted: usual.parted * part(t.bend).min(1.5),
+        shade,
+        blur: usual.blur * part(t.blur) * s.max(1.0) / s,
+        frost: if t.blur == 0 { 0.0 } else { usual.frost },
+        vivid: usual.vivid * part(t.vivid),
+        grain: usual.grain * part(t.grain),
+        light,
+        shine: usual.shine * part(t.shine),
+        ..usual
+    }
+}
+
+static MAKING: AtomicBool = AtomicBool::new(false);
+static MADE: Mutex<Option<Sent>> = Mutex::new(None);
+
+struct Sent(Option<Gpu>);
+// SAFETY: a D3D11 device and what it makes may go from thread to thread; its context is only used where it ends up.
+unsafe impl Send for Sent {}
+
+/// Getting the graphics card ready takes a tenth of a second or more: elsewhere, meanwhile it's Acrylic.
+fn ask_for_gpu() {
+    if MAKING.swap(true, Relaxed) {
+        return;
+    }
+    let notch = window::NOTCH_HWND.with(|h| h.get());
+    let make = move || unsafe {
+        let window = HWND(notch as *mut _);
+        let output = frame::find_dxgi_output(MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY));
+        let gpu = Gpu::new(output.as_ref()).ok();
+        if let Ok(mut to) = MADE.lock() {
+            *to = Some(Sent(gpu));
+        }
+        let _ = PostMessageW(Some(window), behind::WM_BEHIND, WPARAM(4), LPARAM(0));
+    };
+    if std::thread::Builder::new().name("card".into()).spawn(make).is_err() {
+        MAKING.store(false, Relaxed);
+    }
+}
+
+/// It's ready, or there's none. True if all has to be drawn again.
+pub(crate) unsafe fn gpu_came() -> bool {
+    let came = MADE.lock().ok().and_then(|mut m| m.take());
+    MAKING.store(false, Relaxed);
+    let Some(Sent(gpu)) = came else { return false };
+    PANES.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return false };
+        match gpu {
+            Some(gpu) if liquid() && !p.all.is_empty() => p.gpu = Some(gpu),
+            Some(_) => return false,
+            None => NO_LIQUID.store(true, Relaxed),
+        }
+        true
+    })
+}
+
+/// There are new pictures of what's behind. True while there's more to do (`step`).
+pub(crate) unsafe fn see() -> bool {
+    behind::seen();
+    PANES.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return false };
+        let Panes { maker: Some((maker, factory)), gpu: Some(gpu), all, .. } = &mut *p else { return false };
+        let mut left = false;
+        for pane in all.values_mut().filter(|p| p.view.looks()) {
+            left |= pane.next(maker, factory, gpu, 0.0);
+        }
+        if !gpu.alive() {
+            p.lose_gpu();
+        }
+        left
+    })
+}
+
+/// The cover's colours have wandered on: Liquid is drawn with them.
+pub(crate) unsafe fn flow() {
+    PANES.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return };
+        let Panes { gpu: Some(gpu), all, .. } = &mut *p else { return };
+        for pane in all.values_mut().filter(|p| p.view.looks()) {
+            let _ = pane.pour(gpu, 0.0);
+        }
+    });
+}
+
+/// Nothing of ours has been open for a while: the graphics card's part goes too, if nothing shows it.
+pub(crate) fn rest() {
+    PANES.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            if p.all.values().all(|p| !p.view.looks()) {
+                p.gpu = None;
+            }
+        }
+    });
 }
 
 impl Shape {
+    /// Its outline as the shader has it.
+    fn form(&self) -> liquid::Form {
+        let (o, m) = (&self.cut.outline, &self.at);
+        liquid::Form {
+            turn: [m.M11, m.M12, m.M21, m.M22],
+            at: [m.M31, m.M32, o.cx, o.w / 2.0],
+            size: [o.h, o.r.max(0.5), o.shoulder, o.top.unwrap_or(0.0)],
+            how: [self.cut.up.unwrap_or(-1.0), self.cut.ends as u8 as f32, o.top.is_some() as u8 as f32, 0.0],
+        }
+    }
+
+    /// How deep it is where it's narrower.
+    fn deep(&self) -> f32 {
+        let o = &self.cut.outline;
+        // What hangs from an edge has no rim there.
+        o.w.min(o.top.map_or(o.h * 1.6, |t| o.h - t)).max(2.0)
+    }
+
     /// How far a place on its window is from its edge: more than 0 is outside.
     fn distance(&self, x: f32, y: f32) -> f32 {
         // From the window to the shape's own canvas: it's only ever moved, turned and flipped.
@@ -557,7 +880,7 @@ pub(crate) fn again() {
     PANES.with(|p| {
         let mut p = p.borrow_mut();
         p.all.clear();
-        p.maker = None;
+        (p.maker, p.gpu) = (None, None);
     });
 }
 
@@ -567,7 +890,7 @@ pub(crate) fn end() {
         let mut p = p.borrow_mut();
         p.stills = Stills::default();
         p.all.clear();
-        p.maker = None;
+        (p.maker, p.gpu) = (None, None);
     });
 }
 
@@ -731,6 +1054,13 @@ pub(crate) unsafe fn show_window(window: HWND, how: SHOW_WINDOW_CMD) {
         put_below(pane, window, how != SW_HIDE);
         if how != SW_HIDE {
             behind::stir(); // it isn't looked behind while it's hidden
+        } else {
+            PANES.with(|p| p.try_borrow_mut().map(|mut p| {
+                let Panes { maker: Some((maker, _)), all, .. } = &mut *p else { return };
+                if let Some(pane) = all.get_mut(&(window.0 as isize)) {
+                    pane.close_eyes(maker);
+                }
+            }).ok());
         }
     }
 }
@@ -740,7 +1070,7 @@ pub(crate) unsafe fn show_window(window: HWND, how: SHOW_WINDOW_CMD) {
 pub(crate) fn patch(hex: u32) -> Option<f32> {
     let [r, g, b] = [16, 8, 0].map(|shift| (hex >> shift) & 0xFF);
     let (most, least) = (r.max(g).max(b), r.min(g).min(b));
-    if !on() && !theme::on() || most - least > 10 {
+    if !on() && !theme::on() && !graphite() || most - least > 10 {
         return None;
     }
     if !on() {

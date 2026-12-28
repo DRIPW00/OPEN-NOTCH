@@ -52,6 +52,11 @@ pub(crate) fn tabs(redesigned: bool) -> Vec<&'static (Tab, &'static str, Icon, u
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Slide {
     Clear,
+    Blur,
+    Vivid,
+    Grain,
+    Bend,
+    Shine,
     Delay,
     DockHeight,
     DockLength,
@@ -64,6 +69,7 @@ pub(crate) const DELAY_STEP: u32 = 50;
 pub(crate) fn most_of(what: Slide) -> u32 {
     match what {
         Slide::Clear => CLEAR_MAX,
+        Slide::Blur | Slide::Vivid | Slide::Grain | Slide::Bend | Slide::Shine => 100,
         Slide::Delay => (settings::HOVER_MAX_MS - settings::HOVER_MIN_MS) / DELAY_STEP,
         Slide::DockHeight => onepiece::HEIGHTS.end() - onepiece::HEIGHTS.start(),
         Slide::DockLength => onepiece::LENGTHS.end() - onepiece::LENGTHS.start() + 1,
@@ -206,7 +212,21 @@ impl App {
                     return vec![group("Notch", notch), group("Motion", vec![menu("Animation speed", "", &SPEEDS, p.speed, Action::Speed)])];
                 }
                 notch.insert(0, pills("Shape", "", &settings::SHAPES, p.pill as usize, Action::Shape));
-                let made_of = if p.material != 0 && behind::blind() { "Acrylic isn't supported by this version of Windows. Black is used." } else { "Applies to the notch, top bar and dock." };
+                let glassy = matches!(p.material, glass::ACRYLIC | glass::LIQUID);
+                let made_of = if glassy && behind::blind() {
+                    "Glass isn't supported by this version of Windows. Black is used."
+                } else if p.material == glass::LIQUID && glass::no_liquid() {
+                    "Liquid needs a graphics card. Acrylic is used."
+                } else {
+                    "Applies to the notch, top bar and dock."
+                };
+                let mut whole: Vec<&'static str> = glass::GLASSES.iter().map(|g| g.0).collect();
+                let which = glass::GLASSES.iter().position(|g| (g.1, g.2) == (p.clear, p.tuning)).unwrap_or(whole.len());
+                if which == whole.len() {
+                    whole.push("Custom");
+                }
+                let t = p.tuning;
+                let set = |name: &'static str, what: Slide, v: u32, words: &'static str| slider(name, what, v, format!("{v}%")).words(words);
                 let mut colours = vec![part(Part::Shadow)];
                 if p.redesigned {
                     colours.insert(0, part(Part::Strips).words("theme accent"));
@@ -215,7 +235,13 @@ impl App {
                     group("Notch", notch),
                     group("Surface", vec![
                         pills("Material", made_of, &glass::MATERIALS, p.material, Action::Material).words("glass blur"),
-                        slider("Transparency", Slide::Clear, p.clear, format!("{}%", p.clear)).under(p.material != 0).words("glass opacity see through"),
+                        pills("Glass", "", &whole, which, Action::Glass).under(glassy).words("preset clear frosted dense"),
+                        set("Transparency", Slide::Clear, p.clear, "glass opacity see through").under(glassy),
+                        set("Blur", Slide::Blur, t.blur, "glass frost").under(glassy),
+                        set("Saturation", Slide::Vivid, t.vivid, "glass colour vivid").under(glassy),
+                        set("Grain", Slide::Grain, t.grain, "glass noise texture").under(glassy),
+                        set("Refraction", Slide::Bend, t.bend, "liquid glass bend lens edge").under(glassy && p.material == glass::LIQUID),
+                        set("Edge light", Slide::Shine, t.shine, "liquid glass shine highlight").under(glassy && p.material == glass::LIQUID),
                         switch("Windows transparency effects", "System setting for the Windows Start menu, taskbar and menus.", quick::transparency(), Action::Transparency),
                     ]),
                     group("Colour and shadow", colours),
