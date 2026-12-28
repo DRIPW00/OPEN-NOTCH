@@ -38,6 +38,7 @@ mod audio;
 mod bluetooth;
 mod brightness;
 mod calendar;
+mod canvas;
 mod ear;
 mod edge;
 mod frame;
@@ -57,6 +58,7 @@ mod games;
 mod gfx;
 mod glass;
 mod grab;
+mod ground;
 mod head;
 mod late;
 mod layouts;
@@ -148,6 +150,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use action::Action;
+use canvas::{Canvas, Key};
 use edge::{Edge, EDGES};
 use gfx::{rect, rgb, Gfx, Icon};
 use media::{Command, Media, MediaSnapshot, Repeat, Session, Status, WM_MEDIA_UPDATE};
@@ -377,7 +380,7 @@ struct App {
     dpi_scale: f32,
     // What it's drawn with: made as it's used, let go of at rest (frame.rs)
     factory: Made<ID2D1Factory>,
-    target: Made<ID2D1DCRenderTarget>,
+    target: Made<ID2D1DeviceContext>,
     brush: Made<ID2D1SolidColorBrush>,
     gfx: Made<Gfx>,
     mem_dc: HDC,
@@ -393,6 +396,8 @@ struct App {
     /// All of it was drawn at this size, with this line of the song on it: a frame may add to that
     /// (`tick_music`).
     painted: Option<(i32, i32, Option<u64>)>,
+    /// Where the notch's pixels aren't what was drawn last (canvas.rs): the waveform alone goes past that.
+    spoiled: Option<RECT>,
     px_w: i32,
     px_h: i32,
     /// Where the content goes for the notch's edge in the frame being drawn (edge.rs), so
@@ -756,6 +761,7 @@ impl App {
             by_hand: false,
             drawn: (0, 0, 0),
             painted: None,
+            spoiled: None,
             px_w: 0,
             px_h: 0,
             view: Matrix3x2::identity(),
@@ -959,6 +965,7 @@ impl App {
         let size = self.room();
         let (bitmap, bits) = pixels(self.mem_dc, size)?;
         (self.bits, self.painted) = (bits, None);
+        canvas::forget(self.hwnd);
         (self.px_w, self.px_h) = size;
         if !self.bitmap.is_invalid() {
             let _ = DeleteObject(self.bitmap.into());
@@ -992,6 +999,7 @@ impl App {
         let made = pixels(self.mem_dc, size);
         if let Ok((bitmap, bits)) = made {
             (self.bits, self.painted) = (bits, None);
+            canvas::forget(self.hwnd);
             // Against its edge and in the middle of it, as the window is on the screen.
             let within = RECT { left: 0, top: 0, right: size.0, bottom: size.1 };
             let (x, y) = self.prefs.edge.place(within, within, was.0, was.1);
@@ -1074,7 +1082,6 @@ unsafe fn pixels(dc: HDC, size: (i32, i32)) -> Result<(HBITMAP, *mut u32)> {
     let mut bits = std::ptr::null_mut();
     let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
     SelectObject(dc, bitmap.into());
-    frame::unbind();
     Ok((bitmap, bits.cast()))
 }
 

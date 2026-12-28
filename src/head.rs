@@ -169,7 +169,7 @@ impl App {
     /// The row: a tab for each page, the one showing with its name; at the other end camera and
     /// microphone while they're in use, the gear (if there's no bar with one), and the pin. Or the
     /// column, which has no room for names.
-    pub(crate) unsafe fn draw_head(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32, pages: &[Page], hits: &mut Vec<(D2D_RECT_F, Action)>) {
+    pub(crate) unsafe fn draw_head(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32, pages: &[Page], hits: &mut Vec<(D2D_RECT_F, Action)>) {
         let s = self.dpi_scale;
         let (left, w) = (self.px_w as f32 / 2.0 - self.card_w() / 2.0 * s, self.card_w());
         let tall = self.tall();

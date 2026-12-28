@@ -191,9 +191,9 @@ impl App {
             }
             *bitmap = tiny;
         }
-        frame::unbind();
         self.shadow_bits = std::ptr::null_mut();
         (self.bits, self.painted) = (std::ptr::null_mut(), None);
+        canvas::forget(self.hwnd);
         self.shadow_key = (-1, -1);
     }
 

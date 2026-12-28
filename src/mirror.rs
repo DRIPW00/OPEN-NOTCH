@@ -320,7 +320,7 @@ impl App {
         }
     }
 
-    pub(crate) unsafe fn draw_mirror(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_mirror(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let Some(mirror) = &self.mirror else { return Vec::new() };
         let s = self.dpi_scale;
         let (w_box, h) = (self.w_box(), self.mirror_h());
@@ -340,7 +340,7 @@ impl App {
             // The same surface for each picture.
             let fits = drawn.as_ref().is_some_and(|d| d.1 == shared.size);
             if shared.count > 0 && !fits {
-                *drawn = gfx::picture(t, shared.px.as_ptr().cast(), shared.size.0, shared.size.1).ok().map(|b| (b, shared.size, shared.count));
+                *drawn = gfx::picture(t.raw(), shared.px.as_ptr().cast(), shared.size.0, shared.size.1).ok().map(|b| (b, shared.size, shared.count));
             } else if let Some(d) = drawn.as_mut().filter(|d| d.2 != shared.count) {
                 let _ = d.0.CopyFromMemory(None, shared.px.as_ptr().cast(), shared.size.0 * 4);
                 d.2 = shared.count;
@@ -353,7 +353,8 @@ impl App {
             let come = self.fx_val(look::fx_id("mirror"), 1.0, 0.0).clamp(0.0, 1.0);
             let how = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
             let place = Matrix3x2 { M11: -k, M12: 0.0, M21: 0.0, M22: k, M31: (r.left + r.right + w * k) / 2.0, M32: (r.top + r.bottom - tall * k) / 2.0 };
-            if let Ok(live) = t.CreateBitmapBrush(picture, Some(&how), Some(&D2D1_BRUSH_PROPERTIES { opacity: alpha * come, transform: place })) {
+            // (A brush of its own each time: the picture is another in the same place.)
+            if let Ok(live) = t.raw().CreateBitmapBrush(picture, Some(&how), Some(&D2D1_BRUSH_PROPERTIES { opacity: alpha * come, transform: place })) {
                 t.FillRoundedRectangle(&round(r, head::TILE), &live);
             }
         } else {

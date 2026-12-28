@@ -5,7 +5,7 @@ use super::*;
 impl App {
     /// A tile's icon. Wi-Fi's shows the signal of the network you're on (new look).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_net_icon(&self, t: &ID2D1RenderTarget, icon: Icon, on: bool, cx: f32, cy: f32, size: f32, brush: &ID2D1Brush) {
+    pub(crate) unsafe fn draw_net_icon(&self, t: &Canvas, icon: Icon, on: bool, cx: f32, cy: f32, size: f32, brush: &ID2D1Brush) {
         match self.wifi_state.connected() {
             Some(network) if icon == Icon::Wifi && on && self.fancy() => self.gfx.wifi(t, wifi::arcs(network.signal), cx, cy, size, brush),
             _ => self.gfx.icon(t, icon, cx, cy, size, brush),
@@ -13,7 +13,7 @@ impl App {
     }
 
     /// Network page: Wi-Fi and Bluetooth tiles; clicking one lists networks / devices below.
-    pub(crate) unsafe fn draw_network(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_network(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let w_box = self.w_box();

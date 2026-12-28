@@ -232,7 +232,7 @@ thread_local! {
 }
 
 /// A black shape was drawn on `t`, as solid as `tint()`.
-pub(crate) unsafe fn drawn(t: &ID2D1RenderTarget, cut: Cut, key: [f32; 7], large: bool) {
+pub(crate) unsafe fn drawn(t: &Canvas, cut: Cut, key: [f32; 7], large: bool) {
     let mut at = Matrix3x2::identity();
     t.GetTransform(&mut at);
     DRAWN.with(|d| d.borrow_mut().push(Shape { cut, key, at, shade: shade(large), casts: large }));
@@ -998,15 +998,34 @@ unsafe fn put_below(pane: HWND, window: HWND, show: bool) {
 #[derive(Clone, Copy)]
 pub(crate) struct Layer {
     pub(crate) to: Option<POINT>,
-    pub(crate) pixels: Option<(HDC, SIZE)>,
+    /// ... and which part of them is new.
+    pub(crate) pixels: Option<(HDC, SIZE, RECT)>,
     pub(crate) alpha: u8,
 }
 
 impl Layer {
     unsafe fn put(&self, window: HWND) -> Result<()> {
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: self.alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let (from, pixels) = (POINT::default(), self.pixels.as_ref());
-        UpdateLayeredWindow(window, None, self.to.as_ref().map(|p| p as *const _), pixels.map(|p| &raw const p.1), pixels.map(|p| p.0), pixels.map(|_| &raw const from), COLORREF(0), Some(&blend), ULW_ALPHA)
+        let (from, null) = (POINT::default(), std::ptr::null());
+        let to = self.to.as_ref().map_or(null, |p| p as *const POINT);
+        let mut how = UPDATELAYEREDWINDOWINFO { cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32, pptDst: to, pblend: &blend, dwFlags: ULW_ALPHA, ..Default::default() };
+        if let Some((dc, size, part)) = &self.pixels {
+            (how.psize, how.hdcSrc, how.pptSrc) = (size, *dc, &from);
+            if (part.left, part.top, part.right, part.bottom) != (0, 0, size.cx, size.cy) {
+                how.prcDirty = part;
+            }
+        }
+        UpdateLayeredWindowIndirect(window, &how).ok()
+    }
+
+    /// It takes the place of `was`, which was never put there: what was new in that is so in this.
+    fn instead(&mut self, was: &Layer) {
+        match (&mut self.pixels, &was.pixels) {
+            (Some(now), Some(was)) => now.2 = canvas::around(&now.2, &was.2),
+            (None, Some(_)) => self.pixels = was.pixels,
+            _ => {}
+        }
+        self.to = self.to.or(was.to);
     }
 }
 
@@ -1045,9 +1064,20 @@ pub(crate) unsafe fn grows(window: HWND, shapes: &[Shape]) -> bool {
     GROWING.with(|g| g.borrow().on) && was.is_some_and(|was| area(shapes) > was)
 }
 
+/// One for that window may still be waiting for the next frame.
+fn in_place_of(window: HWND, mut layer: Layer) -> Layer {
+    GROWING.with(|g| g.borrow_mut().all.retain(|a| {
+        if a.0 == window {
+            layer.instead(&a.2);
+        }
+        a.0 != window
+    }));
+    layer
+}
+
 /// The shadow of one that `grows` waits as well: with it larger than the glass there'd be that line too.
 pub(crate) unsafe fn shadow(window: HWND, layer: Layer, later: bool) {
-    GROWING.with(|g| g.borrow_mut().all.retain(|a| a.0 != window));
+    let layer = in_place_of(window, layer);
     if later {
         GROWING.with(|g| g.borrow_mut().all.push((window, RECT::default(), layer)));
     } else {
@@ -1059,7 +1089,7 @@ pub(crate) unsafe fn shadow(window: HWND, layer: Layer, later: bool) {
 pub(crate) unsafe fn layer(window: HWND, shapes: &[Shape], alpha: f32, layer: Layer, size: (i32, i32)) -> Result<()> {
     let at = layer.to.map(|p| (p.x, p.y));
     let grows = grows(window, shapes);
-    GROWING.with(|g| g.borrow_mut().all.retain(|a| a.0 != window));
+    let layer = in_place_of(window, layer);
     follow(window, shapes, alpha, at, size, |place| {
         if grows {
             GROWING.with(|g| g.borrow_mut().all.push((window, place, layer)));

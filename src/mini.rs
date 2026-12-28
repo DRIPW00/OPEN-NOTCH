@@ -70,9 +70,10 @@ pub(crate) fn parts(p: &Prefs, w: f32, blind: bool) -> [f32; PARTS] {
 
 impl App {
     /// The picture in `r`, px, with everything where `at` says, design px.
-    pub(crate) unsafe fn draw_mini(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, r: D2D_RECT_F, at: [f32; PARTS]) {
+    pub(crate) unsafe fn draw_mini(&self, t: &Canvas, brush: &ID2D1Brush, r: D2D_RECT_F, at: [f32; PARTS]) {
         let (s, fonts, p) = (self.dpi_scale, &self.gfx.fonts, &self.prefs);
-        let Ok(edge) = self.factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r, radiusX: ROUND * s, radiusY: ROUND * s }) else { return };
+        let edge = canvas::path(Key::new(42).f(&[r.left, r.top, r.right, r.bottom, s]), || self.factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r, radiusX: ROUND * s, radiusY: ROUND * s }));
+        let Ok(edge) = edge else { return };
         let layer = D2D1_LAYER_PARAMETERS {
             contentBounds: r,
             geometricMask: std::mem::ManuallyDrop::new(edge.cast().ok()),

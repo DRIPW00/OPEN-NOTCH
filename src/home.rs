@@ -33,7 +33,7 @@ impl App {
     }
 
     /// The small bubble under a hovered camera/mic indicator: "Microphone · Discord, …".
-    pub(crate) unsafe fn draw_privacy_bubble(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, flag: u8, anchor: &D2D_RECT_F, pop: f32, fade: f32) {
+    pub(crate) unsafe fn draw_privacy_bubble(&self, t: &Canvas, brush: &ID2D1Brush, flag: u8, anchor: &D2D_RECT_F, pop: f32, fade: f32) {
         let s = self.dpi_scale;
         let (title, colour) = if flag == privacy::CAMERA { ("Camera", CAMERA_GREEN) } else { ("Microphone", MIC_ORANGE) };
         let apps = self.privacy_info.as_ref().map(|p| p.users(flag)).unwrap_or_default();
@@ -78,16 +78,7 @@ impl App {
         self.brush.SetColor(&rgb(0x1C1C1E, 1.0));
         t.FillRoundedRectangle(&body, brush);
         // Little arrow pointing at the indicator.
-        if let Ok(geometry) = self.factory.CreatePathGeometry() {
-            if let Ok(sink) = geometry.Open() {
-                sink.BeginFigure(corners[0], D2D1_FIGURE_BEGIN_FILLED);
-                sink.AddLines(&corners[1..]);
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                if sink.Close().is_ok() {
-                    t.FillGeometry(&geometry, brush, None);
-                }
-            }
-        }
+        self.gfx.shape(t, &corners, None, brush);
         self.brush.SetColor(&rgb(0x3A3A3C, 1.0));
         t.DrawRoundedRectangle(&body, brush, 1.0 * s, None);
 
@@ -99,7 +90,7 @@ impl App {
     }
 
     /// Small coloured dots for camera/mic, ending at `right_x` (right to left).
-    pub(crate) unsafe fn draw_privacy_dots(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, right_x: f32, cy: f32, alpha: f32) {
+    pub(crate) unsafe fn draw_privacy_dots(&self, t: &Canvas, brush: &ID2D1Brush, right_x: f32, cy: f32, alpha: f32) {
         let s = self.dpi_scale;
         let dots = self.privacy_colours();
         for (i, (colour, _, _)) in dots.iter().rev().enumerate() {
@@ -113,7 +104,7 @@ impl App {
     /// Closed, nothing playing (design 6A): "9:41 THU 26" on the left; camera/mic dots and
     /// the battery ring on the right.
     /// Closed, no slider showing: the clock, or (while music plays) now playing, cross-faded.
-    pub(crate) unsafe fn draw_idle_closed(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_idle_closed(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         let side = self.prefs.edge.sideways();
         if let Some(who) = self.ai_closed() {
             return if side { self.draw_ai_closed_side(who, t, brush, alpha) } else { self.draw_ai_closed(who, t, brush, alpha) };
@@ -137,7 +128,7 @@ impl App {
 
     /// Closed on a left/right edge (a tall pill): hours over minutes, the day, camera/mic
     /// dots, the battery ring at the bottom.
-    pub(crate) unsafe fn draw_clock_closed_side(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_clock_closed_side(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let h = self.layout.1 * s;
@@ -180,7 +171,7 @@ impl App {
 
     /// Closed on a left/right edge while music plays: album art on top, the time, camera/mic dots,
     /// the waveform at the bottom. Classic has the song's title there, running down the pill.
-    pub(crate) unsafe fn draw_now_playing_closed_side(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_now_playing_closed_side(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         let Some(session) = self.current() else { return };
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
@@ -217,7 +208,7 @@ impl App {
 
     /// The new-song pop-up on a left/right edge: a small tall card, art on top, the song
     /// centred under it, time left and the waveform at the bottom.
-    unsafe fn draw_track_hud_side(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    unsafe fn draw_track_hud_side(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         let Some(session) = self.current() else { return };
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
@@ -240,7 +231,7 @@ impl App {
 
     /// `text` centred between `x0` and `x1` (left-aligned fonts, so measured first).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn centred_text(&self, text: &str, font: &IDWriteTextFormat, x0: f32, x1: f32, top: f32, bottom: f32, t: &ID2D1RenderTarget, brush: &ID2D1Brush) {
+    pub(crate) unsafe fn centred_text(&self, text: &str, font: &IDWriteTextFormat, x0: f32, x1: f32, top: f32, bottom: f32, t: &Canvas, brush: &ID2D1Brush) {
         let w = (self.gfx.measure(text, font) + 1.0).min(x1 - x0);
         let x = (x0 + x1 - w) / 2.0;
         self.gfx.text(t, text, font, rect(x, top, x + w, bottom), brush);
@@ -248,7 +239,7 @@ impl App {
 
     /// Home, open on a left/right edge (the narrow card): the time big and centred, the
     /// date under it, camera/mic in use, then the battery ring with its % and status.
-    unsafe fn draw_idle_open_side(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    unsafe fn draw_idle_open_side(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
@@ -335,7 +326,7 @@ impl App {
     }
 
     /// The camera/mic dots, centred on `cx`.
-    pub(crate) unsafe fn draw_privacy_dots_centred(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, cx: f32, cy: f32, alpha: f32) {
+    pub(crate) unsafe fn draw_privacy_dots_centred(&self, t: &Canvas, brush: &ID2D1Brush, cx: f32, cy: f32, alpha: f32) {
         let n = self.privacy_colours().len() as f32;
         // Dots are 7 px wide, 11 px apart: the row is (n - 1) * 11 + 7 wide.
         let row = ((n - 1.0).max(0.0) * 11.0 + 7.0) * self.dpi_scale;
@@ -359,7 +350,7 @@ impl App {
 
     /// Closed while music plays, as the iPhone: album art on the left, a waveform in the
     /// album's colour on the right (camera/mic dots stay, just left of it).
-    pub(crate) unsafe fn draw_now_playing_closed(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_now_playing_closed(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         let Some(session) = self.current() else { return };
         let s = self.dpi_scale;
         let w = self.layout.0 * s;
@@ -420,7 +411,7 @@ impl App {
         (right - if self.pill() { 13.0 } else { 14.0 } * s, 32.0 * s / 2.0, wide * s, 16.0 * s)
     }
 
-    pub(crate) unsafe fn draw_closed_wave(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_closed_wave(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         if self.by_hand || !self.prefs.has(Part::Wave) {
             return; // `put_bars` does it, once the rest is there
         }
@@ -429,7 +420,7 @@ impl App {
     }
 
     /// The new-song pop-up: [art] title / artist … time left, waveform.
-    pub(crate) unsafe fn draw_track_hud(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_track_hud(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         if self.prefs.edge.sideways() {
             return self.draw_track_hud_side(t, brush, alpha);
         }
@@ -456,7 +447,7 @@ impl App {
     }
 
     /// Closed, nothing loaded: [time] [day] [shelf files] … [dots][battery].
-    pub(crate) unsafe fn draw_clock_closed(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_clock_closed(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         let s = self.dpi_scale;
         let w = self.layout.0 * s;
         let cx = self.px_w as f32 / 2.0;
@@ -506,7 +497,7 @@ impl App {
     /// Open, nothing playing (design 6A + the red bar from 6D):
     /// [red bar][calendar tile: THU / 26][9:41 AM / Thursday, November] … [camera/mic, centred]
     /// … [84% / Charging][battery ring with bolt].
-    pub(crate) unsafe fn draw_idle_open(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_idle_open(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         if self.prefs.edge.sideways() {
             return self.draw_idle_open_side(t, brush, alpha);
         }
@@ -617,7 +608,7 @@ impl App {
 
     /// Closed: always the Home view, with now playing while music is loaded.
     /// After a volume/brightness key press the clock crossfades into a slider for a moment.
-    pub(crate) unsafe fn draw_closed(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_closed(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let mix = self.hud_mix.value.clamp(0.0, 1.0);
         let far = if self.fancy() { 13.0 * self.dpi_scale } else { 0.0 };
@@ -655,7 +646,7 @@ impl App {
     /// A fat rounded slider: dark track, white/yellow fill, icon (and label) on top. The
     /// icon and label are white over the track and black over the fill.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_pill(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, r: D2D_RECT_F, level: f32, fill: u32, icon: Icon, label: &str, value: &str, alpha: f32) {
+    pub(crate) unsafe fn draw_pill(&self, t: &Canvas, brush: &ID2D1Brush, r: D2D_RECT_F, level: f32, fill: u32, icon: Icon, label: &str, value: &str, alpha: f32) {
         let s = self.dpi_scale;
         let id = (label, icon == Icon::Sun);
         let level = if label.is_empty() { self.fx_grip(look::kept(id), level, level) } else { self.fx_grip(look::fx_id(id), level, 0.0) };
@@ -700,7 +691,7 @@ impl App {
     }
 
     /// The closed notch's slider: [pill with icon] 62%
-    pub(crate) unsafe fn draw_hud(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_hud(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         let s = self.dpi_scale;
         let w = self.layout.0 * s;
         let h = self.layout.1.min(HUD.1) * s;
@@ -733,7 +724,7 @@ impl App {
     }
 
     /// A note pop-up: [icon] text. On a side edge: the icon over a short word.
-    unsafe fn draw_note(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    unsafe fn draw_note(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let (w, h) = (self.layout.0 * s, self.layout.1 * s);
@@ -754,7 +745,7 @@ impl App {
 
     /// The slider on a left/right edge: icon on top, a tall pill filling from the bottom,
     /// the percentage underneath.
-    unsafe fn draw_hud_side(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, level: f32, fill: u32, icon: Icon, alpha: f32) {
+    unsafe fn draw_hud_side(&self, t: &Canvas, brush: &ID2D1Brush, level: f32, fill: u32, icon: Icon, alpha: f32) {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let h = self.layout.1 * s;

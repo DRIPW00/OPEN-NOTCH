@@ -51,7 +51,13 @@ pub(crate) fn instead(hex: u32) -> Option<[f32; 3]> {
 }
 
 /// Graphite: from a little lighter to a little darker, as quiet as black.
-const GRAPHITE: [[f32; 3]; 2] = [[0.142, 0.146, 0.155], [0.078, 0.080, 0.087]];
+pub(crate) const GRAPHITE: [[f32; 3]; 2] = [[0.142, 0.146, 0.155], [0.078, 0.080, 0.087]];
+
+/// The cover's two colours, and how far they're there.
+pub(crate) fn cover() -> Option<([[f32; 3]; 2], f32)> {
+    let now = NOW.get();
+    (now.on > 0.0).then_some((now.two, now.on))
+}
 
 /// For Liquid: the colours that wander through it, and how far they have.
 pub(crate) fn flows() -> ([[f32; 3]; 3], f32) {
@@ -136,86 +142,13 @@ pub(crate) fn colours_of(pixels: &[u8]) -> ([[f32; 3]; 2], [f32; 3]) {
     ([deep(mids[first], DEEP[0]), deep(mids[second], DEEP[1])], lit(mids[first]))
 }
 
-/// What a blend is of: how large, where its shape is in it, and its two colours.
-type Blend = ((u32, u32), [u32; 4], [[u32; 3]; 2]);
-
-thread_local! {
-    /// The last few, or a still window would have it painted anew each time something on it changes.
-    static BLENDS: RefCell<Vec<(Blend, Vec<u32>)>> = const { RefCell::new(Vec::new()) };
-}
-
 /// The grain, 0 to 255, over and over.
-const TILE: usize = 128;
+pub(crate) const TILE: usize = 128;
 thread_local! {
-    static GRAIN: Vec<u16> = (0..TILE * TILE).map(|i| (shadow::dither(i % TILE, i / TILE) * 256.0) as u16).collect();
+    pub(crate) static GRAIN: Vec<u16> = (0..TILE * TILE).map(|i| (shadow::dither(i % TILE, i / TILE) * 256.0) as u16).collect();
 }
 
-/// Nothing is drawn for a while.
-pub(crate) fn rest() {
-    BLENDS.take();
-}
-
-/// One colour going over into the other, from the top left corner of a box (left, top, wide, tall)
-/// to the bottom right. They're mixed as light, or the middle would be darker than both; and each
-/// pixel is rounded by a grain of its own (`dither`), or so slow a change would show as stripes.
-fn blend<R>(size: (u32, u32), at: [f32; 4], two: [[f32; 3]; 2], with: impl FnOnce(&[u32]) -> R) -> R {
-    let key = (size, at.map(f32::to_bits), two.map(|c| c.map(f32::to_bits)));
-    BLENDS.with(|b| {
-        let mut all = b.borrow_mut();
-        if let Some(i) = all.iter().position(|b| b.0 == key) {
-            return with(&all[i].1);
-        }
-        // Every row is the same way from colour to colour, only begun a little further along. So
-        // that's worked out once, in quarters of a pixel, 256 to a step of colour; and a frame has
-        // time for a window full of them.
-        const PARTS: usize = 4;
-        let [left, top, wide, tall] = at;
-        let whole = (wide * wide + tall * tall).max(1.0);
-        let along = |x: f32, y: f32| ((x - left) * wide + (y - top) * tall) / whole;
-        let per_row = tall / wide.max(1.0); // px
-        let long = size.0 as usize + (size.1 as f32 * per_row) as usize + 2;
-        let ends = two.map(|c| c.map(to_light));
-        let way: [[Vec<u16>; 3]; PARTS] = std::array::from_fn(|part| {
-            let mut to: [Vec<u16>; 3] = std::array::from_fn(|_| Vec::with_capacity(long));
-            for i in 0..long {
-                let k = along(i as f32 + 0.5 + part as f32 / PARTS as f32, 0.5).clamp(0.0, 1.0);
-                let k = k * k * (3.0 - 2.0 * k); // no edge where it begins or ends
-                for (c, to) in to.iter_mut().enumerate() {
-                    let v = ends[0][c] + (ends[1][c] - ends[0][c]) * k;
-                    to.push((from_light(v) * 255.0 * 256.0) as u16);
-                }
-            }
-            to
-        });
-        let (w, h) = (size.0 as usize, size.1 as usize);
-        let mut px = vec![0u32; w * h];
-        GRAIN.with(|grain| {
-            for (y, row) in px.chunks_exact_mut(w.max(1)).enumerate() {
-                let from = (y as f32 * per_row * PARTS as f32).round() as usize;
-                let [r, g, b] = &way[from % PARTS];
-                let from = from / PARTS;
-                let grain = &grain[y % TILE * TILE..][..TILE];
-                for (i, row) in row.chunks_mut(TILE).enumerate() {
-                    let from = from + i * TILE;
-                    let n = row.len();
-                    let (r, g, b, grain) = (&r[from..from + n], &g[from..from + n], &b[from..from + n], &grain[..n]);
-                    for i in 0..n {
-                        let one = |v: u16| ((v + grain[i]) >> 8) as u32; // 65280 and 255 is the most
-                        row[i] = 0xFF00_0000 | one(r[i]) << 16 | one(g[i]) << 8 | one(b[i]);
-                    }
-                }
-            }
-        });
-        if all.len() >= 3 {
-            all.remove(0);
-        }
-        let done = with(&px);
-        all.push((key, px));
-        done
-    })
-}
-
-fn from_light(v: f32) -> f32 {
+pub(crate) fn from_light(v: f32) -> f32 {
     if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
 }
 
@@ -229,7 +162,7 @@ fn as_seen(c: [f32; 3]) -> [f32; 3] {
     [0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s, 1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s, 0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s]
 }
 
-fn to_light(v: f32) -> f32 {
+pub(crate) fn to_light(v: f32) -> f32 {
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
 
@@ -337,40 +270,6 @@ impl App {
         }
         let _ = (self.draw_menu(), self.draw_start(), self.draw_prefs());
         true
-    }
-
-    /// Fill a shape of ours, whose box is `r`: black, or in the cover's colours.
-    pub(crate) unsafe fn fill_shape(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, what: &ID2D1Geometry, r: &D2D_RECT_F) {
-        self.ink(0x000000, glass::tint());
-        // Liquid has its grain, and the colours, in itself.
-        let liquid = glass::liquid();
-        match (glass::on() && !liquid).then(|| self.grain(t)).flatten() {
-            Some(grain) => t.FillGeometry(what, &grain, None),
-            None => t.FillGeometry(what, brush, None),
-        }
-        if glass::graphite() {
-            self.sweep(t, what, r, GRAPHITE, 1.0);
-            if let Some(grain) = self.grain(t) {
-                t.FillGeometry(what, &grain, None);
-            }
-        }
-        let now = NOW.get();
-        if now.on > 0.0 && !liquid {
-            self.sweep(t, what, r, now.two, now.on * glass::colour_over());
-        }
-    }
-
-    /// Fill it with one colour going over into another, so solid.
-    unsafe fn sweep(&self, t: &ID2D1RenderTarget, what: &ID2D1Geometry, r: &D2D_RECT_F, two: [[f32; 3]; 2], solid: f32) {
-        // Across it, and down as far as it's tall, from whole pixels: its grain stays where it is.
-        let (x, y) = (r.left.floor(), r.top.floor());
-        let size = ((r.right - x).ceil().max(1.0) as u32, (r.bottom - y).ceil().max(1.0) as u32);
-        let box_ = [r.left - x, r.top - y, r.right - r.left, r.bottom - r.top];
-        let Ok(image) = blend(size, box_, two, |px| gfx::picture(t, px.as_ptr().cast(), size.0, size.1)) else { return };
-        let how = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
-        let place = D2D1_BRUSH_PROPERTIES { opacity: solid, transform: Matrix3x2::translation(x, y) };
-        let Ok(paint) = t.CreateBitmapBrush(&image, Some(&how), Some(&place)) else { return };
-        t.FillGeometry(what, &paint, None);
     }
 }
 

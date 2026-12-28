@@ -614,7 +614,7 @@ impl App {
         menu.sheet.show(Some(menu.at), 1.0)
     }
 
-    unsafe fn paint_inside(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, menu: &Menu, (w, h): (f32, f32), spots: &mut Vec<(D2D_RECT_F, Act)>) {
+    unsafe fn paint_inside(&self, t: &Canvas, brush: &ID2D1Brush, menu: &Menu, (w, h): (f32, f32), spots: &mut Vec<(D2D_RECT_F, Act)>) {
         let s = self.dpi_scale;
         let y = |v: f32| v * s;
         let fonts = &self.gfx.fonts;
@@ -689,7 +689,7 @@ impl App {
         }
     }
 
-    unsafe fn paint_notes(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, menu: &Menu, (w, h): (f32, f32), spots: &mut Vec<(D2D_RECT_F, Act)>) {
+    unsafe fn paint_notes(&self, t: &Canvas, brush: &ID2D1Brush, menu: &Menu, (w, h): (f32, f32), spots: &mut Vec<(D2D_RECT_F, Act)>) {
         let s = self.dpi_scale;
         let y = |v: f32| v * s;
         let fonts = &self.gfx.fonts;
@@ -751,7 +751,7 @@ impl App {
     /// One of them, `x` to the side and `top` down; `more`: that many of its app are under it.
     /// `live`: where its places to click go, and what of the list can be seen.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn paint_note(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, menu: &Menu, n: &notes::Note, more: usize, (x, top, w): (f32, f32, f32), live: Option<(&mut Spots, f32, f32)>) {
+    unsafe fn paint_note(&self, t: &Canvas, brush: &ID2D1Brush, menu: &Menu, n: &notes::Note, more: usize, (x, top, w): (f32, f32, f32), live: Option<(&mut Spots, f32, f32)>) {
         let s = self.dpi_scale;
         let y = |v: f32| v * s;
         let fonts = &self.gfx.fonts;

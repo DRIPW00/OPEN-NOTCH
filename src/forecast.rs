@@ -78,7 +78,7 @@ impl App {
     }
 
     /// From `top` on, `w_box` wide from `ox`.
-    pub(crate) unsafe fn draw_forecast(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, top: f32, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_forecast(&self, t: &Canvas, brush: &ID2D1Brush, top: f32, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let (Some(w), Some(city)) = (self.weather_now(), &self.prefs.city) else { return Vec::new() };
         let (s, now) = (self.dpi_scale, when::unix_now());
         let fonts = &self.gfx.fonts;
@@ -163,9 +163,9 @@ impl App {
                 D2D1_GRADIENT_STOP { position: k, color: D2D1_COLOR_F { r, g, b, a: 1.0 } }
             }).collect();
             let across = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: r.left + a * s, Y: 0.0 }, endPoint: Vector2 { X: r.left + b * s, Y: 0.0 } };
-            let paint = t.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|stops| t.CreateLinearGradientBrush(&across, None, &stops));
+            let key = stops.iter().fold(Key::new(62).f(&[across.startPoint.X, across.endPoint.X]), |k, s| k.f(&[s.color.r, s.color.g, s.color.b]));
+            let paint = canvas::brush::<ID2D1LinearGradientBrush>(key, (alpha, Matrix3x2::identity()), || t.raw().CreateLinearGradientBrush(&across, None, &t.raw().CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?));
             if let Ok(paint) = paint {
-                paint.SetOpacity(alpha);
                 t.FillRoundedRectangle(&bar(a, a + (b - a) * grown), &paint);
             }
         }

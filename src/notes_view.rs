@@ -146,7 +146,7 @@ impl App {
         moved
     }
 
-    pub(crate) unsafe fn draw_notes(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_notes(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let s = self.dpi_scale;
         let w_box = self.w_box();

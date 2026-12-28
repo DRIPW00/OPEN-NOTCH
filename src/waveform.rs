@@ -103,7 +103,7 @@ impl App {
 
     /// The waveform inside the open card: grows from the closed notch's size to full size
     /// as the notch opens. `right`/`cy` in pixels.
-    pub(crate) unsafe fn draw_open_waveform(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, right: f32, cy: f32, alpha: f32) {
+    pub(crate) unsafe fn draw_open_waveform(&self, t: &Canvas, brush: &ID2D1Brush, right: f32, cy: f32, alpha: f32) {
         let s = self.dpi_scale;
         let o = self.openness().clamp(0.0, 1.0);
         let lerp = |a: f32, b: f32| (a + (b - a) * o) * s;
@@ -115,7 +115,7 @@ impl App {
     /// `cy`, right edge at `right`. Moving while playing, low and still while paused, hidden
     /// when nothing is loaded.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_waveform(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, right: f32, cy: f32, bar_w: f32, gap: f32, max_h: f32, alpha: f32) {
+    pub(crate) unsafe fn draw_waveform(&self, t: &Canvas, brush: &ID2D1Brush, right: f32, cy: f32, bar_w: f32, gap: f32, max_h: f32, alpha: f32) {
         let Some(session) = self.current().filter(|s| s.status != Status::Stopped) else { return };
         let accent = session.art.as_ref().map(|a| a.accent).unwrap_or([0.95, 0.65, 0.25]);
         self.brush.SetColor(&D2D1_COLOR_F { r: accent[0], g: accent[1], b: accent[2], a: 1.0 });
@@ -174,21 +174,26 @@ impl App {
             std::ptr::copy_nonoverlapping(row.as_ptr(), self.bits.add((y * self.px_w + part.left) as usize), wide);
         }
         under.last = px;
+        self.spoiled = Some(part);
         true
     }
 
     /// The new look's waveform: the album's two colours run across it and lighten towards the
     /// tips, and louder bars are brighter. As bars, dots or a line (`prefs.eq`).
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_eq(&self, t: &ID2D1RenderTarget, right: f32, cy: f32, bar_w: f32, gap: f32, max_h: f32, alpha: f32, levels: [f32; WAVE_BARS]) {
+    unsafe fn draw_eq(&self, t: &Canvas, right: f32, cy: f32, bar_w: f32, gap: f32, max_h: f32, alpha: f32, levels: [f32; WAVE_BARS]) {
         let one = self.accent_now();
         let [low, mid, tip] = eq_colours([one.r, one.g, one.b]);
         let left = right - WAVE_BARS as f32 * (bar_w + gap) + gap;
         let stop = |position: f32, c: [f32; 3]| D2D1_GRADIENT_STOP { position, color: D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: 1.0 } };
         // Corner to corner, so every bar has its own mix and changes along its height.
-        let Ok(stops) = t.CreateGradientStopCollection(&[stop(0.0, low), stop(MIDDLE, mid), stop(1.0, tip)], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: left, Y: cy + max_h * 0.5 }, endPoint: Vector2 { X: right, Y: cy - max_h * 0.5 } };
-        let Ok(paint) = t.CreateLinearGradientBrush(&props, None, &stops) else { return };
+        let key = Key::new(60).f(&low).f(&mid).f(&tip).f(&[left, right, cy, max_h]);
+        let paint = canvas::brush::<ID2D1LinearGradientBrush>(key, (1.0, Matrix3x2::identity()), || {
+            let stops = t.raw().CreateGradientStopCollection(&[stop(0.0, low), stop(MIDDLE, mid), stop(1.0, tip)], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            t.raw().CreateLinearGradientBrush(&props, None, &stops)
+        });
+        let Ok(paint) = paint else { return };
         let x_of = |i: usize| left + i as f32 * (bar_w + gap);
         match self.prefs.eq {
             // Stacks of dots, lit from the middle out.

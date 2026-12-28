@@ -6,7 +6,7 @@ use super::*;
 /// `w` wide and `h` tall, with round bottom corners of radius `r`. Its top corners flare
 /// out into the screen edge over `shoulder` pixels. With a `top` it's a box of its own from there
 /// down to `h`, round at all four corners.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Outline {
     pub(crate) cx: f32,
     pub(crate) w: f32,
@@ -221,22 +221,30 @@ pub(crate) fn soft(s: f32, on: f32) -> ShadowLook {
 
 /// Lay a shadow around a shape that's drawn on these pixels. `up`: the shape stands on the bottom
 /// of a sheet this tall. `glass`: it's to stay clear of the shape's soft edge, which something
-/// below shows through.
-pub(crate) fn cast(pixels: &mut [u32], width: usize, shape: &Outline, up: Option<f32>, look: &ShadowLook, glass: bool) {
+/// below shows through. Only on this `part` of them.
+pub(crate) fn cast(pixels: &mut [u32], width: usize, shape: &Outline, up: Option<f32>, look: &ShadowLook, glass: bool, part: &RECT) {
     if look.peak <= 0.0 || shape.w <= 0.0 || width == 0 {
         return;
     }
     // Worked out once, a quarter of a pixel apart: there are a hundred thousand pixels to do.
     const STEPS: f32 = 4.0;
     let reach = look.reach();
+    let least = |v: i32| v.max(0) as usize;
+    let side = shape.w / 2.0 + shape.shoulder + reach;
+    let (x0, x1) = (((shape.cx - side).floor().max(0.0) as usize).max(least(part.left)), ((shape.cx + side).ceil().max(0.0) as usize).min(width).min(least(part.right)));
+    let deep = shape.corner().reach.max(1.0) + 1.0;
+    let (within, top) = (|x: i32| (x as f32 - shape.cx).abs() < shape.w / 2.0 - deep, shape.top.map_or(shape.shoulder, |t| t + deep));
+    let turned = |y: i32| up.map_or(y as f32, |tall| tall - y as f32);
+    let down = |y: i32| turned(y) > top + 1.0 && turned(y) < shape.h - deep - 1.0;
+    if x0 >= x1 || within(part.left) && within(part.right) && down(part.top) && down(part.bottom) {
+        return; // all of that is the shape's own
+    }
     let fade: Vec<f32> = (0..(2.0 * reach * STEPS) as usize + 2).map(|i| look.alpha(i as f32 / STEPS - reach) * 255.0).collect();
     let at = |d: f32| {
         let x = ((d + reach) * STEPS).clamp(0.0, (fade.len() - 2) as f32);
         let i = x as usize;
         fade[i] + (fade[i + 1] - fade[i]) * (x - i as f32)
     };
-    let side = shape.w / 2.0 + shape.shoulder + reach;
-    let (x0, x1) = ((shape.cx - side).floor().max(0.0) as usize, ((shape.cx + side).ceil().max(0.0) as usize).min(width));
     let (skip0, skip1) = ((shape.cx - shape.w / 2.0 + 2.0).ceil().max(0.0) as usize, (shape.cx + shape.w / 2.0 - 2.0).floor().max(0.0) as usize);
     let turn = |y: f32| up.map_or(y, |tall| tall - y);
     // How dark it is there, `there` being the row as the shadow has it, moved down.
@@ -252,7 +260,7 @@ pub(crate) fn cast(pixels: &mut [u32], width: usize, shape: &Outline, up: Option
     let (low, high) = (shape.top.map_or(shape.shoulder, |t| t + r) + 1.0, shape.h - r - 1.0);
     let (flat0, flat1) = ((shape.cx - shape.w / 2.0 + round).ceil().max(0.0) as usize, (shape.cx + shape.w / 2.0 - round).floor().max(0.0) as usize);
     let mut sides: Vec<f32> = Vec::new();
-    for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+    for (y, row) in pixels.chunks_exact_mut(width).enumerate().take(least(part.bottom)).skip(least(part.top)) {
         let mid = y as f32 + 0.5;
         let here = turn(mid);
         if here > shape.h + reach || here < shape.top.unwrap_or(0.0) - reach {
@@ -375,7 +383,7 @@ impl App {
             // On the dock it falls from the dock's upper edge on, not over the apps.
             let gap = gap - self.deck();
             let notch = Outline { cx: self.middle(), w: along, h: gap + depth, r: notch.r, top: self.pill().then_some(gap), shoulder: (self.shoulder() * s).min(depth / 2.0) };
-            cast(pixels, width, &notch, None, &ShadowLook { from: look.from, ..soft(s, strength) }, false);
+            cast(pixels, width, &notch, None, &ShadowLook { from: look.from, ..soft(s, strength) }, false, &RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 });
             height
         } else {
             paint_shadow(pixels, width, height, &notch, &look)
@@ -400,7 +408,7 @@ impl App {
     unsafe fn show_shadow(&self, size: SIZE, later: bool) {
         let mut r = RECT::default();
         let _ = GetWindowRect(self.hwnd, &mut r);
-        glass::shadow(self.shadow_hwnd, glass::Layer { to: Some(POINT { x: r.left, y: r.top }), pixels: Some((self.shadow_dc, size)), alpha: 255 }, later);
+        glass::shadow(self.shadow_hwnd, glass::Layer { to: Some(POINT { x: r.left, y: r.top }), pixels: Some((self.shadow_dc, size, RECT { left: 0, top: 0, right: size.cx, bottom: size.cy })), alpha: 255 }, later);
     }
 }
 

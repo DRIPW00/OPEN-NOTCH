@@ -74,7 +74,7 @@ impl App {
     }
 
     /// The art and title mid-flight, over both the fading closed notch and the page.
-    pub(crate) unsafe fn draw_hero(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, k: f32) {
+    pub(crate) unsafe fn draw_hero(&self, t: &Canvas, brush: &ID2D1Brush, k: f32) {
         let Some(session) = self.current().cloned() else { return };
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
@@ -109,7 +109,7 @@ impl App {
 
     /// `text` with its digits rolling to new values (the clock). `slot` keeps clocks apart.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_rolling(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, slot: &str, text: &str, font: &IDWriteTextFormat, x: f32, top: f32, bottom: f32, alpha: f32) {
+    pub(crate) unsafe fn draw_rolling(&self, t: &Canvas, brush: &ID2D1Brush, slot: &str, text: &str, font: &IDWriteTextFormat, x: f32, top: f32, bottom: f32, alpha: f32) {
         if !self.fancy() {
             let w = self.gfx.measure(text, font) + 1.0;
             return self.gfx.text(t, text, font, rect(x, top, x + w, bottom), brush);
@@ -144,7 +144,7 @@ impl App {
 
     /// Home: the time (digits roll as it changes) over the date, this week with today lit (tap
     /// it for the month), camera/mic in use, and the battery.
-    pub(crate) unsafe fn draw_home_new(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_home_new(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let s = self.dpi_scale;
         let w_box = self.w_box();
@@ -282,7 +282,7 @@ impl App {
         (if self.tall() { n } else { n.min(1) }) as f32 * (head::GAP + ROW_H)
     }
 
-    unsafe fn draw_home_row(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    unsafe fn draw_home_row(&self, t: &Canvas, brush: &ID2D1Brush, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let s = self.dpi_scale;
         let fonts = &self.gfx.fonts;
@@ -361,7 +361,7 @@ impl App {
 
     /// The seek bar as a wave: it moves while the song plays and lies flat when paused.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_wave_seek(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, x0: f32, x1: f32, cy: f32, progress: f32, playing: bool, alpha: f32, position: f64) {
+    unsafe fn draw_wave_seek(&self, t: &Canvas, brush: &ID2D1Brush, x0: f32, x1: f32, cy: f32, progress: f32, playing: bool, alpha: f32, position: f64) {
         let s = self.dpi_scale;
         let knob_x = lerp(x0, x1, progress);
         self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
@@ -388,7 +388,7 @@ impl App {
     }
 
     /// Music: big art, the song, the wave, the controls, and the lyrics under them.
-    pub(crate) unsafe fn draw_music_new(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_music_new(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let Some(session) = self.current().filter(|s| s.status != Status::Stopped).cloned() else { return hits };
         let s = self.dpi_scale;

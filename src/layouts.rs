@@ -249,7 +249,7 @@ impl App {
     }
 
     /// The list under Controls' buttons: those kept, and a row to keep the windows as they are.
-    pub(crate) unsafe fn draw_layouts(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, top: f32, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_layouts(&self, t: &Canvas, brush: &ID2D1Brush, top: f32, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let s = self.dpi_scale;
         let at = |x: f32| ox + x * s;

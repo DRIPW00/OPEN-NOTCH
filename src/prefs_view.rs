@@ -563,7 +563,7 @@ impl App {
 
     /// The box to search in, and the pages' names.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_nav(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, view: &PrefsView, tabs: &[&(Tab, &'static str, Icon, u32, &'static str)], tops: &[f32], heads: &[(&'static str, f32)], spots: &mut Vec<(D2D_RECT_F, Spot, bool)>) {
+    unsafe fn draw_nav(&self, t: &Canvas, brush: &ID2D1Brush, view: &PrefsView, tabs: &[&(Tab, &'static str, Icon, u32, &'static str)], tops: &[f32], heads: &[(&'static str, f32)], spots: &mut Vec<(D2D_RECT_F, Spot, bool)>) {
         let (s, fonts) = (self.dpi_scale, &self.gfx.fonts);
         let y = |v: f32| v * s;
         let (left, right) = (NAV, SIDEBAR - NAV);
@@ -606,7 +606,7 @@ impl App {
 
     /// A name and what's said about it, in the middle of a row.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn words(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, (left, right): (f32, f32), (top, tall): (f32, f32), name: &str, note: &str, a: f32) {
+    unsafe fn words(&self, t: &Canvas, brush: &ID2D1Brush, (left, right): (f32, f32), (top, tall): (f32, f32), name: &str, note: &str, a: f32) {
         let (s, fonts, mid) = (self.dpi_scale, &self.gfx.fonts, top + tall / 2.0);
         let line = |from: f32, to: f32| rect(left * s, (mid + from) * s, right * s, (mid + to) * s);
         self.ink(0xFFFFFF, 0.93 * a);
@@ -617,7 +617,7 @@ impl App {
 
     /// Any row but a tab's and your own layouts. The list it has, if that's the one that's open.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    unsafe fn draw_row<'a>(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, view: &PrefsView, row: &'a Row, top: f32, tall: f32, a: f32, on: &dyn Fn(&str) -> f32, spots: &mut Vec<(D2D_RECT_F, Spot, bool)>) -> Option<(D2D_RECT_F, &'a [&'static str], usize, fn(usize) -> Action)> {
+    unsafe fn draw_row<'a>(&self, t: &Canvas, brush: &ID2D1Brush, view: &PrefsView, row: &'a Row, top: f32, tall: f32, a: f32, on: &dyn Fn(&str) -> f32, spots: &mut Vec<(D2D_RECT_F, Spot, bool)>) -> Option<(D2D_RECT_F, &'a [&'static str], usize, fn(usize) -> Action)> {
         let (s, fonts) = (self.dpi_scale, &self.gfx.fonts);
         let y = |v: f32| v * s;
         let hot = |spot: &Spot| view.hover.as_ref() == Some(spot);
@@ -795,7 +795,7 @@ impl App {
 
     /// A tab of the notch, `top` as it's drawn and `rests` where it will be: all of it is its switch, unless it's dragged.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_page_row(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, view: &PrefsView, row: &Row, (page, on, options): (Page, bool, bool), (index, held): (usize, bool), top: f32, k: f32, spots: &mut Vec<(D2D_RECT_F, Spot, bool)>, rests: f32) {
+    unsafe fn draw_page_row(&self, t: &Canvas, brush: &ID2D1Brush, view: &PrefsView, row: &Row, (page, on, options): (Page, bool, bool), (index, held): (usize, bool), top: f32, k: f32, spots: &mut Vec<(D2D_RECT_F, Spot, bool)>, rests: f32) {
         let s = self.dpi_scale;
         let y = |v: f32| v * s;
         if held {
@@ -836,7 +836,7 @@ impl App {
 
     /// The window layouts of your own, and the one that's being made. Where that is in the window, px.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_own(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, view: &PrefsView, row: &Row, made: Option<&Vec<tiles::Zone>>, big: (f32, f32), top: f32, a: f32, spots: &mut Vec<(D2D_RECT_F, Spot, bool)>) -> D2D_RECT_F {
+    unsafe fn draw_own(&self, t: &Canvas, brush: &ID2D1Brush, view: &PrefsView, row: &Row, made: Option<&Vec<tiles::Zone>>, big: (f32, f32), top: f32, a: f32, spots: &mut Vec<(D2D_RECT_F, Spot, bool)>) -> D2D_RECT_F {
         let (s, own) = (self.dpi_scale, &self.prefs.own_tiles);
         let y = |v: f32| v * s;
         let left = LEFT + PAD;
@@ -898,7 +898,7 @@ impl App {
 
     /// The choices of the list that's open, below its button or above it: what can be clicked there.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_list(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, view: &PrefsView, from: D2D_RECT_F, names: &[&'static str], chosen: usize, choose: fn(usize) -> Action) -> Vec<(D2D_RECT_F, Spot, bool)> {
+    unsafe fn draw_list(&self, t: &Canvas, brush: &ID2D1Brush, view: &PrefsView, from: D2D_RECT_F, names: &[&'static str], chosen: usize, choose: fn(usize) -> Action) -> Vec<(D2D_RECT_F, Spot, bool)> {
         const ITEM: f32 = 28.0;
         let (s, fonts) = (self.dpi_scale, &self.gfx.fonts);
         let y = |v: f32| v * s;

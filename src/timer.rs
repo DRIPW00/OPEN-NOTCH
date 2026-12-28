@@ -263,7 +263,7 @@ impl App {
     }
 
     /// The closed notch's: a small ring and what's left, ending at `right`. How wide it is, px.
-    pub(crate) unsafe fn draw_timer_chip(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, right: f32, mid: f32, alpha: f32) -> f32 {
+    pub(crate) unsafe fn draw_timer_chip(&self, t: &Canvas, brush: &ID2D1Brush, right: f32, mid: f32, alpha: f32) -> f32 {
         if !self.timer.on() || !self.fancy() || !self.prefs.has(Part::Chip) {
             return 0.0;
         }
@@ -288,7 +288,7 @@ impl App {
     }
 
     /// Wheel `i`'s number in the middle of `r`, and those it turns to above and below it.
-    unsafe fn draw_wheel(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, i: usize, n: u32, r: &D2D_RECT_F, alpha: f32) {
+    unsafe fn draw_wheel(&self, t: &Canvas, brush: &ID2D1Brush, i: usize, n: u32, r: &D2D_RECT_F, alpha: f32) {
         /// From one number to the next, design px.
         const LINE: f32 = 25.0;
         let line = LINE * self.dpi_scale;
@@ -312,7 +312,7 @@ impl App {
 
     /// The page: a ring around the button that starts and pauses it, what's left, and the times to
     /// choose from, or a minute more and an end to it.
-    pub(crate) unsafe fn draw_timer(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_timer(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let s = self.dpi_scale;
         let w_box = self.w_box();

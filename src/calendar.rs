@@ -102,7 +102,7 @@ impl App {
 
     /// The month grid, `w_box` wide from `ox`, its title row at `top` (design px).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_calendar(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, top: f32, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_calendar(&self, t: &Canvas, brush: &ID2D1Brush, top: f32, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let Some(offset) = self.cal else { return Vec::new() };
         let mut hits = Vec::new();
         let s = self.dpi_scale;

@@ -71,13 +71,13 @@ pub(crate) enum Focus {
 impl App {
     /// The words in a box and the caret after them, or `hint` while it's empty.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_field(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, r: D2D_RECT_F, field: &Field, hint: &str, typing: bool, alpha: f32) {
+    pub(crate) unsafe fn draw_field(&self, t: &Canvas, brush: &ID2D1Brush, r: D2D_RECT_F, field: &Field, hint: &str, typing: bool, alpha: f32) {
         self.draw_box(t, brush, r, field, hint, typing.then_some(self.caret_on), alpha);
     }
 
     /// The same; `caret`: None while it hasn't the keyboard, else whether it's to be seen.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_box(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, r: D2D_RECT_F, field: &Field, hint: &str, caret: Option<bool>, alpha: f32) {
+    pub(crate) unsafe fn draw_box(&self, t: &Canvas, brush: &ID2D1Brush, r: D2D_RECT_F, field: &Field, hint: &str, caret: Option<bool>, alpha: f32) {
         let s = self.dpi_scale;
         let font = &self.gfx.fonts.bubble_text;
         let set = |hex: u32| {

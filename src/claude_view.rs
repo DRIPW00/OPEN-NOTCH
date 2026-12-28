@@ -121,7 +121,7 @@ impl App {
     }
 
     /// Closed while an AI app is in front: "Claude" … [dots] 5h 42% ◔  7d 12% ◔
-    pub(crate) unsafe fn draw_ai_closed(&self, who: Who, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_ai_closed(&self, who: Who, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         let s = self.dpi_scale;
         let w = self.layout.0 * s;
         let cx = self.px_w as f32 / 2.0;
@@ -169,7 +169,7 @@ impl App {
 
     /// The same on a left/right edge (a tall pill): "5h", a ring, "42%", then the same for 7d,
     /// camera/mic dots at the bottom.
-    pub(crate) unsafe fn draw_ai_closed_side(&self, who: Who, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_ai_closed_side(&self, who: Who, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let h = self.layout.1 * s;
@@ -200,7 +200,7 @@ impl App {
 
     /// A provider's page: ✳ Claude [plan] … updated, then a big ring for each limit with a pace
     /// marker (how much of the window has passed), the reset time and how usage keeps pace.
-    pub(crate) unsafe fn draw_limits(&self, who: Who, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_limits(&self, who: Who, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let w_box = self.w_box();
@@ -317,7 +317,7 @@ impl App {
     }
 
     /// All of them on one page: a box each, with a small ring for each of its limits.
-    pub(crate) unsafe fn draw_ai(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_ai(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
         let w_box = self.w_box();
         let ox = self.px_w as f32 / 2.0 - w_box / 2.0 * s;
@@ -420,7 +420,7 @@ impl App {
         hits
     }
 
-    unsafe fn draw_offer(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, r: D2D_RECT_F, who: Who, label: &str, alpha: f32) -> (D2D_RECT_F, Action) {
+    unsafe fn draw_offer(&self, t: &Canvas, brush: &ID2D1Brush, r: D2D_RECT_F, who: Who, label: &str, alpha: f32) -> (D2D_RECT_F, Action) {
         let action = Action::AiConnect(who);
         let round = (r.bottom - r.top) / 2.0;
         self.brush.SetColor(&rgb(0xFFFFFF, 1.0));

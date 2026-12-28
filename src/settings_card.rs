@@ -43,7 +43,7 @@ impl App {
 
     /// Rows with a switch each, from the top of the tab.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_switches(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, rows: Vec<(Action, &'static str, &'static str, bool)>, alpha: f32, ox: f32, w_box: f32) -> Vec<(D2D_RECT_F, Action)> {
+    unsafe fn draw_switches(&self, t: &Canvas, brush: &ID2D1Brush, rows: Vec<(Action, &'static str, &'static str, bool)>, alpha: f32, ox: f32, w_box: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
         let mut hits = Vec::new();
         for (i, (action, label, note, on)) in rows.into_iter().enumerate() {
@@ -62,7 +62,7 @@ impl App {
 
     /// An iOS-style on/off switch (track `sw`×`sh` at x, centred on cy; design pixels).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_switch(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, x: f32, cy: f32, on: bool, alpha: f32, ox: f32) {
+    pub(crate) unsafe fn draw_switch(&self, t: &Canvas, brush: &ID2D1Brush, x: f32, cy: f32, on: bool, alpha: f32, ox: f32) {
         let s = self.dpi_scale;
         let (sw, sh) = (36.0, 22.0);
         let at = |v: f32| ox + v * s;
@@ -86,7 +86,7 @@ impl App {
     }
 
     /// Settings (replaces the pages while open): show/hide and reorder the pages, then About.
-    pub(crate) unsafe fn draw_settings(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_settings(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let w_box = self.w_box();
@@ -298,7 +298,7 @@ impl App {
     /// ‹ value › on a row's right (on its own line, full width, on the side card). An arrow
     /// with nothing to do is dim.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_stepper(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, top: f32, value: &str, steps: [Option<Action>; 2], alpha: f32, ox: f32, w_box: f32) -> Vec<(D2D_RECT_F, Action)> {
+    unsafe fn draw_stepper(&self, t: &Canvas, brush: &ID2D1Brush, top: f32, value: &str, steps: [Option<Action>; 2], alpha: f32, ox: f32, w_box: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
         let set = |hex: u32, a: f32| {
             self.brush.SetColor(&rgb(hex, 1.0));
@@ -332,7 +332,7 @@ impl App {
     /// A Settings row with a choice of pills on its right (on their own line, full width, on
     /// the side card).
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_choices(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, top: f32, label: &str, note: &str, options: &[&str], chosen: usize, action: fn(usize) -> Action, pill_w: f32, alpha: f32, ox: f32, w_box: f32) -> Vec<(D2D_RECT_F, Action)> {
+    unsafe fn draw_choices(&self, t: &Canvas, brush: &ID2D1Brush, top: f32, label: &str, note: &str, options: &[&str], chosen: usize, action: fn(usize) -> Action, pill_w: f32, alpha: f32, ox: f32, w_box: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
         let set = |hex: u32, a: f32| {
             self.brush.SetColor(&rgb(hex, 1.0));
@@ -368,7 +368,7 @@ impl App {
     /// A Settings row's background, label and grey note (the control on the right is drawn
     /// by the caller).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_setting_row(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, top: f32, label: &str, note: &str, hot: bool, alpha: f32, ox: f32, w_box: f32) {
+    pub(crate) unsafe fn draw_setting_row(&self, t: &Canvas, brush: &ID2D1Brush, top: f32, label: &str, note: &str, hot: bool, alpha: f32, ox: f32, w_box: f32) {
         let s = self.dpi_scale;
         let at = |x: f32| ox + x * s;
         let set = |hex: u32| {

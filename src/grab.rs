@@ -44,8 +44,6 @@ pub(crate) struct Grab {
     from: Option<(i32, i32)>,
     lit: Spring,
     stale: bool,
-    /// Where what follows the pointer was drawn, and whether the words were at the bottom.
-    drawn: Option<(Option<RECT>, bool)>,
     front: HWND,
 }
 
@@ -54,14 +52,6 @@ fn between(a: (i32, i32), b: (i32, i32), size: (i32, i32)) -> (i32, i32, i32, i3
     let side = |a: i32, b: i32, most: i32| (a.min(b).clamp(0, most), a.max(b).clamp(0, most));
     let (x, y) = (side(a.0, b.0, size.0), side(a.1, b.1, size.1));
     (x.0, y.0, x.1 - x.0, y.1 - y.0)
-}
-
-/// Both of them, and what's between.
-fn both(a: Option<RECT>, b: Option<RECT>) -> Option<RECT> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) }),
-        (a, b) => a.or(b),
-    }
 }
 
 /// That part of a picture `wide` pixels wide.
@@ -149,9 +139,9 @@ impl App {
         let hwnd = sheet.hwnd;
         let mut lit = Spring::new(0.0);
         lit.set_target(100.0, spring::APPEAR);
-        self.grab = Some(Grab { what: self.grab_what, sheet, at, still, picture: None, pointer: (p.x - at.0, p.y - at.1), from: None, lit, stale: true, drawn: None, front });
+        self.grab = Some(Grab { what: self.grab_what, sheet, at, still, picture: None, pointer: (p.x - at.0, p.y - at.1), from: None, lit, stale: true, front });
         window::hold_top(true); // the notch and the bar stay under it
-        self.draw_grab(true);
+        self.draw_grab();
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         keys::nudge();
         let _ = SetForegroundWindow(hwnd);
@@ -173,7 +163,7 @@ impl App {
         let moving = !grab.lit.is_settled();
         grab.lit.step(dt);
         if moving || std::mem::take(&mut grab.stale) {
-            self.draw_grab(moving);
+            self.draw_grab();
             return true;
         }
         false
@@ -195,62 +185,35 @@ impl App {
         rect(x, y, x + side, y + side)
     }
 
-    /// What follows the pointer: the box or the magnifier, with some room.
-    fn grab_moves(&self, grab: &Grab) -> Option<RECT> {
-        let (s, size) = (self.dpi_scale, grab.sheet.size);
-        let r = if grab.what == What::Colour {
-            let r = self.glass_at(grab);
-            rect(r.left, r.top, r.right, r.bottom + LABEL * s)
-        } else {
-            let (x, y, w, h) = between(grab.from?, grab.pointer, size);
-            rect(x as f32, y as f32, (x + w) as f32, (y + h) as f32)
-        };
-        let by = 8.0 * s;
-        let r = RECT { left: ((r.left - by) as i32).clamp(0, size.0), top: ((r.top - by) as i32).clamp(0, size.1), right: ((r.right + by) as i32).clamp(0, size.0), bottom: ((r.bottom + by) as i32).clamp(0, size.1) };
-        (r.right > r.left && r.bottom > r.top).then_some(r)
-    }
-
-    /// `whole`: all of the screen is another one; else only what follows the pointer, as all of it
-    /// takes longer than a frame.
-    unsafe fn draw_grab(&mut self, whole: bool) {
+    unsafe fn draw_grab(&mut self) {
         let Some(mut grab) = self.grab.take() else { return };
         if grab.picture.is_none() {
-            let t: ID2D1RenderTarget = self.target.clone().into();
-            grab.picture = gfx::picture(&t, grab.still.as_ptr().cast(), grab.sheet.size.0 as u32, grab.sheet.size.1 as u32).ok();
+            grab.picture = gfx::picture(&self.target, grab.still.as_ptr().cast(), grab.sheet.size.0 as u32, grab.sheet.size.1 as u32).ok();
         }
-        let (moves, low) = (self.grab_moves(&grab), self.words_low(&grab));
-        let part = grab.drawn.filter(|d| !whole && d.1 == low).map(|d| both(d.0, moves));
-        let all = RECT { left: 0, top: 0, right: grab.sheet.size.0, bottom: grab.sheet.size.1 };
-        let done = match part {
-            Some(None) => Ok(()), // nothing on it moves
-            Some(Some(part)) => self.paint_grab(&grab, &part).and_then(|_| grab.sheet.show_part(&part)),
-            None => self.paint_grab(&grab, &all).and_then(|_| grab.sheet.show(Some(grab.at), 1.0)),
-        };
-        grab.drawn = Some((moves, low));
-        if done.is_err() {
-            (grab.picture, grab.drawn) = (None, None); // the drawing surface may be a new one
+        if self.paint_grab(&grab).and_then(|_| grab.sheet.show(Some(grab.at), 1.0)).is_err() {
+            grab.picture = None; // what draws may be a new one
         }
         self.grab = Some(grab);
     }
 
-    unsafe fn paint_grab(&self, grab: &Grab, part: &RECT) -> Result<()> {
+    unsafe fn paint_grab(&self, grab: &Grab) -> Result<()> {
         let s = self.dpi_scale;
         let fonts = &self.gfx.fonts;
         let (w, h) = (grab.sheet.size.0 as f32, grab.sheet.size.1 as f32);
         let lit = (grab.lit.value / 100.0).clamp(0.0, 1.0);
         let brush: ID2D1Brush = self.brush.clone().into();
         let brush = &brush;
-        grab.sheet.paint_part(&self.target, part, |t| {
+        grab.sheet.paint(&self.target, |t| {
             let Some(picture) = &grab.picture else { return };
             let all = rect(0.0, 0.0, w, h);
-            t.DrawBitmap(picture, Some(&all), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+            t.DrawBitmap(picture, &all, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
             if grab.what == What::Text {
                 self.ink(0x000000, DIM * lit);
                 t.FillRectangle(&all, brush);
                 if let Some(from) = grab.from {
                     let (x, y, bw, bh) = between(from, grab.pointer, grab.sheet.size);
                     let r = rect(x as f32, y as f32, (x + bw) as f32, (y + bh) as f32);
-                    t.DrawBitmap(picture, Some(&r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&r));
+                    t.DrawBitmap(picture, &r, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&r));
                     self.ink(0xFFFFFF, 0.95);
                     let (by, round) = (1.5 * s, 4.0 * s);
                     t.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(r.left - by, r.top - by, r.right + by, r.bottom + by), radiusX: round, radiusY: round }, brush, by, None);
@@ -272,7 +235,7 @@ impl App {
     }
 
     /// The magnifier beside the pointer, and what colour that is.
-    unsafe fn paint_glass(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, grab: &Grab, picture: &ID2D1Bitmap, lit: f32) {
+    unsafe fn paint_glass(&self, t: &Canvas, brush: &ID2D1Brush, grab: &Grab, picture: &ID2D1Bitmap, lit: f32) {
         let s = self.dpi_scale;
         let (px, py) = (grab.pointer.0 as f32, grab.pointer.1 as f32);
         let (cell, label, edge) = ((CELL * s).round(), LABEL * s, 5.0 * s);
@@ -284,7 +247,7 @@ impl App {
         let place = Matrix3x2 { M11: cell, M12: 0.0, M21: 0.0, M22: cell, M31: x - (px - half) * cell, M32: y - (py - half) * cell };
         let how = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
         let about = D2D1_BRUSH_PROPERTIES { opacity: lit, transform: place };
-        if let Ok(large) = t.CreateBitmapBrush(picture, Some(&how), Some(&about)) {
+        if let Ok(large) = t.raw().CreateBitmapBrush(picture, Some(&how), Some(&about)) {
             t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 15.0 * s, radiusY: 15.0 * s }, &large);
         }
         let (cx, cy) = (x + half * cell, y + half * cell);

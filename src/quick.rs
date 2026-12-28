@@ -158,7 +158,7 @@ impl App {
 
     /// The quick row at `top` (design px), and the app list under it when it's open.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_quick(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, top: f32, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_quick(&self, t: &Canvas, brush: &ID2D1Brush, top: f32, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         if !self.fancy() || self.picker.is_some() {
             return hits;
@@ -208,7 +208,7 @@ impl App {
     }
 
     /// Each app making sound, with its own volume.
-    unsafe fn draw_apps(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, top: f32, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    unsafe fn draw_apps(&self, t: &Canvas, brush: &ID2D1Brush, top: f32, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let s = self.dpi_scale;
         let at = |x: f32| ox + x * s;

@@ -375,7 +375,7 @@ impl App {
     }
 
     /// The highlight behind whatever button is under the pointer.
-    pub(crate) unsafe fn draw_glide(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_glide(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         let fx = self.fx.borrow();
         let on = fx.glide_on.value / SCALE;
         if !self.fancy() || on < 0.01 {
@@ -412,7 +412,7 @@ impl App {
     }
 
     /// Row `i` of that list rises into place. Returns the transform to put back.
-    pub(crate) unsafe fn rise(&self, t: &ID2D1RenderTarget, i: usize) -> Matrix3x2 {
+    pub(crate) unsafe fn rise(&self, t: &Canvas, i: usize) -> Matrix3x2 {
         let k = if self.fancy() { enter_curve(self.fx.borrow().list - i as f32 * STAGGER_S) } else { 1.0 };
         desk::shifted(t, (1.0 - k) * ENTER_PX * self.dpi_scale)
     }
@@ -440,7 +440,7 @@ impl App {
     }
 
     /// What follows on this page goes `by` px further down than it's laid out.
-    pub(crate) unsafe fn lower(&self, t: &ID2D1RenderTarget, by: f32) {
+    pub(crate) unsafe fn lower(&self, t: &Canvas, by: f32) {
         let mut fx = self.fx.borrow_mut();
         fx.base = Matrix3x2::translation(0.0, by) * fx.base;
         fx.down += by;
@@ -449,7 +449,7 @@ impl App {
 
     /// Draw what follows as item `i` of the page's entrance: it rises into place a moment
     /// after item i - 1. (Hit boxes stay at their final places.) Returns how far in it is.
-    pub(crate) unsafe fn stagger(&self, t: &ID2D1RenderTarget, i: usize) -> f32 {
+    pub(crate) unsafe fn stagger(&self, t: &Canvas, i: usize) -> f32 {
         if !self.fancy() {
             return 1.0;
         }
@@ -481,7 +481,7 @@ impl App {
 
     /// Draw what follows scaled by `k` around a point, on top of the current transform.
     /// Returns the transform to put back.
-    pub(crate) unsafe fn push_scale(&self, t: &ID2D1RenderTarget, k: f32, x: f32, y: f32) -> Matrix3x2 {
+    pub(crate) unsafe fn push_scale(&self, t: &Canvas, k: f32, x: f32, y: f32) -> Matrix3x2 {
         let mut outer = Matrix3x2::identity();
         t.GetTransform(&mut outer);
         if (k - 1.0).abs() > 0.0005 {

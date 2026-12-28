@@ -529,7 +529,7 @@ impl App {
     }
 
     /// In the closed notch.
-    pub(crate) unsafe fn draw_pop_closed(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_pop_closed(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
         let w = self.pop_size().0;
         let (left, h) = (self.px_w as f32 / 2.0 - w / 2.0 * s, self.layout.1);
@@ -557,7 +557,7 @@ impl App {
     }
 
     /// As a box on the open card, at the end away from the tabs.
-    pub(crate) unsafe fn draw_pop_open(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_pop_open(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let (row, s) = (self.pop_row(), self.dpi_scale);
         if row <= 0.0 {
             return Vec::new();
@@ -581,7 +581,7 @@ impl App {
 
     /// As a line in `r`: the app's icon, who it's from, and as much of what it says as fits. On two
     /// lines where there's the room.
-    unsafe fn draw_pop_line(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, r: D2D_RECT_F, alpha: f32) {
+    unsafe fn draw_pop_line(&self, t: &Canvas, brush: &ID2D1Brush, r: D2D_RECT_F, alpha: f32) {
         let Some(pop) = &self.pop else { return };
         let (now, s) = (&pop.now, self.dpi_scale);
         let font = &self.gfx.fonts.closed_song;
@@ -632,7 +632,7 @@ impl App {
 
     /// Who a notification is from, with the app's icon in the corner; or that alone.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_who(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, face: Option<&(std::sync::Arc<pics::Pic>, bool)>, app: Option<&pics::Pic>, name: &str, r: D2D_RECT_F, alpha: f32) {
+    pub(crate) unsafe fn draw_who(&self, t: &Canvas, brush: &ID2D1Brush, face: Option<&(std::sync::Arc<pics::Pic>, bool)>, app: Option<&pics::Pic>, name: &str, r: D2D_RECT_F, alpha: f32) {
         let Some((face, round)) = face else { return self.draw_pic(t, brush, app, name, r, alpha) };
         let px = (r.right - r.left).round();
         let Some(image) = self.image(t, face, px as u32) else { return };
@@ -649,7 +649,7 @@ impl App {
     }
 
     /// What's in it, from a corner.
-    unsafe fn draw_pop(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, x0: f32, y0: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    unsafe fn draw_pop(&self, t: &Canvas, brush: &ID2D1Brush, x0: f32, y0: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let Some(pop) = &self.pop else { return hits };
         let (now, s, w) = (&pop.now, self.dpi_scale, pop.lines_for);

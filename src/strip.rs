@@ -52,7 +52,7 @@ impl App {
     }
 
     /// One page's column. Everything is centred on the strip.
-    pub(crate) unsafe fn draw_strip_page(&self, page: Page, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_strip_page(&self, page: Page, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         match page {
             Page::Home => self.strip_home(t, brush, alpha),
             Page::Music => self.strip_music(t, brush, alpha),
@@ -64,7 +64,7 @@ impl App {
     }
 
     /// A line of text centred on the strip, `top`..`bottom` (design pixels).
-    unsafe fn strip_text(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, text: &str, font: &IDWriteTextFormat, top: f32, bottom: f32) {
+    unsafe fn strip_text(&self, t: &Canvas, brush: &ID2D1Brush, text: &str, font: &IDWriteTextFormat, top: f32, bottom: f32) {
         let (s, cx) = (self.dpi_scale, self.px_w as f32 / 2.0);
         self.stagger(t, (top / ITEM_PX) as usize);
         self.centred_text(text, font, cx - (STRIP_W / 2.0 - 6.0) * s, cx + (STRIP_W / 2.0 - 6.0) * s, top * s, bottom * s, t, brush);
@@ -72,7 +72,7 @@ impl App {
 
     /// A round button, icon in the middle (lighter when hovered). No action: shown, not clickable.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn strip_button(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, cy: f32, icon: Icon, fill: u32, icon_colour: u32, action: Option<Action>, alpha: f32, hits: &mut Vec<(D2D_RECT_F, Action)>) {
+    unsafe fn strip_button(&self, t: &Canvas, brush: &ID2D1Brush, cy: f32, icon: Icon, fill: u32, icon_colour: u32, action: Option<Action>, alpha: f32, hits: &mut Vec<(D2D_RECT_F, Action)>) {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         self.stagger(t, (cy / ITEM_PX) as usize);
@@ -91,7 +91,7 @@ impl App {
 
     /// A ring with something inside (an icon, or a label in `colour`), the value under it.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn strip_ring(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, cy: f32, value: Option<f32>, colour: u32, inside: std::result::Result<Icon, &str>, under: &str, alpha: f32) {
+    unsafe fn strip_ring(&self, t: &Canvas, brush: &ID2D1Brush, cy: f32, value: Option<f32>, colour: u32, inside: std::result::Result<Icon, &str>, under: &str, alpha: f32) {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let hot = self.over(("strip", cy as i32), &rect(cx - 40.0 * s, (cy - RING_R - 4.0) * s, cx + 40.0 * s, (cy + RING_R + 25.0) * s));
@@ -115,7 +115,7 @@ impl App {
 
     /// Home: hours over minutes (big) and AM/PM, the weekday, date and month, the battery ring
     /// with its % and status, the waveform while music plays, camera/mic in use.
-    unsafe fn strip_home(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    unsafe fn strip_home(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
@@ -179,7 +179,7 @@ impl App {
 
     /// Music: the app (tap to switch apps), art, title and artist, a seek bar with its times,
     /// play/pause, previous and next, shuffle and repeat (when the app has them).
-    unsafe fn strip_music(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    unsafe fn strip_music(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let Some(session) = self.current().filter(|s| s.status != Status::Stopped).cloned() else { return hits };
         let s = self.dpi_scale;
@@ -268,7 +268,7 @@ impl App {
 
     /// Controls: tall volume and brightness sliders (drag up and down), then mute, output and
     /// input buttons. A picker opens its device list in the wider side card.
-    unsafe fn strip_controls(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    unsafe fn strip_controls(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
@@ -319,7 +319,7 @@ impl App {
     }
 
     /// Shelf: a clear-all button, then the files' thumbnails down the strip and a drop slot.
-    unsafe fn strip_shelf(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    unsafe fn strip_shelf(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
@@ -378,7 +378,7 @@ impl App {
 
     /// Network: Wi-Fi and Bluetooth as round switches (blue when on), each with a button
     /// under it that opens its list in the wider side card.
-    unsafe fn strip_network(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    unsafe fn strip_network(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
@@ -432,7 +432,7 @@ impl App {
     }
 
     /// System: CPU, RAM, GPU and SSD rings down the strip, the % under each.
-    unsafe fn strip_system(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    unsafe fn strip_system(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let sys = &self.sys;
         let ram = (sys.ram_total > 0).then(|| sys.ram_used as f32 / sys.ram_total as f32);
         let ssd = (sys.disk_total > 0).then(|| 1.0 - sys.disk_free as f32 / sys.disk_total as f32);
@@ -456,7 +456,7 @@ impl App {
 
     /// The strip's frame: the pin on top; at the bottom the page dots and up/down arrows,
     /// and on Home the settings button above them.
-    pub(crate) unsafe fn draw_strip_chrome(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32, count: usize, pos: f32, hits: &mut Vec<(D2D_RECT_F, Action)>) {
+    pub(crate) unsafe fn draw_strip_chrome(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32, count: usize, pos: f32, hits: &mut Vec<(D2D_RECT_F, Action)>) {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let h = self.layout.1 * s;

@@ -86,7 +86,7 @@ impl App {
     /// The lyrics block (LYRICS_H tall), `top` in design pixels from the page top, across
     /// `ox`..`ox + w_box`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_lyrics(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, lines: &lyrics::Lines, position: f64, top: f32, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_lyrics(&self, t: &Canvas, brush: &ID2D1Brush, lines: &lyrics::Lines, position: f64, top: f32, ox: f32, w_box: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
         let mut hits = Vec::new();
         let plain;
@@ -216,7 +216,7 @@ impl App {
     /// An intro or a break: three dots that fill one after the other until the singing comes
     /// (`k` 0-1), breathing with the song, and swell away at the end.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_break(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, k: f32, position: f64, cx: f32, cy: f32, size: f32, alpha: f32) {
+    unsafe fn draw_break(&self, t: &Canvas, brush: &ID2D1Brush, k: f32, position: f64, cx: f32, cy: f32, size: f32, alpha: f32) {
         let s = self.dpi_scale * size;
         let breath = 1.0 + 0.10 * (position as f32 * 2.2).sin();
         let end = ((k - 0.94) / 0.06).clamp(0.0, 1.0);
@@ -233,7 +233,7 @@ impl App {
     /// A row in the new look: the white runs in with a soft edge, the word being sung lifts a
     /// little and settles, a long-held one higher (`held` 0-1).
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_lyric_soft(&self, t: &ID2D1RenderTarget, laid: &(IDWriteTextLayout, f32), sung: f32, word: Option<(f32, f32, f32)>, held: f32, base: u32, cx: f32, cy: f32, size: f32, near: f32, room: f32, alpha: f32, outer: &Matrix3x2) {
+    unsafe fn draw_lyric_soft(&self, t: &Canvas, laid: &(IDWriteTextLayout, f32), sung: f32, word: Option<(f32, f32, f32)>, held: f32, base: u32, cx: f32, cy: f32, size: f32, near: f32, room: f32, alpha: f32, outer: &Matrix3x2) {
         let (layout, width) = laid;
         let k = size.min(room / width);
         let place = Matrix3x2::scale_around(k, k, Vector2 { X: cx, Y: cy }) * *outer;
@@ -252,10 +252,14 @@ impl App {
         } else {
             let stop = |position: f32, hex: u32| D2D1_GRADIENT_STOP { position, color: rgb(hex, 1.0) };
             let from = if sung <= 0.0 { base } else { white };
-            let Ok(stops) = t.CreateGradientStopCollection(&[stop(0.0, from), stop(1.0, base)], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: front - SOFT * s * 0.6, Y: cy }, endPoint: Vector2 { X: front + SOFT * s * 0.4, Y: cy } };
-            let Ok(fill) = t.CreateLinearGradientBrush(&props, None, &stops) else { return };
-            fill.SetOpacity(alpha);
+            let (a, b) = (rgb(from, 1.0), rgb(base, 1.0));
+            let key = Key::new(61).f(&[a.r, a.g, a.b, a.a, b.r, b.g, b.b, b.a, props.startPoint.X, props.endPoint.X, cy]);
+            let fill = canvas::brush::<ID2D1LinearGradientBrush>(key, (alpha, Matrix3x2::identity()), || {
+                let stops = t.raw().CreateGradientStopCollection(&[stop(0.0, from), stop(1.0, base)], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+                t.raw().CreateLinearGradientBrush(&props, None, &stops)
+            });
+            let Ok(fill) = fill else { return };
             fill.into()
         };
         let Some((a, b, part)) = word else {
@@ -272,7 +276,7 @@ impl App {
 
     /// The slice `x` of a laid-out row (None: all of it), then back to `outer`.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn row_part(&self, t: &ID2D1RenderTarget, layout: &IDWriteTextLayout, origin: Vector2, brush: &ID2D1Brush, x: Option<(f32, f32)>, half_h: f32, outer: &Matrix3x2) {
+    unsafe fn row_part(&self, t: &Canvas, layout: &IDWriteTextLayout, origin: Vector2, brush: &ID2D1Brush, x: Option<(f32, f32)>, half_h: f32, outer: &Matrix3x2) {
         if let Some((a, b)) = x {
             t.PushAxisAlignedClip(&rect(a, origin.Y - 6.0, b, origin.Y + 2.0 * half_h + 6.0), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
@@ -287,7 +291,7 @@ impl App {
     /// (smaller still if it wouldn't fit `room`): grey, with its first `sung` px white.
     /// `near` = 1 in the middle, where sung words are white; away from it they dim.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_lyric_row(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, laid: &(IDWriteTextLayout, f32), sung: f32, cx: f32, cy: f32, size: f32, near: f32, room: f32, alpha: f32, outer: &Matrix3x2) {
+    unsafe fn draw_lyric_row(&self, t: &Canvas, brush: &ID2D1Brush, laid: &(IDWriteTextLayout, f32), sung: f32, cx: f32, cy: f32, size: f32, near: f32, room: f32, alpha: f32, outer: &Matrix3x2) {
         let (layout, width) = laid;
         let k = size.min(room / width);
         t.SetTransform(&(Matrix3x2::scale_around(k, k, Vector2 { X: cx, Y: cy }) * *outer));

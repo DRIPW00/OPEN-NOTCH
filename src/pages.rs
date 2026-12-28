@@ -17,7 +17,7 @@ pub(crate) fn ring_offset(i: usize, pos: f32, count: usize) -> f32 {
 impl App {
     /// Controls page (design H7): Volume and Brightness pills, then the Output and Input
     /// pickers and mute; an open picker lists its devices below.
-    pub(crate) unsafe fn draw_controls(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_controls(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let w_box = self.w_box();
@@ -156,7 +156,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn draw_art(
         &self,
-        t: &ID2D1RenderTarget,
+        t: &Canvas,
         brush: &ID2D1Brush,
         session: &Session,
         x: f32,
@@ -189,7 +189,7 @@ impl App {
 
     /// The open card: the pages side by side, slid to `page_pos`, plus the side click
     /// strips and the page dots at the bottom.
-    pub(crate) unsafe fn draw_pages(&mut self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_pages(&mut self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let card_w = self.card_w() * s;
@@ -389,7 +389,7 @@ impl App {
     }
 
     /// Music page: source tabs, art + song + seek bar, then the controls (from the design).
-    pub(crate) unsafe fn draw_music(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_music(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
 
@@ -580,7 +580,7 @@ impl App {
     /// A file's thumbnail in a rounded square (dark tile behind icons; the extension if
     /// there's no preview yet).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_file_thumb(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, path: &str, x: f32, y: f32, size: f32, radius: f32, alpha: f32) {
+    pub(crate) unsafe fn draw_file_thumb(&self, t: &Canvas, brush: &ID2D1Brush, path: &str, x: f32, y: f32, size: f32, radius: f32, alpha: f32) {
         self.brush.SetColor(&rgb(0x1C1C1E, 1.0));
         self.brush.SetOpacity(alpha);
         t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(x, y, x + size, y + size), radiusX: radius, radiusY: radius }, brush);
@@ -594,7 +594,7 @@ impl App {
     }
 
     /// Files dragged over the notch: a dashed drop zone (design S1).
-    pub(crate) unsafe fn draw_drop_zone(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) {
+    pub(crate) unsafe fn draw_drop_zone(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let w = self.layout.0 * s;
@@ -615,7 +615,7 @@ impl App {
 
     /// Shelf page (design S1): "SHELF · N FILES" + Clear all, then a row of file tiles and
     /// a dashed slot inviting more drops.
-    pub(crate) unsafe fn draw_shelf(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_shelf(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let w_box = self.w_box();
@@ -707,7 +707,7 @@ impl App {
     }
 
     /// System page: CPU, RAM, GPU and SSD rings (like the battery ring), with details below.
-    pub(crate) unsafe fn draw_system(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_system(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let s = self.dpi_scale;
         let cx = self.px_w as f32 / 2.0;
         let w_box = self.w_box();
@@ -813,7 +813,7 @@ impl App {
     }
 
     /// One row each: letter, name, how full it is, and what's free. In line with the screen time's.
-    unsafe fn draw_drives(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, top: f32, alpha: f32) {
+    unsafe fn draw_drives(&self, t: &Canvas, brush: &ID2D1Brush, top: f32, alpha: f32) {
         if self.drives().is_empty() {
             return;
         }

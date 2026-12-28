@@ -4,7 +4,7 @@
 
 use super::*;
 use super::window::with_app;
-use std::cell::{Cell, LazyCell};
+use std::cell::LazyCell;
 use windows::core::Interface;
 
 /// Above this refresh rate every second refresh still looks smooth, if that's needed.
@@ -121,39 +121,72 @@ pub(crate) unsafe fn monitor_refresh_hz(monitor: HMONITOR) -> Option<f32> {
 /// Made as it's first used.
 pub(crate) type Made<T> = LazyCell<T, Box<dyn FnOnce() -> T>>;
 
-/// Direct2D, its surface and its brush. Direct2D keeps what it needed for the largest thing it
+/// Direct2D, what draws, and its brush. Direct2D keeps what it needed for the largest thing it
 /// drew until all that came from its factory is gone: some 6 MB after the card. So they're made as
 /// one of them is first used, and go together, with the fonts and icons (`App::drop_drawing`).
 #[derive(Clone)]
 struct Kit {
     factory: ID2D1Factory,
-    target: ID2D1DCRenderTarget,
+    target: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
+}
+
+/// What's drawn on, and the same as it can be read: one for all windows, as large as the largest of them. A window's own
+/// pixels are elsewhere, and only get what's new.
+struct Surface {
+    of: usize,
+    size: (i32, i32),
+    on: ID2D1Bitmap1,
+    read: ID2D1Bitmap1,
 }
 
 thread_local! {
     static KIT: RefCell<Option<Kit>> = const { RefCell::new(None) };
-    /// Which surface was last bound to what: a DC, the bitmap in it, and which part.
-    static BOUND: Cell<([isize; 3], [i32; 4])> = const { Cell::new(NOTHING) };
+    static SURFACE: RefCell<Option<Surface>> = const { RefCell::new(None) };
 }
 
-const NOTHING: ([isize; 3], [i32; 4]) = ([0; 3], [0; 4]);
-
-/// Draw on this part of `dc` next. Binding is what costs most in a small frame (0.2 to 0.5 ms), so
-/// it's only done if it isn't bound to just that already.
-pub(crate) unsafe fn bind(target: &ID2D1DCRenderTarget, dc: HDC, part: &RECT) -> Result<()> {
-    let now = ([target.as_raw() as isize, dc.0 as isize, GetCurrentObject(dc, OBJ_BITMAP).0 as isize], [part.left, part.top, part.right, part.bottom]);
-    if BOUND.get() != now {
-        BOUND.set(NOTHING);
-        target.BindDC(dc, part)?;
-        BOUND.set(now);
-    }
-    Ok(())
+fn pixel_format() -> D2D1_PIXEL_FORMAT {
+    D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }
 }
 
-/// A bitmap was let go of, or something went wrong: another may get its number.
-pub(crate) fn unbind() {
-    BOUND.set(NOTHING);
+/// Draw on a surface of at least that `size`, in turns: in each `draw` says what's on these parts of it. What came of them is
+/// taken before the next turn, so one may draw over what's beside another's parts. It's all handed over first, `meanwhile`
+/// is done while it's being drawn on another thread, and then `take` gets the pixels: which turn, which of its parts, a row
+/// of the surface, and what's in it.
+pub(crate) unsafe fn onto(target: &ID2D1DeviceContext, size: (i32, i32), turns: &[&[RECT]], mut draw: impl FnMut(usize, &ID2D1RenderTarget), meanwhile: impl FnOnce(), mut take: impl FnMut(usize, usize, i32, &[u32])) -> Result<()> {
+    SURFACE.with(|s| {
+        let mut s = s.borrow_mut();
+        let of = target.as_raw() as usize;
+        let was = s.as_ref().filter(|s| s.of == of).map_or((0, 0), |s| s.size);
+        if was.0 < size.0 || was.1 < size.1 {
+            target.SetTarget(None);
+            *s = None; // first: both at once are large
+            let size = (was.0.max(size.0), was.1.max(size.1));
+            let make = |options| target.CreateBitmap(D2D_SIZE_U { width: size.0 as u32, height: size.1 as u32 }, None, 0, &D2D1_BITMAP_PROPERTIES1 { pixelFormat: pixel_format(), dpiX: 96.0, dpiY: 96.0, bitmapOptions: options, colorContext: std::mem::ManuallyDrop::new(None) });
+            *s = Some(Surface { of, size, on: make(D2D1_BITMAP_OPTIONS_TARGET)?, read: make(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW)? });
+        }
+        let Some(s) = &*s else { return Err(E_FAIL.into()) };
+        target.SetTarget(&s.on);
+        for (i, parts) in turns.iter().enumerate().filter(|t| !t.1.is_empty()) {
+            target.BeginDraw();
+            draw(i, target);
+            target.EndDraw(None, None)?;
+            for p in *parts {
+                let from = D2D_RECT_U { left: p.left as u32, top: p.top as u32, right: p.right as u32, bottom: p.bottom as u32 };
+                s.read.CopyFromBitmap(Some(&D2D_POINT_2U { x: from.left, y: from.top }), &s.on, Some(&from))?;
+            }
+        }
+        meanwhile();
+        let read = s.read.Map(D2D1_MAP_OPTIONS_READ)?;
+        for (turn, i, p) in turns.iter().enumerate().flat_map(|(turn, parts)| parts.iter().enumerate().map(move |(i, p)| (turn, i, p))) {
+            for y in p.top..p.bottom {
+                // SAFETY: the parts are within `size`, which it has room for.
+                let from = read.bits.add(y as usize * read.pitch as usize).cast::<u32>().add(p.left as usize);
+                take(turn, i, y, std::slice::from_raw_parts(from, (p.right - p.left) as usize));
+            }
+        }
+        s.read.Unmap()
+    })
 }
 
 fn kit() -> Kit {
@@ -172,30 +205,27 @@ pub(crate) fn drawing_kept() -> bool {
 }
 
 /// All that's drawn with, none of it made yet; what there was is no longer kept here.
-pub(crate) fn drawing(scale: f32) -> (Made<ID2D1Factory>, Made<ID2D1DCRenderTarget>, Made<ID2D1SolidColorBrush>, Made<Gfx>) {
+pub(crate) fn drawing(scale: f32) -> (Made<ID2D1Factory>, Made<ID2D1DeviceContext>, Made<ID2D1SolidColorBrush>, Made<Gfx>) {
     KIT.with(|k| k.borrow_mut().take());
-    unbind();
+    drop(SURFACE.take());
+    canvas::forget_all();
+    ground::rest();
     let gfx = move || unsafe { Gfx::new(&kit().factory, scale) }.expect("DirectWrite");
     (Made::new(Box::new(|| kit().factory)), Made::new(Box::new(|| kit().target)), Made::new(Box::new(|| kit().brush)), Made::new(Box::new(gfx)))
 }
 
-/// The Direct2D drawing surface. We draw on the CPU ("software"): for one small shape
-/// it's faster than drawing on the GPU and copying the result back every frame, it works
-/// the same on every machine, and it can't be lost when the graphics driver resets.
-pub(crate) unsafe fn create_render_target(
-    factory: &ID2D1Factory,
-) -> Result<(ID2D1DCRenderTarget, ID2D1SolidColorBrush)> {
-    let props = D2D1_RENDER_TARGET_PROPERTIES {
-        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        dpiX: 96.0, // we do our own DPI scaling
-        dpiY: 96.0,
-        ..Default::default()
-    };
-    let target = factory.CreateDCRenderTarget(&props)?;
+/// What draws for us: Windows' own renderer on the processor ("WARP"). For small shapes it's as fast as the graphics card with
+/// the result copied back every frame, it works the same on every machine, and can't be lost when a driver resets. On this
+/// thread alone: left to itself it hands every bit of a frame out to as many threads as there are processors, and waking those
+/// took more than the drawing (the same pixels for 10 instead of 18 million cycles; a row of a window for 1.5 instead of 3.7).
+/// That's why it's a device of our own: Direct2D's surface for a DC has one that can't be told so.
+pub(crate) unsafe fn create_render_target(factory: &ID2D1Factory) -> Result<(ID2D1DeviceContext, ID2D1SolidColorBrush)> {
+    use windows::Win32::Graphics::{Direct3D::*, Direct3D11::*};
+    let mut device = None;
+    let alone = D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+    D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | alone, Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, None)?;
+    let device: IDXGIDevice = device.ok_or(E_FAIL)?.cast()?;
+    let target = factory.cast::<ID2D1Factory1>()?.CreateDevice(&device)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
     target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     // Grayscale text: ClearType needs an opaque background, and ours is see-through.
     target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);

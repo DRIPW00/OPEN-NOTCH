@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use crate::canvas::{self, Canvas, Key};
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub fn rgb(hex: u32, alpha: f32) -> D2D1_COLOR_F {
@@ -322,6 +323,8 @@ pub struct Gfx {
     texts: RefCell<HashMap<u64, IDWriteTextLayout>>,
     /// Lines with emoji in them, drawn.
     lines: RefCell<HashMap<Line, ID2D1Bitmap>>,
+    /// How wide texts are: by what they say, in which font.
+    widths: RefCell<HashMap<u64, f32>>,
 }
 
 impl Gfx {
@@ -356,11 +359,11 @@ impl Gfx {
             },
             Some(&[3.0, 2.5]),
         )?;
-        Ok(Gfx { factory: factory.clone(), dwrite, fonts, icons, round, dashed, texts: Default::default(), lines: Default::default() })
+        Ok(Gfx { factory: factory.clone(), dwrite, fonts, icons, round, dashed, texts: Default::default(), lines: Default::default(), widths: Default::default() })
     }
 
     /// Draw an icon centred at (cx, cy), `size` px across.
-    pub unsafe fn icon(&self, target: &ID2D1RenderTarget, icon: Icon, cx: f32, cy: f32, size: f32, brush: &ID2D1Brush) {
+    pub unsafe fn icon(&self, target: &Canvas, icon: Icon, cx: f32, cy: f32, size: f32, brush: &ID2D1Brush) {
         let Some((_, filled, geometry)) = self.icons.iter().find(|(i, _, _)| *i == icon) else { return };
         // Icon placement, on top of whatever transform is active (e.g. a page sliding).
         let k = size / 24.0;
@@ -379,13 +382,13 @@ impl Gfx {
         if *filled {
             target.FillGeometry(geometry, brush, None);
         } else {
-            target.DrawGeometry(geometry, brush, 2.0, &self.round);
+            target.DrawGeometry(geometry, brush, 2.0, Some(&self.round));
         }
         target.SetTransform(&outer);
     }
 
     /// The Wi-Fi icon with `lit` of its four parts bright and the rest dim.
-    pub unsafe fn wifi(&self, target: &ID2D1RenderTarget, lit: u32, cx: f32, cy: f32, size: f32, brush: &ID2D1Brush) {
+    pub unsafe fn wifi(&self, target: &Canvas, lit: u32, cx: f32, cy: f32, size: f32, brush: &ID2D1Brush) {
         let full = brush.GetOpacity();
         for part in 0..4 {
             brush.SetOpacity(if part < lit { full } else { full * 0.28 });
@@ -395,68 +398,79 @@ impl Gfx {
     }
 
     /// A line through `points` with round ends and joints.
-    pub unsafe fn polyline(&self, target: &ID2D1RenderTarget, start: Vector2, points: &[Vector2], width: f32, brush: &ID2D1Brush) {
-        let Ok(geometry) = self.factory.CreatePathGeometry() else { return };
-        let Ok(sink) = geometry.Open() else { return };
-        sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
-        sink.AddLines(points);
-        sink.EndFigure(D2D1_FIGURE_END_OPEN);
-        if sink.Close().is_ok() {
-            target.DrawGeometry(&geometry, brush, width, &self.round);
+    pub unsafe fn polyline(&self, target: &Canvas, start: Vector2, points: &[Vector2], width: f32, brush: &ID2D1Brush) {
+        let key = points.iter().fold(Key::new(20).f(&[start.X, start.Y]), |k, p| k.f(&[p.X, p.Y]));
+        let line = canvas::path(key, || {
+            let geometry = self.factory.CreatePathGeometry()?;
+            let sink = geometry.Open()?;
+            sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLines(points);
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close().map(|_| geometry)
+        });
+        if let Ok(line) = line {
+            target.DrawGeometry(&line, brush, width, Some(&self.round));
         }
     }
 
     /// A closed shape through `points`: filled, or a line so wide.
-    pub unsafe fn shape(&self, target: &ID2D1RenderTarget, points: &[Vector2], width: Option<f32>, brush: &ID2D1Brush) {
-        let ([start, rest @ ..], Ok(geometry)) = (points, self.factory.CreatePathGeometry()) else { return };
-        let Ok(sink) = geometry.Open() else { return };
-        sink.BeginFigure(*start, D2D1_FIGURE_BEGIN_FILLED);
-        sink.AddLines(rest);
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        if sink.Close().is_ok() {
+    pub unsafe fn shape(&self, target: &Canvas, points: &[Vector2], width: Option<f32>, brush: &ID2D1Brush) {
+        let [start, rest @ ..] = points else { return };
+        let shape = canvas::path(points.iter().fold(Key::new(21), |k, p| k.f(&[p.X, p.Y])), || {
+            let geometry = self.factory.CreatePathGeometry()?;
+            let sink = geometry.Open()?;
+            sink.BeginFigure(*start, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(rest);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().map(|_| geometry)
+        });
+        if let Ok(shape) = shape {
             match width {
-                Some(w) => target.DrawGeometry(&geometry, brush, w, &self.round),
-                None => target.FillGeometry(&geometry, brush, None),
+                Some(w) => target.DrawGeometry(&shape, brush, w, Some(&self.round)),
+                None => target.FillGeometry(&shape, brush, None),
             }
         }
     }
 
     /// A dashed rounded outline (drop zones).
-    pub unsafe fn dashed_round_rect(&self, target: &ID2D1RenderTarget, r: D2D_RECT_F, radius: f32, width: f32, brush: &ID2D1Brush) {
+    pub unsafe fn dashed_round_rect(&self, target: &Canvas, r: D2D_RECT_F, radius: f32, width: f32, brush: &ID2D1Brush) {
         let shape = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
-        target.DrawRoundedRectangle(&shape, brush, width, &self.dashed);
+        target.DrawRoundedRectangle(&shape, brush, width, Some(&self.dashed));
     }
 
     /// A ring progress arc around (cx, cy), starting at 12 o'clock and going clockwise.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn arc(&self, target: &ID2D1RenderTarget, cx: f32, cy: f32, r: f32, width: f32, fraction: f32, brush: &ID2D1Brush) {
+    pub unsafe fn arc(&self, target: &Canvas, cx: f32, cy: f32, r: f32, width: f32, fraction: f32, brush: &ID2D1Brush) {
         let fraction = fraction.clamp(0.0, 1.0);
         if fraction <= 0.001 {
             return;
         }
         if fraction >= 0.999 {
             let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r };
-            target.DrawEllipse(&e, brush, width, &self.round);
+            target.DrawEllipse(&e, brush, width, Some(&self.round));
             return;
         }
         let angle = std::f32::consts::TAU * fraction - std::f32::consts::FRAC_PI_2;
-        let Ok(geometry) = self.factory.CreatePathGeometry() else { return };
-        let Ok(sink) = geometry.Open() else { return };
-        sink.BeginFigure(Vector2 { X: cx, Y: cy - r }, D2D1_FIGURE_BEGIN_HOLLOW);
-        sink.AddArc(&D2D1_ARC_SEGMENT {
-            point: Vector2 { X: cx + r * angle.cos(), Y: cy + r * angle.sin() },
-            size: D2D_SIZE_F { width: r, height: r },
-            rotationAngle: 0.0,
-            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-            arcSize: if fraction > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+        let arc = canvas::path(Key::new(22).f(&[cx, cy, r, fraction]), || {
+            let geometry = self.factory.CreatePathGeometry()?;
+            let sink = geometry.Open()?;
+            sink.BeginFigure(Vector2 { X: cx, Y: cy - r }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 { X: cx + r * angle.cos(), Y: cy + r * angle.sin() },
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: if fraction > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close().map(|_| geometry)
         });
-        sink.EndFigure(D2D1_FIGURE_END_OPEN);
-        if sink.Close().is_ok() {
-            target.DrawGeometry(&geometry, brush, width, &self.round);
+        if let Ok(arc) = arc {
+            target.DrawGeometry(&arc, brush, width, Some(&self.round));
         }
     }
 
-    pub unsafe fn text(&self, target: &ID2D1RenderTarget, text: &str, format: &IDWriteTextFormat, r: D2D_RECT_F, brush: &ID2D1Brush) {
+    pub unsafe fn text(&self, target: &Canvas, text: &str, format: &IDWriteTextFormat, r: D2D_RECT_F, brush: &ID2D1Brush) {
         /// So many are kept. A page has some forty.
         const MOST: usize = 400;
         // Laid out anew each time (DrawText), a text takes four times as long as one that's kept.
@@ -480,7 +494,7 @@ impl Gfx {
 
     /// Like `text`, for what people write: emoji in their colours. Drawing one of those takes
     /// milliseconds, so such a line is drawn once and kept as a picture.
-    pub unsafe fn rich(&self, target: &ID2D1RenderTarget, text: &str, format: &IDWriteTextFormat, r: D2D_RECT_F, brush: &ID2D1Brush) {
+    pub unsafe fn rich(&self, target: &Canvas, text: &str, format: &IDWriteTextFormat, r: D2D_RECT_F, brush: &ID2D1Brush) {
         /// So many are kept.
         const MOST: usize = 48;
         if !text.chars().any(is_emoji) {
@@ -497,7 +511,7 @@ impl Gfx {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => {
                 let draw = || -> Result<ID2D1Bitmap> {
-                    let on = target.CreateCompatibleRenderTarget(Some(&D2D_SIZE_F { width: w, height: h }), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)?;
+                    let on = target.raw().CreateCompatibleRenderTarget(Some(&D2D_SIZE_F { width: w, height: h }), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)?;
                     on.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                     let ink = on.CreateSolidColorBrush(&ink, None)?;
                     let wide: Vec<u16> = text.encode_utf16().collect();
@@ -512,7 +526,7 @@ impl Gfx {
             }
         };
         let (x, y) = (r.left.round(), r.top.round());
-        target.DrawBitmap(&*line, Some(&rect(x, y, x + w, y + h)), brush.GetOpacity(), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        target.DrawBitmap(&*line, &rect(x, y, x + w, y + h), brush.GetOpacity(), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
     }
 
     /// One line of text laid out once, to draw and measure many times (no wrapping).
@@ -534,6 +548,24 @@ impl Gfx {
 
     /// Width a piece of text needs, in px.
     pub unsafe fn measure(&self, text: &str, format: &IDWriteTextFormat) -> f32 {
+        /// So many are kept: the clock alone makes another each minute.
+        const MOST: usize = 500;
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        (text, format.as_raw() as usize).hash(&mut key);
+        let key = key.finish();
+        if let Some(there) = self.widths.borrow().get(&key) {
+            return *there;
+        }
+        let wide = self.measured(text, format);
+        let mut all = self.widths.borrow_mut();
+        if all.len() >= MOST {
+            all.clear();
+        }
+        all.insert(key, wide);
+        wide
+    }
+
+    unsafe fn measured(&self, text: &str, format: &IDWriteTextFormat) -> f32 {
         let wide: Vec<u16> = text.encode_utf16().collect();
         let Ok(layout) = self.dwrite.CreateTextLayout(&wide, format, 10_000.0, 1_000.0) else { return 0.0 };
         let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -566,22 +598,12 @@ pub unsafe fn picture(target: &ID2D1RenderTarget, pixels: *const core::ffi::c_vo
 }
 
 /// Draw a square bitmap into a rounded square.
-pub unsafe fn rounded_image(target: &ID2D1RenderTarget, image: &ID2D1Bitmap, x: f32, y: f32, size: f32, radius: f32, opacity: f32) {
+pub unsafe fn rounded_image(target: &Canvas, image: &ID2D1Bitmap, x: f32, y: f32, size: f32, radius: f32, opacity: f32) {
     let source = image.GetPixelSize().width.max(1) as f32;
-    let Ok(brush) = target.CreateBitmapBrush(
-        image,
-        Some(&D2D1_BITMAP_BRUSH_PROPERTIES {
-            extendModeX: D2D1_EXTEND_MODE_CLAMP,
-            extendModeY: D2D1_EXTEND_MODE_CLAMP,
-            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-        }),
-        None,
-    ) else {
-        return;
-    };
     let k = size / source;
-    brush.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y });
-    brush.SetOpacity(opacity);
+    let how = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
+    let place = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y };
+    let Ok(brush) = canvas::brush(Key::new(30).of(image), (opacity, place), || target.raw().CreateBitmapBrush(image, Some(&how), None)) else { return };
     let r = D2D1_ROUNDED_RECT { rect: rect(x, y, x + size, y + size), radiusX: radius, radiusY: radius };
     target.FillRoundedRectangle(&r, &brush);
 }
@@ -752,7 +774,6 @@ impl crate::App {
         if size != (self.px_w, self.px_h) && self.fit_surface(size).is_ok() && crate::glass::on() {
             self.redraw(); // the glass goes by where things are on the window
         }
-        crate::theme::rest();
         self.drop_drawing();
     }
 }

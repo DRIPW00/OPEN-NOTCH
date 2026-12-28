@@ -565,7 +565,7 @@ impl App {
     }
 
     /// Four squares, as large as an app's icon looks. Sharp at rest.
-    unsafe fn draw_start_icon(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, (cx, cy): (f32, f32), size: f32, alpha: f32) {
+    unsafe fn draw_start_icon(&self, t: &Canvas, brush: &ID2D1Brush, (cx, cy): (f32, f32), size: f32, alpha: f32) {
         let whole = |v: f32| if (size - size.round()).abs() < 0.01 { v.round() } else { v };
         let (cx, cy, gap, side) = (whole(cx), whole(cy), whole(size * 0.037), whole(size * 0.335));
         self.ink(0xFFFFFF, 0.95 * alpha);
@@ -577,7 +577,7 @@ impl App {
     }
 
     /// What pops up: it grows out of the icon it's for.
-    unsafe fn paint_pop(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, d: &DockView, on: f32, spots: &mut Vec<(D2D_RECT_F, Spot)>, thumbs: &mut Vec<(isize, D2D_RECT_F, f32)>) {
+    unsafe fn paint_pop(&self, t: &Canvas, brush: &ID2D1Brush, d: &DockView, on: f32, spots: &mut Vec<(D2D_RECT_F, Spot)>, thumbs: &mut Vec<(isize, D2D_RECT_F, f32)>) {
         let s = self.dpi_scale;
         let deep = (d.bar.bottom - d.bar.top) as f32;
         let [mid, w, ph] = [0, 1, 2].map(|i| d.pop.at[i].value);

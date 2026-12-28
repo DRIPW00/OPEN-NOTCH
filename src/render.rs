@@ -14,16 +14,12 @@ impl App {
         self.by_hand = self.wave_rests() && self.fancy() && self.prefs.eq == 0;
         self.bring_art();
         let rect_px = RECT { left: 0, top: 0, right: self.px_w, bottom: self.rows() };
-        frame::bind(&self.target, self.mem_dc, &rect_px)?;
-
         let notch = self.notch_geometry()?;
-        let t: ID2D1RenderTarget = self.target.clone().into();
+        let t = Canvas::noting(&self.target, (rect_px.right, rect_px.bottom));
         let brush: ID2D1Brush = self.brush.clone().into();
         // Its end of the dock is drawn by the dock; here there's only what comes up out of that.
         let on_dock = self.on_dock();
 
-        t.BeginDraw();
-        t.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
         let (along, depth, gap) = self.shape_now();
         let mid = self.middle();
         let shape = !on_dock || depth > 0.5;
@@ -91,8 +87,10 @@ impl App {
             }
         }
 
-        if let Err(error) = t.EndDraw(None, None) {
-            frame::unbind();
+        // Only what's another than it was is drawn, and what was put there without this.
+        let frame = t.done();
+        let parts = frame.changes(self.hwnd, self.spoiled.take());
+        if let Err(error) = frame.draw(self.hwnd, &self.target, (self.bits, self.px_w), &parts) {
             // Rare, but if the drawing surface is lost, rebuild it and draw next frame.
             if error.code() == D2DERR_RECREATE_TARGET {
                 self.drop_drawing();
@@ -100,6 +98,8 @@ impl App {
             return Err(error);
         }
 
+        #[cfg(test)]
+        canvas::tests::compare(self.hwnd, &self.target, &parts, (rect_px.right, rect_px.bottom), self.bits, |_| {});
         self.aim_glide();
         self.fx_wake();
         self.painted = Some((self.px_w, self.px_h, self.line_up()));
@@ -109,13 +109,14 @@ impl App {
         }
 
         self.render_shadow(glass::grows(self.hwnd, &behind));
-        // Hand the finished bitmap to Windows.
-        let size = SIZE { cx: self.px_w, cy: self.px_h };
-        glass::layer(self.hwnd, &behind, 1.0, glass::Layer { to: None, pixels: Some((self.mem_dc, size)), alpha: 255 }, (self.px_w, self.px_h))
+        // Hand what's new to Windows.
+        let new = parts.iter().chain(&self.spoiled).fold(RECT::default(), |all, part| canvas::around(&all, part));
+        let pixels = (new != RECT::default()).then_some((self.mem_dc, SIZE { cx: self.px_w, cy: self.px_h }, new));
+        glass::layer(self.hwnd, &behind, 1.0, glass::Layer { to: None, pixels, alpha: 255 }, (self.px_w, self.px_h))
     }
 
     /// The notch's shape without anything in it.
-    unsafe fn draw_back(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, notch: &ID2D1PathGeometry) {
+    unsafe fn draw_back(&self, t: &Canvas, brush: &ID2D1Brush, notch: &ID2D1PathGeometry) {
         let (canvas_w, canvas_h) = (self.px_w as f32, self.px_h as f32);
         let (along, depth, gap) = self.shape_now();
         let mid = self.middle();
@@ -127,11 +128,15 @@ impl App {
             t.FillRectangle(&rect(mid - along / 2.0, from, mid + along / 2.0, gap + depth / 2.0), brush);
         }
         t.SetTransform(&self.shape_at());
-        self.fill_shape(t, brush, &notch.clone().into(), &rect(mid - along / 2.0, 0.0, mid + along / 2.0, depth));
+        // Between its corners, and where it flares out into the edge.
+        let (top, bottom) = if self.pill() { (0.0, depth) } else { ((self.shoulder() * self.dpi_scale).min(depth / 2.0), depth) };
+        let round = shadow::corner(self.corner_radius(), (along / 2.0).min(depth - top)).reach + 1.0;
+        let inside = rect(mid - along / 2.0 + 1.0, if self.pill() { round } else { top + 1.0 }, mid + along / 2.0 - 1.0, bottom - round);
+        self.fill_shape(t, brush, &notch.clone().into(), &rect(mid - along / 2.0, 0.0, mid + along / 2.0, depth), &inside);
     }
 
     /// What's drawn from here to PopLayer is cut to it.
-    unsafe fn push_shape(&self, t: &ID2D1RenderTarget, notch: &ID2D1PathGeometry) {
+    unsafe fn push_shape(&self, t: &Canvas, notch: &ID2D1PathGeometry) {
         let layer = D2D1_LAYER_PARAMETERS {
             contentBounds: self.shape_bounds(),
             geometricMask: std::mem::ManuallyDrop::new(Some(notch.clone().into())),
@@ -196,45 +201,12 @@ impl App {
     }
 
     unsafe fn render_wave(&mut self) -> Result<()> {
-        if self.under.is_some() {
-            // Only the bars are worked out, without Direct2D.
-            let part = self.wave_part();
-            return if self.put_bars() { self.hand_over(&part) } else { Ok(()) };
+        if self.under.is_none() {
+            return self.render();
         }
+        // Only the bars are worked out, without Direct2D.
         let part = self.wave_part();
-        rest::drew();
-        // On the same surface and by the same numbers as all of it: moved to a surface of its own, some
-        // colours would come out one step off.
-        frame::bind(&self.target, self.mem_dc, &RECT { left: 0, top: 0, right: self.px_w, bottom: self.drawn.2 })?;
-        let notch = self.notch_geometry()?;
-        let t: ID2D1RenderTarget = self.target.clone().into();
-        let brush: ID2D1Brush = self.brush.clone().into();
-        t.BeginDraw();
-        t.SetTransform(&Matrix3x2::identity());
-        t.PushAxisAlignedClip(&rect(part.left as f32, part.top as f32, part.right as f32, part.bottom as f32), D2D1_ANTIALIAS_MODE_ALIASED);
-        t.Clear(Some(&D2D1_COLOR_F::default()));
-        let on_dock = self.on_dock(); // the shape there is the dock's
-        if on_dock {
-            self.ink(0x000000, 1.0 / 255.0);
-            t.FillRectangle(&rect(part.left as f32, part.top as f32, part.right as f32, part.bottom as f32), &brush);
-        } else {
-            self.draw_back(&t, &brush, &notch);
-            self.push_shape(&t, &notch);
-        }
-        t.SetTransform(&self.view);
-        self.draw_closed_wave(&t, &brush, 1.0);
-        if !on_dock {
-            t.PopLayer();
-        }
-        t.SetTransform(&Matrix3x2::identity());
-        t.PopAxisAlignedClip();
-        if let Err(error) = t.EndDraw(None, None) {
-            frame::unbind();
-            self.painted = None; // all of it next time, which also makes a new surface if need be
-            return Err(error);
-        }
-        self.fx_wake();
-        self.hand_over(&part)
+        if self.put_bars() { self.hand_over(&part) } else { Ok(()) }
     }
 
     /// Give Windows this part of the canvas.
@@ -340,6 +312,7 @@ impl App {
         let pt = |x: f32, y: f32| Vector2 { X: x, Y: y };
         let curve = |p1, p2, p3| D2D1_BEZIER_SEGMENT { point1: p1, point2: p2, point3: p3 };
 
+        canvas::path(Key::new(43).f(&[left, right, h, shoulder, r, kr]), || {
         let geometry = self.factory.CreatePathGeometry()?;
         let sink = geometry.Open()?;
         sink.BeginFigure(pt(left - shoulder, 0.0), D2D1_FIGURE_BEGIN_FILLED);
@@ -365,5 +338,6 @@ impl App {
         sink.EndFigure(D2D1_FIGURE_END_CLOSED); // closes along the top edge
         sink.Close()?;
         Ok(geometry)
+        })
     }
 }

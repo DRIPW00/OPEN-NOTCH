@@ -26,6 +26,10 @@ pub(crate) struct Sheet {
     pub(crate) size: (i32, i32),
     /// The black shapes on it, for what's behind them (glass.rs).
     shapes: RefCell<Vec<glass::Shape>>,
+    /// The part of its pixels that Windows hasn't got yet.
+    new: std::cell::Cell<RECT>,
+    /// How the shadows on it were cast: anything else, and all of it is drawn again.
+    cast: std::cell::Cell<Option<(u32, bool)>>,
 }
 
 impl Drop for Sheet {
@@ -33,7 +37,7 @@ impl Drop for Sheet {
         // SAFETY: our own window and bitmap, not used again.
         unsafe {
             glass::forget(self.hwnd);
-            frame::unbind();
+            canvas::forget(self.hwnd);
             let _ = DestroyWindow(self.hwnd);
             let _ = DeleteDC(self.dc.get());
             let _ = DeleteObject(self.bitmap.get().into());
@@ -48,7 +52,7 @@ impl Sheet {
         let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), hInstance: instance, lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() };
         RegisterClassW(&wc); // again: fails harmlessly
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | style, class, w!("OpenNotch"), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None)?;
-        Ok(Sheet { hwnd, dc: CreateCompatibleDC(None).into(), bitmap: Default::default(), bits: std::ptr::null_mut::<u32>().into(), size: (0, 0), shapes: RefCell::default() })
+        Ok(Sheet { hwnd, dc: CreateCompatibleDC(None).into(), bitmap: Default::default(), bits: std::ptr::null_mut::<u32>().into(), size: (0, 0), shapes: RefCell::default(), new: Default::default(), cast: Default::default() })
     }
 
     /// Make room for this many pixels.
@@ -66,8 +70,18 @@ impl Sheet {
         if !bitmap.is_invalid() {
             let _ = DeleteDC(self.dc.replace(CreateCompatibleDC(None))); // first: it holds the bitmap
             let _ = DeleteObject(bitmap.into());
-            frame::unbind();
+            canvas::forget(self.hwnd);
         }
+    }
+
+    /// All its pixels are others now, by another way than `paint`.
+    fn all_new(&self) {
+        canvas::forget(self.hwnd);
+        self.new.set(self.all());
+    }
+
+    fn all(&self) -> RECT {
+        RECT { left: 0, top: 0, right: self.size.0, bottom: self.size.1 }
     }
 
     unsafe fn make(&self, size: (i32, i32)) -> Result<()> {
@@ -80,7 +94,8 @@ impl Sheet {
         SelectObject(self.dc.get(), bitmap.into());
         self.bits.set(bits.cast());
         let old = self.bitmap.replace(bitmap);
-        frame::unbind();
+        canvas::forget(self.hwnd);
+        self.new.set(RECT { left: 0, top: 0, right: size.0, bottom: size.1 });
         if !old.is_invalid() {
             let _ = DeleteObject(old.into());
         }
@@ -94,6 +109,7 @@ impl Sheet {
             // SAFETY: the bitmap that's there, this large.
             let pixels = std::slice::from_raw_parts_mut(self.bits.get(), self.size.0 as usize * self.size.1 as usize);
             pixels.iter_mut().enumerate().for_each(|(i, p)| *p = each(i));
+            self.all_new();
         }
     }
 
@@ -121,59 +137,64 @@ impl Sheet {
             let px = std::slice::from_raw_parts_mut(self.bits.get(), w * h);
             px[..w * h - gone].copy_from_slice(&kept.px[gone..]);
             px[w * h - gone..].fill(0);
+            self.all_new();
         }
         self.shapes.replace(kept.shapes.iter().map(|s| s.higher(up as f32)).collect());
         self.show(None, 1.0)
     }
 
-    /// Draw on it, from empty.
-    pub(crate) unsafe fn paint(&self, target: &ID2D1DCRenderTarget, draw: impl FnOnce(&ID2D1RenderTarget)) -> Result<()> {
-        self.paint_part(target, &RECT { left: 0, top: 0, right: self.size.0, bottom: self.size.1 }, draw)
-    }
-
-    /// ...only this part of it; what's drawn outside it is left out.
-    pub(crate) unsafe fn paint_part(&self, target: &ID2D1DCRenderTarget, part: &RECT, draw: impl FnOnce(&ID2D1RenderTarget)) -> Result<()> {
+    /// What's on it from now on, from empty. Only where that's another than it was is it drawn (canvas.rs).
+    pub(crate) unsafe fn paint(&self, target: &ID2D1DeviceContext, draw: impl FnOnce(&Canvas)) -> Result<()> {
         rest::drew();
         if self.bitmap.get().is_invalid() {
             self.make(self.size)?;
         }
-        frame::bind(target, self.dc.get(), part)?;
-        let t: ID2D1RenderTarget = target.clone().into();
-        t.BeginDraw();
-        t.SetTransform(&Matrix3x2 { M31: -part.left as f32, M32: -part.top as f32, ..Matrix3x2::identity() });
-        t.Clear(Some(&D2D1_COLOR_F::default()));
+        let page = Canvas::noting(target, self.size);
         glass::take();
-        draw(&t);
-        self.shapes.replace(glass::take());
-        t.EndDraw(None, None).inspect_err(|_| frame::unbind())?;
-        if shadow::on() && part.right - part.left == self.size.0 && part.bottom - part.top == self.size.1 {
-            let _ = GdiFlush();
+        draw(&page);
+        let (frame, shapes) = (page.done(), glass::take());
+        // A shadow reaches further than what casts it.
+        let casts = |all: &[glass::Shape]| all.iter().filter(|s| s.casts).map(|s| (s.cut.outline, s.cut.up)).collect::<Vec<_>>();
+        let (dpi, how) = (GetDpiForWindow(self.hwnd), shadow::on().then(glass::on));
+        let how = how.map(|glass| (dpi, glass));
+        if self.cast.replace(how) != how || how.is_some() && casts(&shapes) != casts(&self.shapes.borrow()) {
+            canvas::forget(self.hwnd);
+        }
+        self.shapes.replace(shapes);
+        let parts = frame.changes(self.hwnd, None);
+        frame.draw(self.hwnd, target, (self.pixels(), self.size.0), &parts)?;
+        if let (Some((dpi, glass)), false) = (how, parts.is_empty()) {
             // SAFETY: the bitmap that was just drawn on, this large.
-            let pixels = std::slice::from_raw_parts_mut(self.bits.get(), self.size.0 as usize * self.size.1 as usize);
-            let soft = shadow::soft(GetDpiForWindow(self.hwnd) as f32 / 96.0, 1.0);
-            for shape in self.shapes.borrow().iter().filter(|s| s.casts) {
-                shadow::cast(pixels, self.size.0 as usize, &shape.cut.outline, shape.cut.up, &soft, glass::on());
+            let pixels = std::slice::from_raw_parts_mut(self.pixels(), self.size.0 as usize * self.size.1 as usize);
+            self.shade(pixels, dpi, glass, &parts);
+        }
+        self.new.set(parts.iter().fold(self.new.get(), |all, part| canvas::around(&all, part)));
+        #[cfg(test)]
+        canvas::tests::check(self, target, &parts, how);
+        Ok(())
+    }
+
+    pub(crate) fn pixels(&self) -> *mut u32 {
+        self.bits.get()
+    }
+
+    /// The shadows of what's on it, on those parts of its pixels.
+    pub(crate) fn shade(&self, pixels: &mut [u32], dpi: u32, glass: bool, parts: &[RECT]) {
+        let soft = shadow::soft(dpi as f32 / 96.0, 1.0);
+        for shape in self.shapes.borrow().iter().filter(|s| s.casts) {
+            for part in parts {
+                shadow::cast(pixels, self.size.0 as usize, &shape.cut.outline, shape.cut.up, &soft, glass, part);
             }
         }
-        Ok(())
     }
 
     /// Put its pixels on the screen, moved to `at`, as solid as `alpha`.
     pub(crate) unsafe fn show(&self, at: Option<(i32, i32)>, alpha: f32) -> Result<()> {
-        // While it rests it can still be moved or fade: it keeps the pixels it has.
-        let pixels = (!self.bitmap.get().is_invalid()).then_some((self.dc.get(), SIZE { cx: self.size.0, cy: self.size.1 }));
+        // While it rests it can still be moved or fade: it keeps the pixels it has. So it does if none are new.
+        let new = self.new.replace(RECT::default());
+        let pixels = (!self.bitmap.get().is_invalid() && new != RECT::default()).then_some((self.dc.get(), SIZE { cx: self.size.0, cy: self.size.1 }, new));
         let layer = glass::Layer { to: at.map(|(x, y)| POINT { x, y }), pixels, alpha: (alpha.clamp(0.0, 1.0) * 255.0) as u8 };
         glass::layer(self.hwnd, &self.shapes.borrow(), alpha, layer, self.size)
-    }
-}
-
-impl Sheet {
-    /// Only this part of it is new. For a window that stays where it is and has no glass behind it.
-    pub(crate) unsafe fn show_part(&self, part: &RECT) -> Result<()> {
-        let size = SIZE { cx: self.size.0, cy: self.size.1 };
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-        let how = UPDATELAYEREDWINDOWINFO { cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32, psize: &size, hdcSrc: self.dc.get(), pptSrc: &POINT::default(), pblend: &blend, dwFlags: ULW_ALPHA, prcDirty: part, ..Default::default() };
-        UpdateLayeredWindowIndirect(self.hwnd, &how).ok()
     }
 }
 
@@ -460,6 +481,8 @@ pub(crate) unsafe fn island(factory: &ID2D1Factory, s: f32, (x0, x1): (f32, f32)
     let corner = shadow::corner((corner * s).min(depth / 2.0), ((x1 - x0) / 2.0).min(depth - out));
     let (r, kr) = (corner.reach, corner.lean);
     let p = |x: f32, y: f32| Vector2 { X: x, Y: up.map_or(y, |h| h - y) };
+    let key = Key::new(40).f(&[x0, x1, depth, out, r, kr, up.unwrap_or(-1.0), ends.0 as u8 as f32, ends.1 as u8 as f32]);
+    canvas::path(key, || {
     let path = factory.CreatePathGeometry()?;
     let sink = path.Open()?;
     let k = BEZIER_CIRCLE;
@@ -485,6 +508,7 @@ pub(crate) unsafe fn island(factory: &ID2D1Factory, s: f32, (x0, x1): (f32, f32)
     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
     sink.Close()?;
     Ok(path)
+    })
 }
 
 /// A box round at all four corners; all in px.
@@ -504,6 +528,16 @@ pub(crate) struct Body {
 }
 
 impl Body {
+    /// What it covers whatever its corners are like.
+    fn inside(&self) -> D2D_RECT_F {
+        let r = &self.r;
+        let most = ((r.right - r.left).min(r.bottom - r.top) / 2.0).max(0.0);
+        let far = |v: f32| shadow::corner(v.abs().min(most), most).reach.max(v.abs()) + 1.0;
+        let (top, bottom) = (r.top + far(self.top), r.bottom - far(self.bottom));
+        let (top, bottom) = self.up.map_or((top, bottom), |h| (h - bottom, h - top));
+        rect(r.left + 1.0, top, r.right - 1.0, bottom)
+    }
+
     unsafe fn path(&self, factory: &ID2D1Factory) -> Result<ID2D1PathGeometry> {
         let r = &self.r;
         let most = ((r.right - r.left).min(r.bottom - r.top) / 2.0).max(0.0);
@@ -512,6 +546,7 @@ impl Body {
         let room = if a >= 0.0 { most } else { ((r.right - r.left) / 2.0).min(r.bottom - r.top + a) };
         let (top, bottom) = (if a >= 0.0 { shadow::corner(a, room) } else { shadow::Corner { reach: a, power: 2.0, lean: BEZIER_CIRCLE } }, shadow::corner(b, room));
         let (a, b, k, kb) = (top.reach, bottom.reach, top.lean, bottom.lean);
+        canvas::path(Key::new(41).f(&[r.left, r.top, r.right, r.bottom, a, b, k, kb, self.up.unwrap_or(-1.0)]), || {
         let path = factory.CreatePathGeometry()?;
         let sink = path.Open()?;
         let p = |x: f32, y: f32| Vector2 { X: x, Y: self.up.map_or(y, |h| h - y) };
@@ -528,6 +563,7 @@ impl Body {
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         sink.Close()?;
         Ok(path)
+        })
     }
 
     fn cut(&self) -> glass::Cut {
@@ -653,13 +689,13 @@ pub(crate) unsafe fn ink(brush: &ID2D1SolidColorBrush, hex: u32, a: f32) {
 }
 
 /// A filled rounded box; `radius` in px.
-pub(crate) unsafe fn round_box(t: &ID2D1RenderTarget, brush: &ID2D1Brush, r: D2D_RECT_F, radius: f32) {
+pub(crate) unsafe fn round_box(t: &Canvas, brush: &ID2D1Brush, r: D2D_RECT_F, radius: f32) {
     let radius = radius.min((r.bottom - r.top) / 2.0);
     t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, brush);
 }
 
 /// A switch ending at `x`; `k`: how far its knob has slid.
-pub(crate) unsafe fn switch(t: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, s: f32, x: f32, cy: f32, k: f32, alpha: f32) {
+pub(crate) unsafe fn switch(t: &Canvas, brush: &ID2D1SolidColorBrush, s: f32, x: f32, cy: f32, k: f32, alpha: f32) {
     let paint: ID2D1Brush = brush.clone().into();
     let k = k.clamp(0.0, 1.0);
     let track = rect((x - 40.0) * s, (cy - 12.0) * s, x * s, (cy + 12.0) * s);
@@ -673,7 +709,7 @@ pub(crate) unsafe fn switch(t: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush,
 
 impl App {
     /// Fill a strip with its colours.
-    pub(crate) unsafe fn draw_tone(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, tone: &Tone, size: (i32, i32)) {
+    pub(crate) unsafe fn draw_tone(&self, t: &Canvas, brush: &ID2D1Brush, tone: &Tone, size: (i32, i32)) {
         let solid = (tone.solid.value / 100.0).clamp(0.0, 1.0);
         if solid <= 0.0 {
             return;
@@ -689,13 +725,13 @@ impl App {
         }
         let (w, h) = (size.0.max(1) as u32, size.1.max(1) as u32);
         let px = theme::along(&colours, w as usize, h as usize);
-        if let Ok(image) = gfx::picture(t, px.as_ptr().cast(), w, h) {
-            t.DrawBitmap(&image, Some(&all), solid, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+        if let Ok(image) = gfx::picture(t.raw(), px.as_ptr().cast(), w, h) {
+            t.DrawBitmap(&image, &all, solid, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
         }
     }
 
     /// Draw on a sheet, from empty.
-    pub(crate) unsafe fn on_sheet(&self, sheet: &Sheet, draw: impl FnOnce(&ID2D1RenderTarget, &ID2D1Brush)) -> Result<()> {
+    pub(crate) unsafe fn on_sheet(&self, sheet: &Sheet, draw: impl FnOnce(&Canvas, &ID2D1Brush)) -> Result<()> {
         sheet.paint(&self.target, |t| draw(t, &self.brush.clone().into()))
     }
 
@@ -704,11 +740,11 @@ impl App {
     }
 
     /// A filled rounded box; `radius` in design px.
-    pub(crate) unsafe fn round_box(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, r: D2D_RECT_F, radius: f32) {
+    pub(crate) unsafe fn round_box(&self, t: &Canvas, brush: &ID2D1Brush, r: D2D_RECT_F, radius: f32) {
         round_box(t, brush, r, radius * self.dpi_scale);
     }
 
-    pub(crate) unsafe fn draw_lit(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, glide: &Glide, radius: f32) {
+    pub(crate) unsafe fn draw_lit(&self, t: &Canvas, brush: &ID2D1Brush, glide: &Glide, radius: f32) {
         let on = glide.strength();
         if on > 0.01 {
             let [l, top, r, b] = [0, 1, 2, 3].map(|i| glide.at[i].value);
@@ -720,18 +756,18 @@ impl App {
     }
 
     /// A free-standing panel, in the notch's black.
-    pub(crate) unsafe fn draw_panel(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, r: D2D_RECT_F, radius: f32) {
+    pub(crate) unsafe fn draw_panel(&self, t: &Canvas, brush: &ID2D1Brush, r: D2D_RECT_F, radius: f32) {
         self.draw_body(t, brush, &Body { r, top: radius * self.dpi_scale, bottom: radius * self.dpi_scale, up: None }, || {});
     }
 
     /// The same in any shape, with what's `inside` cut to it.
-    pub(crate) unsafe fn draw_body(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, body: &Body, inside: impl FnOnce()) {
+    pub(crate) unsafe fn draw_body(&self, t: &Canvas, brush: &ID2D1Brush, body: &Body, inside: impl FnOnce()) {
         let r = body.r;
         if r.right - r.left < 1.0 || r.bottom - r.top < 1.0 {
             return;
         }
         let Ok(path) = body.path(&self.factory) else { return };
-        self.fill_shape(t, brush, &path.clone().into(), &r);
+        self.fill_shape(t, brush, &path.clone().into(), &r, &body.inside());
         glass::drawn(t, body.cut(), [r.left, r.top, r.right, r.bottom, body.top, body.bottom, body.up.unwrap_or(0.0)], true);
         let place = |y: f32| body.up.map_or(y, |h| h - y);
         let (near, far) = (place(r.top), place(r.bottom));
@@ -753,7 +789,7 @@ impl App {
     /// Draw something on its way in or out: `a` visible, and `dy` design px lower than its place. All of it is `within` that
     /// box (a little more is allowed for): Direct2D fades as much as it's told, and a whole window for each row took
     /// longer than what's in it.
-    pub(crate) unsafe fn arriving(&self, t: &ID2D1RenderTarget, (a, dy): (f32, f32), within: D2D_RECT_F, draw: impl FnOnce()) {
+    pub(crate) unsafe fn arriving(&self, t: &Canvas, (a, dy): (f32, f32), within: D2D_RECT_F, draw: impl FnOnce()) {
         if a <= 0.004 {
             return;
         }
@@ -777,7 +813,7 @@ impl App {
     }
 
     /// Draw something turned by `degrees` and `k` times its size around (x, y).
-    pub(crate) unsafe fn turned(&self, t: &ID2D1RenderTarget, (x, y): (f32, f32), degrees: f32, k: f32, draw: impl FnOnce()) {
+    pub(crate) unsafe fn turned(&self, t: &Canvas, (x, y): (f32, f32), degrees: f32, k: f32, draw: impl FnOnce()) {
         let mut was = Matrix3x2::identity();
         t.GetTransform(&mut was);
         let mid = Vector2 { X: x, Y: y };
@@ -798,7 +834,7 @@ impl App {
     }
 
     /// The notch's shape (`island`), or a pill, black.
-    pub(crate) unsafe fn draw_island(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, x: (f32, f32), depth: f32, ends: (bool, bool), up: Option<f32>) {
+    pub(crate) unsafe fn draw_island(&self, t: &Canvas, brush: &ID2D1Brush, x: (f32, f32), depth: f32, ends: (bool, bool), up: Option<f32>) {
         let whole = self.pill();
         let (top, bottom) = up.map_or((0.0, depth), |h| (h - depth, h));
         let r = if whole { self.pill_box(x, depth, ends, up) } else { rect(x.0, top, x.1, bottom) };
@@ -809,7 +845,9 @@ impl App {
         }
         let path = if whole { pill(&self.factory, r, r.bottom) } else { island(&self.factory, self.dpi_scale, x, depth, MIN_CORNER, ends, up) };
         if let Ok(path) = path {
-            self.fill_shape(t, brush, &path.clone().into(), &r);
+            // Between its corners, whichever way up: as high as a corner of its own or one that flares out.
+            let round = if whole { (r.bottom - r.top) / 2.0 } else { shadow::corner((MIN_CORNER * self.dpi_scale).min(depth / 2.0), depth).reach.max(SHOULDER * self.dpi_scale) } + 1.0;
+            self.fill_shape(t, brush, &path.clone().into(), &r, &rect(r.left + 1.0, r.top + round, r.right - 1.0, r.bottom - round));
             let outline = if whole {
                 let (tall, flat) = up.map_or((r.top, r.bottom), |h| (h - r.bottom, h - r.top));
                 shadow::Outline { cx: (r.left + r.right) / 2.0, w: r.right - r.left, h: flat, r: (flat - tall) / 2.0, shoulder: 0.0, top: Some(tall) }
@@ -826,20 +864,8 @@ impl App {
 
     /// An icon as Direct2D draws it, `size` px large: made and handed over once, and kept while
     /// it's in use.
-    pub(crate) unsafe fn image(&self, t: &ID2D1RenderTarget, pic: &pics::Pic, size: u32) -> Option<ID2D1Bitmap> {
-        self.kept(pic.id, size, || gfx::bitmap(t, &pic.at_size(size), size).ok())
-    }
-
-    /// The grain over glass (pane.rs), to be laid on it again and again. No icon has its number.
-    pub(crate) unsafe fn grain(&self, t: &ID2D1RenderTarget) -> Option<ID2D1BitmapBrush> {
-        let much = (pane::GRAIN * self.prefs.tuning.grain).div_ceil(50).max(1); // never none: the pointer finds it by that
-        let image = self.kept(0, pane::TILE as u32 | much << 16, || {
-            let mut next = pane::grain_of(much);
-            let px: Vec<u8> = (0..pane::TILE * pane::TILE).flat_map(|_| next().to_le_bytes()).collect();
-            gfx::bitmap(t, &px, pane::TILE as u32).ok()
-        })?;
-        let how = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_WRAP, extendModeY: D2D1_EXTEND_MODE_WRAP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
-        t.CreateBitmapBrush(&image, Some(&how), None).ok()
+    pub(crate) unsafe fn image(&self, t: &Canvas, pic: &pics::Pic, size: u32) -> Option<ID2D1Bitmap> {
+        self.kept(pic.id, size, || gfx::bitmap(t.raw(), &pic.at_size(size), size).ok())
     }
 
     /// What `make` drew, kept while it's in use. It may not ask for another one.
@@ -861,7 +887,7 @@ impl App {
 
     /// An icon from Windows, or its app's first letter while there's none. A whole number of
     /// pixels large, as it is at rest, it's put on whole pixels too: nothing blurs it then.
-    pub(crate) unsafe fn draw_pic(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, pic: Option<&pics::Pic>, name: &str, r: D2D_RECT_F, alpha: f32) {
+    pub(crate) unsafe fn draw_pic(&self, t: &Canvas, brush: &ID2D1Brush, pic: Option<&pics::Pic>, name: &str, r: D2D_RECT_F, alpha: f32) {
         /// While it grows or shrinks, sizes in between share a picture this much apart, px.
         const STEP: f32 = 8.0;
         let size = r.right - r.left;

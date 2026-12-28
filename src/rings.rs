@@ -384,7 +384,7 @@ impl App {
 
     /// What's on a tile, as a picture: drawn once, and gone with all that's drawn with (rest.rs). `ground`: with the tile
     /// itself. Making one takes a millisecond or two, so it's one a frame; none means not yet.
-    unsafe fn ring_face(&self, t: &ID2D1RenderTarget, c: &Copied, open: bool, ground: bool, (w, h): (f32, f32)) -> Option<ID2D1Bitmap> {
+    unsafe fn ring_face(&self, t: &Canvas, c: &Copied, open: bool, ground: bool, (w, h): (f32, f32)) -> Option<ID2D1Bitmap> {
         let (s, fonts) = (self.dpi_scale, &self.gfx.fonts);
         let id = kept(("clip", c.code, open, ground, w as u32, h as u32));
         if !self.pics.borrow().contains_key(&(id, 0)) && self.rings.made.replace(true) {
@@ -392,7 +392,7 @@ impl App {
             return None;
         }
         self.kept(id, 0, || {
-            let on = t.CreateCompatibleRenderTarget(Some(&D2D_SIZE_F { width: w, height: h }), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE).ok()?;
+            let on = t.raw().CreateCompatibleRenderTarget(Some(&D2D_SIZE_F { width: w, height: h }), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE).ok()?;
             on.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let ink = on.CreateSolidColorBrush(&plain(0xFFFFFF), None).ok()?;
             on.BeginDraw();
@@ -461,7 +461,7 @@ impl App {
         })
     }
 
-    pub(crate) unsafe fn draw_rings(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_rings(&self, t: &Canvas, brush: &ID2D1Brush, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         self.rings.made.set(false);
         let (s, w_box, tall) = (self.dpi_scale, self.w_box(), self.tall());
@@ -526,7 +526,9 @@ impl App {
             self.gfx.text(t, &facts, &fonts.time, rect(at(left), y(mid - 14.0), at(w_box - 64.0 - 74.0), y(mid + 14.0)), brush);
         }
 
-        let Ok(dc) = t.cast::<ID2D1DeviceContext>() else { return hits };
+        if t.raw().cast::<ID2D1DeviceContext>().is_err() {
+            return hits; // not on this Windows
+        }
         let left = if tall { 0.0 } else { NAME_W };
         let (middle, r) = ((left + w_box) / 2.0, (w_box - left) * 0.54);
         let full = self.fx_to(kept("ring full"), self.ring_h() / 100.0, self.ring_h() / 100.0, MOVE) * 100.0;
@@ -579,10 +581,10 @@ impl App {
                     let from = rect(0.0, 0.0, part.0, part.1);
                     let a = a * tile.alpha * alpha;
                     if flat {
-                        dc.DrawBitmap(shown, Some(&rect(to.left + cx, to.top + cy, to.right + cx, to.bottom + cy)), a, D2D1_INTERPOLATION_MODE_LINEAR, Some(&from), None);
+                        t.tilted(shown, &rect(to.left + cx, to.top + cy, to.right + cx, to.bottom + cy), a, D2D1_INTERPOLATION_MODE_LINEAR, &from, None);
                     } else {
                         // Smooth where it's narrow. (The anisotropic one looks no better and takes 0.3 ms each.)
-                        dc.DrawBitmap(shown, Some(&to), a, D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, Some(&from), Some(&eye.0));
+                        t.tilted(shown, &to, a, D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, &from, Some(&eye.0));
                     }
                 };
                 let words = between(WORDS, 1.0, tile.near);

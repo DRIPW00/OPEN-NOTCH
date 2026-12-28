@@ -483,7 +483,7 @@ impl App {
         head::GAP + TILE_H + if self.usage.open && self.prefs.screen_time { rows * ROW_H + 10.0 } else { 0.0 }
     }
 
-    pub(crate) unsafe fn draw_usage(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, top: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_usage(&self, t: &Canvas, brush: &ID2D1Brush, top: f32, alpha: f32) -> Vec<(D2D_RECT_F, Action)> {
         let mut hits = Vec::new();
         let s = self.dpi_scale;
         let w_box = self.w_box();

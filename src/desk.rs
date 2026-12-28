@@ -150,7 +150,7 @@ fn swing(t: f32) -> f32 {
 }
 
 /// What follows is drawn this much lower, px. Returns the transform to put back.
-pub(crate) unsafe fn shifted(t: &ID2D1RenderTarget, dy: f32) -> Matrix3x2 {
+pub(crate) unsafe fn shifted(t: &Canvas, dy: f32) -> Matrix3x2 {
     let mut was = Matrix3x2::identity();
     t.GetTransform(&mut was);
     t.SetTransform(&(Matrix3x2::translation(0.0, dy) * was));
@@ -460,7 +460,7 @@ impl App {
     }
 
     /// Something new behind an icon; `k`: how far it has popped up.
-    pub(crate) unsafe fn draw_dot(&self, t: &ID2D1RenderTarget, brush: &ID2D1Brush, (x, y): (f32, f32), k: f32) {
+    pub(crate) unsafe fn draw_dot(&self, t: &Canvas, brush: &ID2D1Brush, (x, y): (f32, f32), k: f32) {
         if k > 0.02 {
             let r = 3.2 * k * self.dpi_scale;
             self.brush.SetColor(&self.accent_now());

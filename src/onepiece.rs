@@ -167,7 +167,7 @@ impl App {
     }
 
     /// What's in the notch's end of the dock. What can be clicked in it.
-    pub(crate) unsafe fn draw_end(&mut self, t: &ID2D1RenderTarget, brush: &ID2D1Brush) -> Vec<(D2D_RECT_F, Action)> {
+    pub(crate) unsafe fn draw_end(&mut self, t: &Canvas, brush: &ID2D1Brush) -> Vec<(D2D_RECT_F, Action)> {
         let raised = self.raised();
         let was = (self.layout, self.view);
         (self.layout, self.view) = ((self.end_w(), CLOSED.1), self.end_view());

@@ -337,7 +337,7 @@ enum Spot {
 struct View {
     job: Job,
     sheet: Sheet,
-    target: ID2D1DCRenderTarget,
+    target: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
     factory: ID2D1Factory,
     gfx: Gfx,
