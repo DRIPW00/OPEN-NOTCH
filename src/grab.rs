@@ -3,6 +3,8 @@
 //! work on a still of the screen, in a window over all of it.
 
 use super::*;
+use ground::Still;
+use std::rc::Rc;
 use sheet::Sheet;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
@@ -37,8 +39,7 @@ pub(crate) struct Grab {
     sheet: Sheet,
     at: (i32, i32),
     /// The screen as it was: blue, green, red, solid.
-    still: Vec<u32>,
-    picture: Option<ID2D1Bitmap>,
+    still: Rc<Still>,
     pointer: (i32, i32),
     /// Where the box began.
     from: Option<(i32, i32)>,
@@ -139,7 +140,7 @@ impl App {
         let hwnd = sheet.hwnd;
         let mut lit = Spring::new(0.0);
         lit.set_target(100.0, spring::APPEAR);
-        self.grab = Some(Grab { what: self.grab_what, sheet, at, still, picture: None, pointer: (p.x - at.0, p.y - at.1), from: None, lit, stale: true, front });
+        self.grab = Some(Grab { what: self.grab_what, sheet, at, still: Rc::new(Still { px: still, wide: size.0 }), pointer: (p.x - at.0, p.y - at.1), from: None, lit, stale: true, front });
         window::hold_top(true); // the notch and the bar stay under it
         self.draw_grab();
         let _ = ShowWindow(hwnd, SW_SHOWNA);
@@ -186,13 +187,8 @@ impl App {
     }
 
     unsafe fn draw_grab(&mut self) {
-        let Some(mut grab) = self.grab.take() else { return };
-        if grab.picture.is_none() {
-            grab.picture = gfx::picture(&self.target, grab.still.as_ptr().cast(), grab.sheet.size.0 as u32, grab.sheet.size.1 as u32).ok();
-        }
-        if self.paint_grab(&grab).and_then(|_| grab.sheet.show(Some(grab.at), 1.0)).is_err() {
-            grab.picture = None; // what draws may be a new one
-        }
+        let Some(grab) = self.grab.take() else { return };
+        let _ = self.paint_grab(&grab).and_then(|_| grab.sheet.show(Some(grab.at), 1.0));
         self.grab = Some(grab);
     }
 
@@ -204,16 +200,13 @@ impl App {
         let brush: ID2D1Brush = self.brush.clone().into();
         let brush = &brush;
         grab.sheet.paint(&self.target, |t| {
-            let Some(picture) = &grab.picture else { return };
-            let all = rect(0.0, 0.0, w, h);
-            t.DrawBitmap(picture, &all, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+            let dark = if grab.what == What::Text { DIM * lit } else { 0.0 };
+            t.still(&grab.still, &RECT { left: 0, top: 0, right: grab.sheet.size.0, bottom: grab.sheet.size.1 }, 255 - (dark * 255.0).round() as u8);
             if grab.what == What::Text {
-                self.ink(0x000000, DIM * lit);
-                t.FillRectangle(&all, brush);
                 if let Some(from) = grab.from {
                     let (x, y, bw, bh) = between(from, grab.pointer, grab.sheet.size);
                     let r = rect(x as f32, y as f32, (x + bw) as f32, (y + bh) as f32);
-                    t.DrawBitmap(picture, &r, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&r));
+                    t.still(&grab.still, &RECT { left: x, top: y, right: x + bw, bottom: y + bh }, 255);
                     self.ink(0xFFFFFF, 0.95);
                     let (by, round) = (1.5 * s, 4.0 * s);
                     t.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(r.left - by, r.top - by, r.right + by, r.bottom + by), radiusX: round, radiusY: round }, brush, by, None);
@@ -229,13 +222,13 @@ impl App {
             self.ink(0xFFFFFF, lit);
             self.gfx.text(t, words, &fonts.pill, rect(r.left + 18.0 * s, r.top, r.right, r.bottom), brush);
             if grab.what == What::Colour {
-                self.paint_glass(t, brush, grab, picture, lit);
+                self.paint_glass(t, brush, grab, lit);
             }
         })
     }
 
     /// The magnifier beside the pointer, and what colour that is.
-    unsafe fn paint_glass(&self, t: &Canvas, brush: &ID2D1Brush, grab: &Grab, picture: &ID2D1Bitmap, lit: f32) {
+    unsafe fn paint_glass(&self, t: &Canvas, brush: &ID2D1Brush, grab: &Grab, lit: f32) {
         let s = self.dpi_scale;
         let (px, py) = (grab.pointer.0 as f32, grab.pointer.1 as f32);
         let (cell, label, edge) = ((CELL * s).round(), LABEL * s, 5.0 * s);
@@ -244,10 +237,15 @@ impl App {
         self.ink(0x000000, 0.92 * lit);
         self.round_box(t, brush, rect(r.left - edge, r.top - edge, r.right + edge, r.bottom + label), 20.0);
         let half = (CELLS / 2) as f32;
-        let place = Matrix3x2 { M11: cell, M12: 0.0, M21: 0.0, M22: cell, M31: x - (px - half) * cell, M32: y - (py - half) * cell };
+        // What's around the pointer, as far as there is any.
+        let (reach, size) = (CELLS as i32, grab.sheet.size);
+        let side = |at: i32, most: i32| ((at - reach).clamp(0, most - 1), (at + reach).clamp(1, most));
+        let ((l, r_), (top, b)) = (side(grab.pointer.0, size.0), side(grab.pointer.1, size.1));
+        let near = cut(&grab.still.px, size.0, (l, top, r_ - l, b - top));
+        let place = Matrix3x2 { M11: cell, M12: 0.0, M21: 0.0, M22: cell, M31: x - (px - l as f32 - half) * cell, M32: y - (py - top as f32 - half) * cell };
         let how = D2D1_BITMAP_BRUSH_PROPERTIES { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
         let about = D2D1_BRUSH_PROPERTIES { opacity: lit, transform: place };
-        if let Ok(large) = t.raw().CreateBitmapBrush(picture, Some(&how), Some(&about)) {
+        if let Ok(large) = gfx::picture(t.raw(), near.as_ptr().cast(), (r_ - l) as u32, (b - top) as u32).and_then(|near| t.raw().CreateBitmapBrush(&near, Some(&how), Some(&about))) {
             t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 15.0 * s, radiusY: 15.0 * s }, &large);
         }
         let (cx, cy) = (x + half * cell, y + half * cell);
@@ -302,7 +300,7 @@ impl App {
             grab.stale = true;
             return self.start_animation(); // not a box yet: try again
         }
-        let (px, tell) = (cut(&grab.still, grab.sheet.size.0, part), self.hwnd.0 as isize);
+        let (px, tell) = (cut(&grab.still.px, grab.sheet.size.0, part), self.hwnd.0 as isize);
         self.close_grab();
         let _ = std::thread::Builder::new().name("read".into()).spawn(move || unsafe {
             use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
@@ -331,7 +329,7 @@ impl Grab {
     /// The colour under the pointer, 0xRRGGBB.
     fn colour(&self) -> Option<u32> {
         let (x, y) = self.pointer;
-        ((0..self.sheet.size.0).contains(&x) && (0..self.sheet.size.1).contains(&y)).then(|| self.still[(y * self.sheet.size.0 + x) as usize] & 0xFF_FFFF)
+        ((0..self.sheet.size.0).contains(&x) && (0..self.sheet.size.1).contains(&y)).then(|| self.still.px[(y * self.sheet.size.0 + x) as usize] & 0xFF_FFFF)
     }
 }
 

@@ -14,7 +14,7 @@
 //! - Pixels that somebody else changed are said so (`forget`, `App::spoiled`).
 
 use super::*;
-use ground::Ground;
+use ground::{Ground, Still};
 use std::cell::Cell;
 use std::rc::Rc;
 use windows::core::Interface;
@@ -32,6 +32,8 @@ enum Ink {
 
 enum What {
     Ground(Rc<Ground>),
+    /// That part of it, and how much of it is left, of 255.
+    Still(Rc<Still>, RECT, u8),
     Box(D2D_RECT_F, Ink),
     BoxLine(D2D_RECT_F, Ink, f32),
     Round(D2D1_ROUNDED_RECT, Ink),
@@ -305,6 +307,14 @@ impl What {
     unsafe fn draw(&self, t: &ID2D1RenderTarget, plain: Option<&ID2D1SolidColorBrush>, at: &Matrix3x2, part: Option<&RECT>) {
         match self {
             What::Ground(g) => g.draw(t, plain, at, part),
+            What::Still(still, r, much) => {
+                let r = part.map_or(*r, |p| both(p, r));
+                let mut px = vec![0u32; area(&r) as usize];
+                px.chunks_exact_mut((r.right - r.left).max(1) as usize).zip(r.top..).for_each(|(row, y)| still.row(r.left, y, *much, row));
+                if let Ok(picture) = gfx::picture(t, px.as_ptr().cast(), (r.right - r.left) as u32, (r.bottom - r.top) as u32) {
+                    t.DrawBitmap(&picture, Some(&rect(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+                }
+            }
             What::Box(r, ink) => t.FillRectangle(r, &ink.ready(plain)),
             What::BoxLine(r, ink, w) => t.DrawRectangle(r, &ink.ready(plain), *w, None),
             What::Round(r, ink) => t.FillRoundedRectangle(r, &ink.ready(plain)),
@@ -421,6 +431,13 @@ impl Canvas {
         let _ = self.ink(brush);
         let within = if self.notes.is_some() { ground.shape.GetBounds(None).unwrap_or(*r) } else { *r };
         self.put(Key::new(15).n(ground.key), &whole(&within, 0.0), What::Ground(ground));
+    }
+
+    /// That part of a still, where it is on it, with so much left of it, of 255, and the rest black. Only where nothing is turned.
+    #[inline(never)]
+    pub(crate) unsafe fn still(&self, still: &Rc<Still>, r: &RECT, much: u8) {
+        let box_ = rect(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+        self.put(Key::new(16).n(Rc::as_ptr(still) as u64).rect(&box_).n(much as u64), &box_, What::Still(still.clone(), *r, much));
     }
 
     #[inline(never)]
@@ -708,6 +725,12 @@ impl Frame {
         (inside.right - inside.left > least && inside.bottom - inside.top > least).then_some(Panel { ground, moved: (x, y), inside, from: i + 2, end })
     }
 
+    /// The stills it begins with, if the first is all of it.
+    fn stills(&self) -> &[Op] {
+        let n = self.ops.iter().take_while(|o| matches!(o.what, What::Still(..)) && o.at == Matrix3x2::identity()).count();
+        if n > 0 && matches!(&self.ops[0].what, What::Still(_, r, _) if *r == self.size) { &self.ops[..n] } else { &[] }
+    }
+
     /// `by_hand`: what's on a panel is laid over it here, and not by Direct2D.
     unsafe fn draw_to(&self, target: &ID2D1DeviceContext, to: (*mut u32, i32), parts: &[RECT], by_hand: bool) -> Result<()> {
         // As the pages left it: some set only its colour, or only how solid it is.
@@ -716,7 +739,20 @@ impl Frame {
         // in the way of the next.
         let (mut on, mut corners, mut around) = (Vec::new(), Vec::new(), Vec::new());
         let panel = self.panel().filter(|_| by_hand);
+        // Stills under everything else, the first as large as the window: they're put there as they are, and only what's on them is
+        // drawn, with what there is of them under it.
+        let stills = if by_hand { self.stills() } else { &[] };
+        let _ = GdiFlush(); // GDI may still be reading what's written to
+        // SAFETY: all parts are on the window, `to` has its pixels.
+        let line = |part: &RECT, y: i32| std::slice::from_raw_parts_mut(to.0.add((y * to.1 + part.left) as usize), (part.right - part.left) as usize);
         for part in parts {
+            if !stills.is_empty() {
+                for (still, r, much) in stills.iter().filter_map(|o| if let What::Still(s, r, much) = &o.what { Some((s, both(r, part), *much)) } else { None }) {
+                    (r.top..r.bottom).for_each(|y| still.row(r.left, y, much, line(&r, y)));
+                }
+                corners.extend(few(self.ops[stills.len()..].iter().map(|o| both(&o.within, part)), &self.size));
+                continue;
+            }
             let clear = panel.as_ref().filter(|p| self.ops[..p.from - 2].iter().chain(&self.ops[p.end + 1..]).all(|o| empty(&both(&o.within, &more(part, ROUND)))));
             let mid = clear.map_or(EMPTY, |p| both(part, &p.inside));
             let Some(p) = clear.filter(|_| !empty(&mid)) else {
@@ -732,9 +768,6 @@ impl Frame {
             let (across, down) = (RECT { left: left.right, right: right.left, ..*part }, RECT { top: top.bottom, bottom: bottom.top, ..*part });
             around.extend([both(&across, &RECT { bottom: i.top, ..*part }), both(&across, &RECT { top: i.bottom, ..*part }), both(&down, &RECT { right: i.left, ..*part }), both(&down, &RECT { left: i.right, ..*part })].iter().map(|r| both(r, part)).filter(|r| !empty(r)));
         }
-        let _ = GdiFlush(); // GDI may still be reading what's written to
-        // SAFETY: all parts are on the window, `to` has its pixels.
-        let line = |part: &RECT, y: i32| std::slice::from_raw_parts_mut(to.0.add((y * to.1 + part.left) as usize), (part.right - part.left) as usize);
         let panel = panel.filter(|_| !on.is_empty());
         let within = panel.as_ref().map_or(0..0, |p| p.from..p.end);
         let turns: [(&[RECT], &[Op]); 3] = [(&on, &self.ops[within]), (&corners, &self.ops), (&around, &self.ops)];
@@ -744,6 +777,9 @@ impl Frame {
             let (left, right) = ((p.inside.left + by).max(part.left), (p.inside.right - by).min(part.right));
             (left < right).then(|| ((left - part.left) as usize, (right - left) as usize))
         };
+        if turns.iter().all(|t| t.0.is_empty()) {
+            return Ok(());
+        }
         frame::onto(target, (self.size.right, self.size.bottom), &turns.map(|t| t.0), |i, t| self.draw_parts(t, turns[i].0, turns[i].1), || {
             let Some(p) = &panel else { return };
             p.ground.wanted(on.iter().map(area).sum());

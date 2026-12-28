@@ -291,6 +291,29 @@ fn laid(b: __m128i, a: __m128i) -> __m128i {
     }
 }
 
+/// A picture that stands still, and is as large as the window it's on: the screen as it was (grab.rs).
+pub(crate) struct Still {
+    pub(crate) px: Vec<u32>,
+    pub(crate) wide: i32,
+}
+
+impl Still {
+    /// Its pixels in row `y` from `x` on, with only so much of 255 left of them, and the rest black.
+    pub(crate) fn row(&self, x: i32, y: i32, much: u8, to: &mut [u32]) {
+        let from = &self.px[(y * self.wide + x) as usize..][..to.len()];
+        if much == 255 {
+            return to.copy_from_slice(from);
+        }
+        by_fours(to, from, |_, a| {
+            // SAFETY: as above.
+            unsafe {
+                let ((a0, a1), much) = (wide(a), _mm_set1_epi16(much as i16));
+                _mm_or_si128(_mm_packus_epi16(part_of(a0, much), part_of(a1, much)), _mm_set1_epi32(0xFF00_0000u32 as i32))
+            }
+        });
+    }
+}
+
 /// What's solid itself, at some opacity, as the renderer fills it into an outline: each number of its colour, and how much
 /// is left of what's below. Every step of it counts, or some come out one off.
 pub(crate) struct At {
