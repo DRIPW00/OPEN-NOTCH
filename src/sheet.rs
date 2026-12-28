@@ -97,6 +97,35 @@ impl Sheet {
         }
     }
 
+    /// All that's on it, to be laid on it again somewhere else (`slide`).
+    pub(crate) unsafe fn keep(&self) -> Option<Kept> {
+        if self.bitmap.get().is_invalid() {
+            return None;
+        }
+        let _ = GdiFlush();
+        // SAFETY: the bitmap that's there, this large.
+        let px = std::slice::from_raw_parts(self.bits.get(), self.size.0 as usize * self.size.1 as usize).to_vec();
+        Some(Kept { px, size: self.size, shapes: self.shapes.borrow().clone() })
+    }
+
+    /// The same as it was kept, `up` px higher: what's past its upper edge isn't there.
+    pub(crate) unsafe fn slide(&self, kept: &Kept, up: i32) -> Result<()> {
+        if self.bitmap.get().is_invalid() {
+            self.make(self.size)?;
+        }
+        let (w, h) = (self.size.0.max(0) as usize, self.size.1.max(0) as usize);
+        let gone = (up.max(0) as usize).min(h) * w;
+        let _ = GdiFlush();
+        if kept.size == self.size {
+            // SAFETY: the bitmap that's there, as large as what was kept.
+            let px = std::slice::from_raw_parts_mut(self.bits.get(), w * h);
+            px[..w * h - gone].copy_from_slice(&kept.px[gone..]);
+            px[w * h - gone..].fill(0);
+        }
+        self.shapes.replace(kept.shapes.iter().map(|s| s.higher(up as f32)).collect());
+        self.show(None, 1.0)
+    }
+
     /// Draw on it, from empty.
     pub(crate) unsafe fn paint(&self, target: &ID2D1DCRenderTarget, draw: impl FnOnce(&ID2D1RenderTarget)) -> Result<()> {
         self.paint_part(target, &RECT { left: 0, top: 0, right: self.size.0, bottom: self.size.1 }, draw)
@@ -146,6 +175,13 @@ impl Sheet {
         let how = UPDATELAYEREDWINDOWINFO { cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32, psize: &size, hdcSrc: self.dc.get(), pptSrc: &POINT::default(), pblend: &blend, dwFlags: ULW_ALPHA, prcDirty: part, ..Default::default() };
         UpdateLayeredWindowIndirect(self.hwnd, &how).ok()
     }
+}
+
+/// What was on a sheet (`Sheet::keep`).
+pub(crate) struct Kept {
+    px: Vec<u32>,
+    size: (i32, i32),
+    shapes: Vec<glass::Shape>,
 }
 
 /// Tells the release that ends a double click from a click of its own.

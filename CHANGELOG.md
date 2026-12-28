@@ -1,5 +1,27 @@
 # Changelog
 
+## Next
+
+### New
+- **Liquid**, a new material (Settings > Appearance > Material). Panels are a thick piece of clear glass: what's behind bends at the rim, the middle is frosted so text stays readable, and the edge catches the light, which follows the pointer. With Album art colours on, the cover's colours drift slowly through the glass while a song plays.
+  - It's drawn by the graphics card with shaders of our own, and only while something of it shows. The screen isn't recorded: Windows hands over what lies behind each panel, and it never leaves the graphics card.
+  - It takes some 55 MB more memory than Acrylic. Without a suitable graphics card, or while battery saver is on, Acrylic is used.
+- **Graphite**, a calm dark surface with a fine grain. Nothing shines through it, so it costs no more than Black.
+- **Glass can be set in detail**: Clear, Frosted or Dense in one click, or Transparency, Blur, Saturation and Grain one by one, and Refraction and Edge light for Liquid. As it comes, Acrylic looks as before.
+- **Corners** can be Continuous: they bend gently at first instead of going from straight to round at once. That's how they come; Round gives you the old ones.
+- **Follow Windows animation effects**: with animation effects off in Windows, OpenNotch changes without motion. Can be switched off.
+
+### Changed
+- Text moves smoothly with whatever it's on. It used to jump from one row of pixels to the next.
+- Large and very small text use the cuts of Windows' font that are made for those sizes.
+- Panels have a second, close shadow, which sets them off more clearly.
+- Colours turn into one another without going dull half way.
+- Settings opens with less work, and a top bar or dock that hides is no longer drawn anew in every frame as it slides.
+- The two colours taken from a cover are picked by how different they look to the eye.
+
+### Fixed
+- The colours behind the top bar and the dock over a maximised window could show stripes.
+
 ## R2.2
 
 ### New

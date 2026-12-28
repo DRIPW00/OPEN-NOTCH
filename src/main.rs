@@ -943,6 +943,7 @@ impl App {
         shadow::soften(app.prefs.soft_corners && app.fancy());
         look::see_motion();
         glass::tune(app.prefs.tuning);
+        glass::spare(app.battery.as_ref().is_some_and(|b| b.saver));
         glass::choose(if app.fancy() { app.prefs.material } else { 0 });
         app.judge_calls();
         app.try_glass();

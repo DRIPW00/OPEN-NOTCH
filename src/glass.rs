@@ -79,7 +79,23 @@ pub(crate) fn graphite() -> bool {
 
 /// Is it to be Liquid, as far as can be?
 pub(crate) fn liquid() -> bool {
-    on() && MATERIAL.load(Relaxed) as usize == LIQUID && !NO_LIQUID.load(Relaxed)
+    on() && MATERIAL.load(Relaxed) as usize == LIQUID && !NO_LIQUID.load(Relaxed) && !SPARES.load(Relaxed)
+}
+
+/// Windows saves the battery: Liquid is Acrylic until it doesn't any more.
+static SPARES: AtomicBool = AtomicBool::new(false);
+
+/// True if that changes what's on the screen.
+pub(crate) fn spare(on: bool) -> bool {
+    let changes = SPARES.swap(on, Relaxed) != on && MATERIAL.load(Relaxed) as usize == LIQUID;
+    if changes {
+        again();
+    }
+    changes
+}
+
+pub(crate) fn spares() -> bool {
+    SPARES.load(Relaxed)
 }
 
 /// It was tried, and can't be here.
@@ -740,6 +756,11 @@ pub(crate) fn rest() {
 }
 
 impl Shape {
+    /// The same so many px further up on its window.
+    pub(crate) fn higher(&self, by: f32) -> Shape {
+        Shape { at: Matrix3x2 { M32: self.at.M32 - by, ..self.at }, ..self.clone() }
+    }
+
     /// Its outline as the shader has it.
     fn form(&self) -> liquid::Form {
         let (o, m, corner) = (&self.cut.outline, &self.at, self.cut.outline.corner());

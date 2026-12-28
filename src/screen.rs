@@ -417,6 +417,9 @@ impl App {
     pub(crate) unsafe fn battery_changed(&mut self) {
         let before = self.battery;
         self.battery = sysinfo::battery();
+        if glass::spare(self.battery.as_ref().is_some_and(|b| b.saver)) {
+            self.follow_looks();
+        }
         match (&self.battery, before) {
             _ if !self.prefs.has(Part::Battery) => self.redraw(),
             (Some(b), Some(was)) if low_battery(was, *b) => {

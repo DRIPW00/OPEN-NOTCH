@@ -120,6 +120,8 @@ pub(crate) struct ShadowLook {
     sigma: f32,
     peak: f32,
     drop: f32,
+    /// A second, close one where something lies on what's below it: how far it's blurred and how dark it is.
+    close: (f32, f32),
     /// The canvas begins this many pixels further along than the whole one: the grain stays put.
     from: usize,
 }
@@ -130,7 +132,9 @@ impl ShadowLook {
     /// half strength right at the edge, so the notch's own edge stays crisp, smoothly
     /// darker underneath and lighter outside, gone (under 1/255) by about 3 sigma.
     fn alpha(&self, d: f32) -> f32 {
-        self.peak * 0.5 * erfc(d / (self.sigma * std::f32::consts::SQRT_2))
+        let one = |sigma: f32, peak: f32| if peak > 0.0 { peak * 0.5 * erfc(d / (sigma * std::f32::consts::SQRT_2)) } else { 0.0 };
+        let (far, close) = (one(self.sigma, self.peak), one(self.close.0, self.close.1));
+        far + close * (1.0 - far) // one over the other
     }
 
     /// How far from the edge the shadow can show.
@@ -197,7 +201,8 @@ pub(crate) fn on() -> bool {
 /// The new look's: under what's open, softer and further down than Classic's, `on` of the way
 /// there. It fits in the room there is around a panel.
 pub(crate) fn soft(s: f32, on: f32) -> ShadowLook {
-    ShadowLook { sigma: 5.0 * s, peak: 0.5 * on.clamp(0.0, 1.0), drop: 3.0 * s, from: 0 }
+    let on = on.clamp(0.0, 1.0);
+    ShadowLook { sigma: 5.0 * s, peak: 0.44 * on, drop: 3.0 * s, close: (2.0 * s, 0.15 * on), from: 0 }
 }
 
 /// Lay a shadow around a shape that's drawn on these pixels. `up`: the shape stands on the bottom
@@ -347,6 +352,7 @@ impl App {
             sigma: (3.0 + 1.5 * open) * s,
             peak: (0.62 + 0.08 * open) * strength,
             drop: (1.0 + 1.5 * open) * s,
+            close: (1.0, 0.0),
             from: (edge.along_depth_px(self.canvas()).0 as usize).saturating_sub(width) / 2,
         };
         let rows = if fancy {

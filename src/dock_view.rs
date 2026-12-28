@@ -414,6 +414,7 @@ impl App {
 
     /// Step everything in the dock. True while something moves.
     pub(crate) unsafe fn step_dock(&mut self, dt: f32) -> bool {
+        let s = self.dpi_scale;
         let Some(d) = self.desk.as_mut().map(|d| &mut d.dock) else { return false };
         if d.tiles.is_empty() {
             return false;
@@ -426,9 +427,13 @@ impl App {
         }
         let Some(d) = self.desk.as_mut().map(|d| &mut d.dock) else { return false };
         let hiding = d.hiding.step(dt);
-        if !d.moving() && !hiding {
+        if !d.moving() {
+            // Coming and going it's only somewhere else: nothing on it is another, so nothing is drawn.
+            if hiding {
+                let _ = d.sheet.show(Some((d.origin.0, d.origin.1 + d.sunk(s) as i32)), 1.0);
+            }
             d.sheet.rest();
-            return fading;
+            return fading || hiding;
         }
         d.press.step(dt);
         d.going.iter_mut().flat_map(|t| [&mut t.grow, &mut t.lift]).for_each(|s| s.step(dt));

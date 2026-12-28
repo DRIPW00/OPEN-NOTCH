@@ -217,6 +217,8 @@ impl App {
                 let glassy = matches!(p.material, glass::ACRYLIC | glass::LIQUID);
                 let made_of = if glassy && behind::blind() {
                     "Glass isn't supported by this version of Windows. Black is used."
+                } else if p.material == glass::LIQUID && glass::spares() {
+                    "Acrylic is used while battery saver is on."
                 } else if p.material == glass::LIQUID && glass::no_liquid() {
                     "Liquid needs a graphics card. Acrylic is used."
                 } else {

@@ -105,6 +105,8 @@ pub(crate) struct Desk {
     gone: Option<Instant>,
     /// Settings > Top bar > Hide automatically.
     pub(crate) hiding: Hiding,
+    /// All of it as it's out, and what can be clicked on it: there while it comes or goes.
+    slid: Option<(sheet::Kept, Vec<(f32, f32, BarItem)>)>,
     /// Our strip of the screen is taken.
     strip_taken: bool,
 
@@ -399,6 +401,7 @@ impl App {
             known: HashMap::new(),
             gone: None,
             hiding: Hiding::coming(),
+            slid: None,
             strip_taken: false,
 
             front: (0, String::new()),
@@ -786,9 +789,25 @@ impl App {
             desk.strip.rest();
         }
         if all(desk) && !hiding {
+            desk.slid = None;
             desk.sheet.rest();
             return fading;
         }
+        if all(desk) {
+            // It only comes or goes: it's drawn once, and the same is laid on higher or lower.
+            if self.desk.as_ref().is_some_and(|d| d.slid.is_none()) {
+                let _ = self.draw_bar_as(true);
+            }
+            if let Some(desk) = &mut self.desk {
+                if let Some((kept, hits)) = &desk.slid {
+                    let up = (desk.hiding.away() * (desk.sheet.size.1 as f32 + 2.0)).round() as i32;
+                    let _ = desk.sheet.slide(kept, up);
+                    desk.hits = if desk.hiding.hidden() { Vec::new() } else { hits.clone() };
+                    return true;
+                }
+            }
+        }
+        let Some(desk) = &mut self.desk else { return false };
         desk.glow.iter_mut().chain(&mut desk.reach).chain([&mut desk.press, &mut desk.name, &mut desk.arrow, &mut desk.dot]).for_each(|g| g.step(dt));
         desk.ring = desk.ring.map(|t| t + dt).filter(|t| *t < RING_S);
         desk.rolling -= dt;
@@ -813,13 +832,19 @@ impl App {
     }
 
     unsafe fn draw_bar(&mut self) -> Result<()> {
+        self.draw_bar_as(false)
+    }
+
+    /// `whole`: as it is once it's all there, wherever it is now, and not shown.
+    unsafe fn draw_bar_as(&mut self, whole: bool) -> Result<()> {
         let Some(mut desk) = self.desk.take() else { return Ok(()) };
-        let drawn = self.paint_bar(&mut desk);
+        let drawn = self.paint_bar(&mut desk, whole);
         self.desk = Some(desk);
         drawn
     }
 
-    unsafe fn paint_bar(&self, desk: &mut Desk) -> Result<()> {
+    unsafe fn paint_bar(&self, desk: &mut Desk, whole: bool) -> Result<()> {
+        desk.slid = None;
         let Some(shown) = desk.shown.clone() else { return Ok(()) };
         let (w, h) = (desk.sheet.size.0 as f32, desk.sheet.size.1 as f32);
         let s = self.dpi_scale;
@@ -871,7 +896,7 @@ impl App {
         let ends = [desk.reach[0].value.max(0.0), w - desk.reach[1].value.max(0.0)];
         let mut hits = Vec::new();
         self.on_sheet(&desk.sheet, |t, brush| {
-            t.SetTransform(&Matrix3x2::translation(0.0, -desk.hiding.away() * (h + 2.0)));
+            t.SetTransform(&Matrix3x2::translation(0.0, if whole { 0.0 } else { -desk.hiding.away() * (h + 2.0) }));
             if ends[0] > 1.0 {
                 self.draw_island(t, brush, (0.0, ends[0]), h, (false, true), None);
             }
@@ -957,6 +982,10 @@ impl App {
             }
             t.PopAxisAlignedClip();
         })?;
+        if whole {
+            desk.slid = desk.sheet.keep().map(|kept| (kept, hits));
+            return Ok(());
+        }
         if desk.hiding.hidden() {
             hits.clear();
         }
