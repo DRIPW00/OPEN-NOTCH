@@ -660,7 +660,7 @@ impl Frame {
     pub(crate) unsafe fn draw(self, window: HWND, target: &ID2D1DeviceContext, to: (*mut u32, i32), parts: &[RECT]) -> Result<()> {
         forget(window);
         if !parts.is_empty() {
-            self.draw_to(target, to, parts)?;
+            self.draw_to(target, to, parts, true)?;
         }
         LAST.with(|l| l.borrow_mut().insert(window.0 as isize, self));
         Ok(())
@@ -682,44 +682,68 @@ impl Frame {
             deep == 0
         })?;
         let (x, y) = ground::moved(&at)?;
-        let r = &ground.inside;
-        let inside = RECT { left: r.left.ceil() as i32 + x, top: r.top.ceil() as i32 + y, right: r.right.floor() as i32 + x, bottom: r.bottom.floor() as i32 + y };
-        Some(Panel { ground, moved: (x, y), inside: both(&both(&inside, &on.within), &self.size), from: i + 2, end })
+        let r = ground.within.inside();
+        let inside = both(&both(&RECT { left: r.left + x, top: r.top + y, right: r.right + x, bottom: r.bottom + y }, &on.within), &self.size);
+        // Else its corners would be in each other's way.
+        let least = LEAST + 2 * ground.within.deep()[0].max(ground.within.deep()[1]);
+        (inside.right - inside.left > least && inside.bottom - inside.top > least).then_some(Panel { ground, moved: (x, y), inside, from: i + 2, end })
     }
 
-    unsafe fn draw_to(&self, target: &ID2D1DeviceContext, to: (*mut u32, i32), parts: &[RECT]) -> Result<()> {
+    /// `by_hand`: what's on a panel is laid over it here, and not by Direct2D.
+    unsafe fn draw_to(&self, target: &ID2D1DeviceContext, to: (*mut u32, i32), parts: &[RECT], by_hand: bool) -> Result<()> {
         // As the pages left it: some set only its colour, or only how solid it is.
         let was = self.plain.as_ref().map(|p| (p.GetColor(), p.GetOpacity()));
-        // What's in the middle of the panel, what's left above and below that, and beside it. One after the other, as what's
-        // drawn around each would be in the way of the next.
-        let (mut on, mut rest, mut sides) = (Vec::new(), Vec::new(), Vec::new());
-        let panel = self.panel();
+        // What's on the panel; its corners; and what's around it between those. In turns, as what's drawn around each would be
+        // in the way of the next.
+        let (mut on, mut corners, mut around) = (Vec::new(), Vec::new(), Vec::new());
+        let panel = self.panel().filter(|_| by_hand);
         for part in parts {
-            let clear = panel.as_ref().is_some_and(|p| self.ops[..p.from - 2].iter().chain(&self.ops[p.end + 1..]).all(|o| empty(&both(&o.within, &more(part, ROUND)))));
-            let mid = panel.as_ref().filter(|_| clear).map_or(EMPTY, |p| both(part, &p.inside));
-            if empty(&mid) || mid != *part && (mid.right - mid.left < LEAST || mid.bottom - mid.top < LEAST) {
-                rest.push(*part);
+            let clear = panel.as_ref().filter(|p| self.ops[..p.from - 2].iter().chain(&self.ops[p.end + 1..]).all(|o| empty(&both(&o.within, &more(part, ROUND)))));
+            let mid = clear.map_or(EMPTY, |p| both(part, &p.inside));
+            let Some(p) = clear.filter(|_| !empty(&mid)) else {
+                corners.push(*part);
                 continue;
-            }
+            };
             on.push(mid);
-            rest.extend([RECT { bottom: mid.top, ..*part }, RECT { top: mid.bottom, ..*part }].iter().filter(|r| !empty(r)));
-            sides.extend([RECT { right: mid.left, top: mid.top, bottom: mid.bottom, ..*part }, RECT { left: mid.right, top: mid.top, bottom: mid.bottom, ..*part }].iter().filter(|r| !empty(r)));
+            let i = &p.inside;
+            let [above, below] = p.ground.within.deep();
+            let (left, right) = (RECT { right: i.left + above.max(below), ..*part }, RECT { left: i.right - above.max(below), ..*part });
+            let (top, bottom) = (RECT { bottom: i.top + above, ..*part }, RECT { top: i.bottom - below, ..*part });
+            corners.extend([both(&left, &top), both(&right, &top), both(&left, &bottom), both(&right, &bottom)].iter().map(|r| both(r, part)).filter(|r| !empty(r)));
+            let (across, down) = (RECT { left: left.right, right: right.left, ..*part }, RECT { top: top.bottom, bottom: bottom.top, ..*part });
+            around.extend([both(&across, &RECT { bottom: i.top, ..*part }), both(&across, &RECT { top: i.bottom, ..*part }), both(&down, &RECT { right: i.left, ..*part }), both(&down, &RECT { left: i.right, ..*part })].iter().map(|r| both(r, part)).filter(|r| !empty(r)));
         }
         let _ = GdiFlush(); // GDI may still be reading what's written to
         // SAFETY: all parts are on the window, `to` has its pixels.
         let line = |part: &RECT, y: i32| std::slice::from_raw_parts_mut(to.0.add((y * to.1 + part.left) as usize), (part.right - part.left) as usize);
         let panel = panel.filter(|_| !on.is_empty());
         let within = panel.as_ref().map_or(0..0, |p| p.from..p.end);
-        let turns: [(&[RECT], &[Op]); 3] = [(&on, &self.ops[within]), (&rest, &self.ops), (&sides, &self.ops)];
+        let turns: [(&[RECT], &[Op]); 3] = [(&on, &self.ops[within]), (&corners, &self.ops), (&around, &self.ops)];
+        // The pixels of a row of `on` that the panel covers for sure: where they begin in it, and how many.
+        let covered = |p: &Panel, part: &RECT, y: i32| {
+            let by = p.ground.within.inset(y - p.moved.1);
+            let (left, right) = ((p.inside.left + by).max(part.left), (p.inside.right - by).min(part.right));
+            (left < right).then(|| ((left - part.left) as usize, (right - left) as usize))
+        };
         frame::onto(target, (self.size.right, self.size.bottom), &turns.map(|t| t.0), |i, t| self.draw_parts(t, turns[i].0, turns[i].1), || {
             let Some(p) = &panel else { return };
             p.ground.wanted(on.iter().map(area).sum());
-            for part in &on {
-                (part.top..part.bottom).for_each(|y| p.ground.row(part.left - p.moved.0, y - p.moved.1, line(part, y)));
+            for (part, y) in on.iter().flat_map(|part| (part.top..part.bottom).map(move |y| (part, y))) {
+                let Some((from, n)) = covered(p, part, y) else { continue };
+                let (x, y0) = (part.left + from as i32 - p.moved.0, y - p.moved.1);
+                if p.ground.kept(x, y0, n).is_none() {
+                    p.ground.put_together(x, y0, &mut line(part, y)[from..from + n]);
+                }
             }
         }, |turn, i, y, px| {
-            let to = line(&turns[turn].0[i], y);
-            if turn == 0 { ground::over(to, px) } else { to.copy_from_slice(px) }
+            let (part, to) = (&turns[turn].0[i], line(&turns[turn].0[i], y));
+            let Some(p) = panel.as_ref().filter(|_| turn == 0) else { return to.copy_from_slice(px) };
+            let Some((from, n)) = covered(p, part, y) else { return };
+            let (to, px) = (&mut to[from..from + n], &px[from..from + n]);
+            match p.ground.kept(part.left + from as i32 - p.moved.0, y - p.moved.1, n) {
+                Some(ground) => ground::over_into(to, ground, px),
+                None => ground::over(to, px),
+            }
         })?;
         if let (Some(plain), Some((colour, opacity))) = (&self.plain, was) {
             plain.SetColor(&colour);
@@ -758,18 +782,18 @@ struct Panel<'a> {
     ground: &'a Ground,
     /// Where it is on the surface.
     moved: (i32, i32),
-    /// All of these pixels are its own, wherever its corners are.
+    /// Its box there, without the edges.
     inside: RECT,
     /// What's on it: these ones.
     from: usize,
     end: usize,
 }
 
-/// A part of the panel's middle that's smaller, px, is drawn along with what's around it.
-const LEAST: i32 = 48;
+/// One that has no more than this between its corners, px, is drawn like everything else.
+const LEAST: i32 = 32;
 
-/// In debug builds (and in tests that ask for it): each time only a part of a window was drawn, is it what all of it would
-/// have been?
+/// In debug builds (and in tests that ask for it): is what was drawn, in parts and laid over by hand, what Direct2D would
+/// have made of all of it?
 #[cfg(any(test, debug_assertions))]
 pub(crate) mod check {
     use super::*;
@@ -780,7 +804,7 @@ pub(crate) mod check {
 
     /// `px` are the pixels of a window, `w` x `h`; `then` does what else is done to them once they're drawn.
     pub(crate) unsafe fn compare(window: HWND, target: &ID2D1DeviceContext, parts: &[RECT], (w, h): (i32, i32), px: *mut u32, then: impl FnOnce(&mut [u32])) {
-        if !ON.get() || parts.first().is_some_and(|p| area(p) == w as i64 * h as i64) {
+        if !ON.get() {
             return;
         }
         let now = std::slice::from_raw_parts_mut(px, (w * h) as usize);
@@ -788,7 +812,7 @@ pub(crate) mod check {
         LAST.with(|l| {
             let l = l.borrow();
             let frame = l.get(&(window.0 as isize)).expect("just drawn");
-            frame.draw_to(target, (px, w), &[frame.size]).expect("drawn before");
+            frame.draw_to(target, (px, w), &[frame.size], false).expect("drawn before");
         });
         then(now);
         let wrong: Vec<usize> = (0..some.len()).filter(|i| some[*i] != now[*i]).collect();

@@ -128,11 +128,11 @@ impl App {
             t.FillRectangle(&rect(mid - along / 2.0, from, mid + along / 2.0, gap + depth / 2.0), brush);
         }
         t.SetTransform(&self.shape_at());
-        // Between its corners, and where it flares out into the edge.
-        let (top, bottom) = if self.pill() { (0.0, depth) } else { ((self.shoulder() * self.dpi_scale).min(depth / 2.0), depth) };
-        let round = shadow::corner(self.corner_radius(), (along / 2.0).min(depth - top)).reach + 1.0;
-        let inside = rect(mid - along / 2.0 + 1.0, if self.pill() { round } else { top + 1.0 }, mid + along / 2.0 - 1.0, bottom - round);
-        self.fill_shape(t, brush, &notch.clone().into(), &rect(mid - along / 2.0, 0.0, mid + along / 2.0, depth), &inside);
+        // Round below, and above flared out into the edge, or as round.
+        let flare = if self.pill() { 0.0 } else { (self.shoulder() * self.dpi_scale).min(depth / 2.0) };
+        let round = ground::End { deep: shadow::corner(self.corner_radius(), (along / 2.0).min(if self.pill() { depth / 2.0 } else { depth - flare })).reach, round: true };
+        let above = if self.pill() { round } else { ground::End { deep: flare, round: false } };
+        self.fill_shape(t, brush, &notch.clone().into(), ground::Box_ { r: rect(mid - along / 2.0, 0.0, mid + along / 2.0, depth), ends: [above, round] });
     }
 
     /// What's drawn from here to PopLayer is cut to it.

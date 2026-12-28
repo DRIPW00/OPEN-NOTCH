@@ -18,11 +18,53 @@ pub(crate) enum Fill {
     Sweep(Sweep, At),
 }
 
+/// How a shape is at one of its ends.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct End {
+    /// So far from there it's as wide as its box again, px.
+    pub(crate) deep: f32,
+    /// Its corners are round; else they flare out, beyond the box.
+    pub(crate) round: bool,
+}
+
+/// The box a shape is in, px, before it's turned, and how it is at its upper and lower end.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Box_ {
+    pub(crate) r: D2D_RECT_F,
+    pub(crate) ends: [End; 2],
+}
+
+impl Box_ {
+    /// The pixels in it, without those at its edge.
+    pub(crate) fn inside(&self) -> RECT {
+        let r = &self.r;
+        RECT { left: r.left.ceil() as i32 + 1, top: r.top.ceil() as i32 + 1, right: r.right.floor() as i32 - 1, bottom: r.bottom.floor() as i32 - 1 }
+    }
+
+    /// How deep its corners go, whole px, above and below.
+    pub(crate) fn deep(&self) -> [i32; 2] {
+        self.ends.map(|e| e.deep.ceil() as i32 + 2)
+    }
+
+    /// How much further in than `inside` the pixels of row `y` begin that it covers whatever its curve is like.
+    pub(crate) fn inset(&self, y: i32) -> i32 {
+        let from = [y as f32 - self.r.top, self.r.bottom - y as f32 - 1.0];
+        let one = |(end, d): (&End, f32)| {
+            if !end.round || d >= end.deep || end.deep <= 0.0 {
+                return 0;
+            }
+            // By a circle: any other corner of ours is fuller than one this deep.
+            let up = end.deep - d.max(0.0);
+            (end.deep - (end.deep * end.deep - up * up).max(0.0).sqrt() + 1.0).ceil() as i32
+        };
+        self.ends.iter().zip(from).map(one).max().unwrap_or(0)
+    }
+}
+
 pub(crate) struct Ground {
     pub(crate) key: u64,
     pub(crate) shape: ID2D1Geometry,
-    /// In here it covers all, px, before it's turned.
-    pub(crate) inside: D2D_RECT_F,
+    pub(crate) within: Box_,
     fills: Vec<Fill>,
     /// How often it was put together, and all of it as it came out, once it's known to stay: else there'd be
     /// another for each frame of something that grows.
@@ -215,19 +257,38 @@ fn by_fours(below: &mut [u32], above: &[u32], each: impl Fn(__m128i, __m128i) ->
 
 /// `above`, multiplied by how solid it is, laid over what's in `below`.
 pub(crate) fn over(below: &mut [u32], above: &[u32]) {
-    by_fours(below, above, |b, a| {
-        // SAFETY: as there.
+    by_fours(below, above, |b, a| laid(b, a));
+}
+
+/// The same, put into `to`.
+pub(crate) fn over_into(to: &mut [u32], below: &[u32], above: &[u32]) {
+    let n = to.len().min(below.len()).min(above.len());
+    let whole = n / 4 * 4;
+    for i in (0..whole).step_by(4) {
+        // SAFETY: four pixels each from `i` on, which all have; every PC with 64 bits has these instructions.
         unsafe {
-            if _mm_movemask_epi8(_mm_cmpeq_epi8(a, _mm_setzero_si128())) == 0xFFFF {
-                return b; // nothing there
-            }
-            let ((b0, b1), (a0, a1)) = (wide(b), wide(a));
-            // How solid each is, for all four of its numbers.
-            let solid = |v| _mm_shufflehi_epi16::<0xFF>(_mm_shufflelo_epi16::<0xFF>(v));
-            let less = |v| _mm_sub_epi16(_mm_set1_epi16(255), solid(v));
-            _mm_add_epi8(a, _mm_packus_epi16(part_of(b0, less(a0)), part_of(b1, less(a1))))
+            let (b, a) = (_mm_loadu_si128(below[i..i + 4].as_ptr().cast()), _mm_loadu_si128(above[i..i + 4].as_ptr().cast()));
+            _mm_storeu_si128(to[i..i + 4].as_mut_ptr().cast(), laid(b, a));
         }
-    });
+    }
+    to[whole..n].copy_from_slice(&below[whole..n]);
+    over(&mut to[whole..n], &above[whole..n]);
+}
+
+/// Four pixels over four others.
+#[inline(always)]
+fn laid(b: __m128i, a: __m128i) -> __m128i {
+    // SAFETY: every PC with 64 bits has these instructions.
+    unsafe {
+        if _mm_movemask_epi8(_mm_cmpeq_epi8(a, _mm_setzero_si128())) == 0xFFFF {
+            return b; // nothing there
+        }
+        let ((b0, b1), (a0, a1)) = (wide(b), wide(a));
+        // How solid each is, for all four of its numbers.
+        let solid = |v| _mm_shufflehi_epi16::<0xFF>(_mm_shufflelo_epi16::<0xFF>(v));
+        let less = |v| _mm_sub_epi16(_mm_set1_epi16(255), solid(v));
+        _mm_add_epi8(a, _mm_packus_epi16(part_of(b0, less(a0)), part_of(b1, less(a1))))
+    }
 }
 
 /// What's solid itself, at some opacity, as the renderer fills it into an outline: each number of its colour, and how much
@@ -261,24 +322,23 @@ impl At {
 }
 
 impl Ground {
-    pub(crate) fn new(key: Key, shape: ID2D1Geometry, inside: D2D_RECT_F, fills: Vec<Fill>) -> Ground {
-        Ground { key: key.0, shape, inside, fills, used: Cell::new(0), made: OnceCell::new() }
+    pub(crate) fn new(key: Key, shape: ID2D1Geometry, within: Box_, fills: Vec<Fill>) -> Ground {
+        Ground { key: key.0, shape, within, fills, used: Cell::new(0), made: OnceCell::new() }
     }
 
     fn sweep(&self) -> Option<&Sweep> {
         self.fills.iter().find_map(|f| if let Fill::Sweep(s, _) = f { Some(s) } else { None })
     }
 
-    /// Its pixels in row `y` from `x` on, px before it's turned; all within `inside`.
-    pub(crate) fn row(&self, x: i32, y: i32, to: &mut [u32]) {
-        if let (Some(all), Some(s)) = (self.made.get(), self.sweep()) {
-            let from = ((y - s.at.1) as usize) * s.size.0 as usize + (x - s.at.0) as usize;
-            return to.copy_from_slice(&all[from..from + to.len()]);
-        }
-        self.put_together(x, y, to);
+    /// Its pixels in row `y` from `x` on, px before it's turned, as they were kept: `n` of them, all within its box.
+    pub(crate) fn kept(&self, x: i32, y: i32, n: usize) -> Option<&[u32]> {
+        let (all, s) = (self.made.get()?, self.sweep()?);
+        let from = ((y - s.at.1) as usize) * s.size.0 as usize + (x - s.at.0) as usize;
+        all.get(from..from + n)
     }
 
-    fn put_together(&self, x: i32, y: i32, to: &mut [u32]) {
+    /// The same, worked out.
+    pub(crate) fn put_together(&self, x: i32, y: i32, to: &mut [u32]) {
         let mut row: Vec<u32> = Vec::new();
         for (i, fill) in self.fills.iter().enumerate() {
             match fill {
@@ -375,9 +435,9 @@ pub(crate) fn moved(m: &Matrix3x2) -> Option<(i32, i32)> {
 }
 
 impl App {
-    /// Fill a shape of ours: black, or in the cover's colours. `r` is the box it's in, and `inside` of it what it covers
-    /// whatever its corners are like.
-    pub(crate) unsafe fn fill_shape(&self, t: &Canvas, brush: &ID2D1Brush, what: &ID2D1Geometry, r: &D2D_RECT_F, inside: &D2D_RECT_F) {
+    /// Fill a shape of ours: black, or in the cover's colours.
+    pub(crate) unsafe fn fill_shape(&self, t: &Canvas, brush: &ID2D1Brush, what: &ID2D1Geometry, within: Box_) {
+        let r = &within.r;
         self.ink(0x000000, glass::tint());
         // Liquid has its grain, and the colours, in itself.
         let (liquid, much) = (glass::liquid(), (pane::GRAIN * self.prefs.tuning.grain).div_ceil(50).max(1)); // never none: the pointer finds it by that
@@ -389,12 +449,12 @@ impl App {
         if let Some((two, on)) = theme::cover().filter(|_| !liquid) {
             fills.push(Fill::Sweep(Sweep::new(r, two), At::new(on * glass::colour_over())));
         }
-        let key = fills.iter().fold(Key::new(50).of(what).f(&[inside.left, inside.top, inside.right, inside.bottom]), |k, f| match f {
+        let key = fills.iter().fold(Key::new(50).of(what).f(&[r.left, r.top, r.right, r.bottom]), |k, f| match f {
             Fill::Plain(c, a) => k.n(1).f(&[c.r, c.g, c.b, c.a, *a]),
             Fill::Grain(much) => k.n(2).n(*much as u64),
             Fill::Sweep(s, solid) => s.key(k.n(3).f(&[solid.opacity])),
         });
-        t.lay(canvas::ground(key, || Ground::new(key, what.clone(), *inside, fills)), r, brush);
+        t.lay(canvas::ground(key, || Ground::new(key, what.clone(), within, fills)), r, brush);
     }
 }
 

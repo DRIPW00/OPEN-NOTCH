@@ -534,14 +534,16 @@ pub(crate) struct Body {
 }
 
 impl Body {
-    /// What it covers whatever its corners are like.
-    fn inside(&self) -> D2D_RECT_F {
+    /// Its box as it's drawn, and how its corners are.
+    fn within(&self) -> ground::Box_ {
         let r = &self.r;
         let most = ((r.right - r.left).min(r.bottom - r.top) / 2.0).max(0.0);
-        let far = |v: f32| shadow::corner(v.abs().min(most), most).reach.max(v.abs()) + 1.0;
-        let (top, bottom) = (r.top + far(self.top), r.bottom - far(self.bottom));
-        let (top, bottom) = self.up.map_or((top, bottom), |h| (h - bottom, h - top));
-        rect(r.left + 1.0, top, r.right - 1.0, bottom)
+        let end = |v: f32| ground::End { deep: shadow::corner(v.abs().min(most), most).reach.max(v.abs().min(most)), round: v >= 0.0 };
+        let ends = [end(self.top), end(self.bottom)];
+        match self.up {
+            None => ground::Box_ { r: *r, ends },
+            Some(h) => ground::Box_ { r: rect(r.left, h - r.bottom, r.right, h - r.top), ends: [ends[1], ends[0]] },
+        }
     }
 
     unsafe fn path(&self, factory: &ID2D1Factory) -> Result<ID2D1PathGeometry> {
@@ -773,7 +775,7 @@ impl App {
             return;
         }
         let Ok(path) = body.path(&self.factory) else { return };
-        self.fill_shape(t, brush, &path.clone().into(), &r, &body.inside());
+        self.fill_shape(t, brush, &path.clone().into(), ground::Box_ { r, ends: body.within().ends });
         glass::drawn(t, body.cut(), [r.left, r.top, r.right, r.bottom, body.top, body.bottom, body.up.unwrap_or(0.0)], true);
         let place = |y: f32| body.up.map_or(y, |h| h - y);
         let (near, far) = (place(r.top), place(r.bottom));
@@ -851,9 +853,9 @@ impl App {
         }
         let path = if whole { pill(&self.factory, r, r.bottom) } else { island(&self.factory, self.dpi_scale, x, depth, MIN_CORNER, ends, up) };
         if let Ok(path) = path {
-            // Between its corners, whichever way up: as high as a corner of its own or one that flares out.
-            let round = if whole { (r.bottom - r.top) / 2.0 } else { shadow::corner((MIN_CORNER * self.dpi_scale).min(depth / 2.0), depth).reach.max(SHOULDER * self.dpi_scale) } + 1.0;
-            self.fill_shape(t, brush, &path.clone().into(), &r, &rect(r.left + 1.0, r.top + round, r.right - 1.0, r.bottom - round));
+            // Round at the one end and flared out at the other, or round at both.
+            let end = ground::End { deep: (r.bottom - r.top) / 2.0, round: true };
+            self.fill_shape(t, brush, &path.clone().into(), ground::Box_ { r, ends: [end; 2] });
             let outline = if whole {
                 let (tall, flat) = up.map_or((r.top, r.bottom), |h| (h - r.bottom, h - r.top));
                 shadow::Outline { cx: (r.left + r.right) / 2.0, w: r.right - r.left, h: flat, r: (flat - tall) / 2.0, shoulder: 0.0, top: Some(tall) }
