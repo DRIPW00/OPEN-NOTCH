@@ -796,7 +796,7 @@ impl App {
             // Everything below is drawn from the panel's own corner.
             let whole = Matrix3x2::translation(ox, oy);
             t.SetTransform(&whole);
-            self.arriving(t, (row(0).0, -row(0).1), || {
+            self.arriving(t, (row(0).0, -row(0).1), rect(0.0, 0.0, y(W), y(TOP)), || {
             // The field.
             self.ink(0xFFFFFF, 0.09);
             self.round_box(t, brush, rect(y(PAD), y(PAD), y(W - PAD), y(PAD + FIELD_H)), 14.0);
@@ -826,7 +826,7 @@ impl App {
             t.SetTransform(&moved(&whole, shift));
             // After a turn each comes in a little later than the one before it, as when it opens.
             let turned = |n: usize| ((start.turn.value / 100.0) * 1.5 - 0.04 * n.min(12) as f32).clamp(0.0, 1.0);
-            self.arriving(t, (row(1).0 * turned(0), 0.0), || {
+            self.arriving(t, (row(1).0 * turned(0), 0.0), rect(0.0, y(scroll), y(W), y(scroll + bottom - TOP)), || {
                 for (x, top, w, h) in &start.boxes {
                     self.ink(0xFFFFFF, 0.06);
                     self.round_box(t, brush, rect(y(*x), y(*top), y(x + w), y(top + h)), 14.0);
@@ -971,7 +971,7 @@ impl App {
 
             // Below: who you are, and turning the PC off.
             if !start.search {
-                self.arriving(t, row(5), || {
+                self.arriving(t, row(5), rect(0.0, y(H - FOOT), y(W), y(H)), || {
                 let mid = H - FOOT / 2.0 - 2.0;
                 self.ink(0xFFFFFF, 0.1);
                 t.FillRectangle(&rect(y(PAD), y(H - FOOT), y(W - PAD), y(H - FOOT) + s), brush);

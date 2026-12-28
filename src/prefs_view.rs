@@ -413,7 +413,7 @@ impl App {
         let frame = view.pour.frame();
         self.on_sheet(&view.sheet, |t, brush| self.draw_body(t, brush, &body, || {
             t.SetTransform(&Matrix3x2::translation(ox, oy));
-            self.arriving(t, (frame, 0.0), || {
+            self.arriving(t, (frame, 0.0), rect(0.0, 0.0, y(W), y(H)), || {
                 self.draw_nav(t, brush, view, &tabs, &tops, &heads, &mut spots);
                 // The page's name, and the button that closes it all.
                 self.ink(0xFFFFFF, 1.0);
@@ -457,7 +457,7 @@ impl App {
                 self.round_box(t, brush, rect(y(LEFT + 4.0), y(top + 4.0), y(RIGHT - 4.0), y(bottom - 4.0)), 9.0);
             };
             if finding {
-                self.arriving(t, view.pour.row(0), || {
+                self.arriving(t, view.pour.row(0), rect(y(SIDEBAR), y(HEAD), y(W), y(H)), || {
                     if view.found.is_empty() {
                         self.ink(0xFFFFFF, 0.6);
                         self.gfx.text(t, &format!("No settings match \u{201C}{}\u{201D}.", view.query.text.trim()), &fonts.body, rect(y(LEFT), y(FROM), y(RIGHT), y(FROM + 24.0)), brush);
@@ -478,7 +478,8 @@ impl App {
                 });
             }
             if little {
-                self.arriving(t, view.pour.row(0), || self.draw_mini(t, brush, rect(y(LEFT), y(FROM - down), y(RIGHT), y(FROM - down + mini::TALL)), mini_at));
+                let screen = rect(y(LEFT), y(FROM - down), y(RIGHT), y(FROM - down + mini::TALL));
+                self.arriving(t, view.pour.row(0), screen, || self.draw_mini(t, brush, screen, mini_at));
             }
             let mut n = 0;
             for (g, group) in groups.iter().enumerate() {
@@ -488,7 +489,7 @@ impl App {
                 if title - down > H || bottom - down < HEAD {
                     continue;
                 }
-                self.arriving(t, view.pour.row(g + little as usize), || {
+                self.arriving(t, view.pour.row(g + little as usize), rect(y(LEFT), y(title - down), y(RIGHT), y(bottom - down)), || {
                     self.ink(0xFFFFFF, 0.8);
                     self.gfx.text(t, group.title, &fonts.pill, rect(y(LEFT), y(title - down), y(RIGHT), y(title - down + 18.0)), brush);
                     paper(top - down, bottom - down);
@@ -908,7 +909,7 @@ impl App {
         let b = rect(from.right - wide, top, from.right, top + tall);
         let k = view.slides.get("list").map_or(1.0, |v| (v.value / 100.0).clamp(0.0, 1.0));
         let mut items = Vec::new();
-        self.arriving(t, (k, (1.0 - k) * if below { -6.0 } else { 6.0 }), || {
+        self.arriving(t, (k, (1.0 - k) * if below { -6.0 } else { 6.0 }), b, || {
             // Solid: what's under it isn't to be read through it.
             self.ink(0x000000, 1.0);
             self.round_box(t, brush, b, 10.0);

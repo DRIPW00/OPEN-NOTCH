@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::hash_map::{Entry, HashMap};
+use std::hash::{Hash, Hasher};
 
 use windows::core::{w, Interface, Result};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -317,6 +318,8 @@ pub struct Gfx {
     icons: Vec<(Icon, bool, ID2D1PathGeometry)>,
     round: ID2D1StrokeStyle,
     dashed: ID2D1StrokeStyle,
+    /// Texts as they were laid out: by what they say, in which font, and how much room they have.
+    texts: RefCell<HashMap<u64, IDWriteTextLayout>>,
     /// Lines with emoji in them, drawn.
     lines: RefCell<HashMap<Line, ID2D1Bitmap>>,
 }
@@ -353,7 +356,7 @@ impl Gfx {
             },
             Some(&[3.0, 2.5]),
         )?;
-        Ok(Gfx { factory: factory.clone(), dwrite, fonts, icons, round, dashed, lines: Default::default() })
+        Ok(Gfx { factory: factory.clone(), dwrite, fonts, icons, round, dashed, texts: Default::default(), lines: Default::default() })
     }
 
     /// Draw an icon centred at (cx, cy), `size` px across.
@@ -454,8 +457,25 @@ impl Gfx {
     }
 
     pub unsafe fn text(&self, target: &ID2D1RenderTarget, text: &str, format: &IDWriteTextFormat, r: D2D_RECT_F, brush: &ID2D1Brush) {
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        target.DrawText(&wide, format, &r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | laid(), DWRITE_MEASURING_MODE_NATURAL);
+        /// So many are kept. A page has some forty.
+        const MOST: usize = 400;
+        // Laid out anew each time (DrawText), a text takes four times as long as one that's kept.
+        let (w, h) = ((r.right - r.left).max(0.0), (r.bottom - r.top).max(0.0));
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        (text, format.as_raw() as usize, w.to_bits(), h.to_bits()).hash(&mut key);
+        let mut all = self.texts.borrow_mut();
+        if all.len() >= MOST {
+            all.clear();
+        }
+        let layout = match all.entry(key.finish()) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                let Ok(layout) = self.dwrite.CreateTextLayout(&wide, format, w, h) else { return };
+                e.insert(layout)
+            }
+        };
+        target.DrawTextLayout(Vector2 { X: r.left, Y: r.top }, &*layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | laid());
     }
 
     /// Like `text`, for what people write: emoji in their colours. Drawing one of those takes

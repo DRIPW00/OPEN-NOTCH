@@ -710,8 +710,10 @@ impl App {
         t.PopLayer();
     }
 
-    /// Draw something on its way in or out: `a` visible, and `dy` design px lower than its place.
-    pub(crate) unsafe fn arriving(&self, t: &ID2D1RenderTarget, (a, dy): (f32, f32), draw: impl FnOnce()) {
+    /// Draw something on its way in or out: `a` visible, and `dy` design px lower than its place. All of it is `within` that
+    /// box (a little more is allowed for): Direct2D fades as much as it's told, and a whole window for each row took
+    /// longer than what's in it.
+    pub(crate) unsafe fn arriving(&self, t: &ID2D1RenderTarget, (a, dy): (f32, f32), within: D2D_RECT_F, draw: impl FnOnce()) {
         if a <= 0.004 {
             return;
         }
@@ -719,8 +721,11 @@ impl App {
         t.GetTransform(&mut was);
         let whole = a > 0.996;
         if !whole {
-            let everything = rect(-1e5, -1e5, 1e5, 1e5);
-            let layer = D2D1_LAYER_PARAMETERS { contentBounds: everything, maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED, maskTransform: Matrix3x2::identity(), opacity: a, ..Default::default() };
+            let (more, low) = (10.0 * self.dpi_scale, dy * self.dpi_scale);
+            let bounds = rect(within.left - more, within.top - more + low.min(0.0), within.right + more, within.bottom + more + low.max(0.0));
+            #[cfg(test)]
+            let bounds = if tests::WHOLE.get() { rect(-1e5, -1e5, 1e5, 1e5) } else { bounds };
+            let layer = D2D1_LAYER_PARAMETERS { contentBounds: bounds, maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED, maskTransform: Matrix3x2::identity(), opacity: a, ..Default::default() };
             t.PushLayer(&layer, None::<&ID2D1Layer>);
         }
         t.SetTransform(&(Matrix3x2::translation(0.0, dy * self.dpi_scale) * was));
@@ -840,4 +845,4 @@ impl App {
 
 #[cfg(test)]
 #[path = "tests/sheet.rs"]
-mod tests;
+pub(crate) mod tests;

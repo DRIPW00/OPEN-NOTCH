@@ -685,7 +685,7 @@ impl App {
             t.SetTransform(&Matrix3x2::translation(y(MARGIN), y(LOOSE)));
             let scaled = |r: D2D_RECT_F| rect(y(r.left), y(r.top), y(r.right), y(r.bottom));
             for (i, cell) in bar.cells.iter().enumerate() {
-                self.arriving(t, bar.pour.row(i / ACROSS * 2 + i % ACROSS / 2), || {
+                self.arriving(t, bar.pour.row(i / ACROSS * 2 + i % ACROSS / 2), scaled(cell_box(i)), || {
                     let b = cell_box(i);
                     let on = bar.over.is_some_and(|o| o.0 == i);
                     match cell {

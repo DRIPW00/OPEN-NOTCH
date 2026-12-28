@@ -623,7 +623,7 @@ impl App {
             let (a, dy) = menu.pour.row(i);
             (a, if menu.kind == Kind::App { dy } else { -dy })
         };
-        self.arriving(t, (row(0).0, 0.0), || self.draw_lit(t, brush, &menu.glide, 10.0));
+        self.arriving(t, (row(0).0, 0.0), menu.glide.lit().map_or(rect(0.0, 0.0, y(w), y(h)), |g| g.0), || self.draw_lit(t, brush, &menu.glide, 10.0));
         match menu.kind {
             Kind::Tray => {
                 let cols = ((w - 2.0 * PAD) / CELL).round().max(1.0) as usize;
@@ -657,7 +657,7 @@ impl App {
                     let middle = top + line.height() / 2.0;
                     top += line.height();
                     spots.extend(line.act.map(|act| (r, act)));
-                    self.arriving(t, row(i), || {
+                    self.arriving(t, row(i), r, || {
                         let Some(act) = line.act else {
                             self.ink(0xFFFFFF, 0.5);
                             return self.gfx.text(t, &line.name, &fonts.time, rect(y(PAD + 10.0), r.top, r.right, r.bottom), brush);
@@ -696,7 +696,7 @@ impl App {
         let view = &menu.notes;
         let all = view.all.as_deref().unwrap_or_default();
         let (seen, _) = menu.pour.row(0);
-        self.arriving(t, (seen, 0.0), || {
+        self.arriving(t, (seen, 0.0), rect(0.0, y(PAD), y(w), y(PAD + NOTES_HEAD)), || {
             self.ink(0xFFFFFF, 0.95);
             self.gfx.text(t, "Notifications", &fonts.pill, rect(y(PAD + 10.0), y(PAD), y(200.0), y(PAD + NOTES_HEAD - 4.0)), brush);
             if !all.is_empty() {
@@ -710,7 +710,7 @@ impl App {
         if all.is_empty() {
             // Once the last of them have left.
             let left = view.going.iter().map(|g| g.left.value / 100.0).fold(0.0, f32::max);
-            self.arriving(t, (menu.pour.row(1).0 * (1.0 - left), 0.0), || {
+            self.arriving(t, (menu.pour.row(1).0 * (1.0 - left), 0.0), rect(0.0, y(from), y(w), y(from + 48.0)), || {
                 let words = if view.all.is_some() { "You're all caught up" } else { "Allow it in Windows' Settings: Privacy, Notifications" };
                 self.ink(0xFFFFFF, 0.5);
                 self.gfx.icon(t, if view.all.is_some() { Icon::Check } else { Icon::Bell }, y(w / 2.0), y(from + 14.0), y(16.0), brush);
@@ -723,7 +723,8 @@ impl App {
         for g in &view.going {
             let left = (g.left.value / 100.0).clamp(0.0, 1.0);
             let aside = if g.off { (1.0 - left) * 90.0 } else { 0.0 };
-            self.arriving(t, (left, 0.0), || self.paint_note(t, brush, menu, &g.note, 0, (aside, from + g.top - scroll, w), None));
+            let top = from + g.top - scroll;
+            self.arriving(t, (left, 0.0), rect(0.0, y(top), y(w + aside), y(top + NOTE_H + 12.0)), || self.paint_note(t, brush, menu, &g.note, 0, (aside, top, w), None));
         }
         for (i, (k, more)) in view.rows().into_iter().enumerate() {
             let n = &all[k];
@@ -733,7 +734,7 @@ impl App {
                 continue;
             }
             let (a, dy) = menu.pour.row(1 + i.min(NOTES));
-            self.arriving(t, (a * (on.value / 100.0).clamp(0.0, 1.0), -dy), || self.paint_note(t, brush, menu, n, more, (0.0, top, w), Some((spots, from, end))));
+            self.arriving(t, (a * (on.value / 100.0).clamp(0.0, 1.0), -dy), rect(0.0, y(top), y(w), y(top + NOTE_H + 12.0)), || self.paint_note(t, brush, menu, n, more, (0.0, top, w), Some((spots, from, end))));
         }
         t.PopAxisAlignedClip();
         // Where you are in a longer list.
