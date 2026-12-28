@@ -16,11 +16,11 @@
 - Large and very small text use the cuts of Windows' font that are made for those sizes.
 - Panels have a second, close shadow, which sets them off more clearly.
 - Colours turn into one another without going dull half way.
-- **OpenNotch takes about half as much of the processor as before, and often far less.** Nothing about how it looks has changed.
-  - Only what differs from the frame before is drawn and handed to Windows: a row that lights up in Settings costs that row, no longer the whole window. Moving over Settings takes 80 to 90 % less, scrolling 60 % less.
+- **Much lower processor use whenever something moves.** Compared with R2.2, with the same material: moving over Settings takes 90 % less, scrolling 65 %, dragging the window 60 %, and the notch, the top bar, the dock and opening Settings 35 to 45 %. The Music page with a song playing takes 80 % less.
+  - Only what differs from the frame before is drawn and handed to Windows: a row that lights up costs that row, no longer the whole window.
   - What draws the windows no longer wakes a thread on every processor for each small shape.
-  - Backgrounds and shadows that stay as they are aren't worked out again, and a slider or a window that's dragged follows once per refresh of the screen, however often the mouse reports.
-  - Liquid is only drawn again when something it shows has changed. At rest over a busy window it takes 40 % less.
+  - Backgrounds and shadows that stay as they are aren't worked out again. A slider or a window that's dragged follows once per refresh of the screen, however often the mouse reports.
+  - Picking text or a colour off the screen fades in twice as fast per frame, and takes 24 MB less while it's open.
 - The two colours taken from a cover are picked by how different they look to the eye.
 
 ### Fixed
