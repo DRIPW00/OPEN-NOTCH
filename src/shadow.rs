@@ -100,10 +100,15 @@ impl Outline {
     /// hugs the shape the same distance all the way round: round bottom corners, and the
     /// curve where each top corner flares out into the screen edge.
     pub(crate) fn distance(&self, x: f32, y: f32) -> f32 {
+        self.distance_by(&self.corner(), x, y)
+    }
+
+    /// The same, given its `corner`: that takes longer to work out than all the rest.
+    #[inline]
+    fn distance_by(&self, round: &Corner, x: f32, y: f32) -> f32 {
         let ax = (x - self.cx).abs(); // the shape is mirror-symmetric
         let half = self.w / 2.0;
         // The body: a box hanging from the top, round bottom corners.
-        let round = self.corner();
         let r = round.reach;
         let qx = ax - (half - r);
         let qy = self.top.map_or(y - (self.h - r), |top| (y - (top + self.h) / 2.0).abs() - ((self.h - top) / 2.0 - r));
@@ -184,6 +189,7 @@ pub(crate) fn paint_shadow(pixels: &mut [u32], width: usize, height: usize, notc
     // Columns well inside the notch, skipped on the rows above its bottom corners.
     let skip0 = (notch.cx - notch.w / 2.0 + INSIDE).ceil().max(0.0) as usize;
     let skip1 = (notch.cx + notch.w / 2.0 - INSIDE).floor().max(0.0) as usize;
+    let curve = notch.corner();
     for y in 0..y1 {
         // Shadow all the way up to the screen edge, so the flared top corners have it too.
         // The downward shift eases to nothing at the top: shifted there, the shadow pulled
@@ -200,7 +206,7 @@ pub(crate) fn paint_shadow(pixels: &mut [u32], width: usize, height: usize, notc
             }
             // d is measured from the outline shifted down by `drop`: a pixel just inside the
             // real bottom edge is `drop` further in, so allow for it (or the rim shows through).
-            let d = notch.distance(x as f32 + 0.5, fy);
+            let d = notch.distance_by(&curve, x as f32 + 0.5, fy);
             if d > -(INSIDE + drop) {
                 let a = look.alpha(d) * 255.0 + dither(x + look.from, y);
                 pixels[y * width + x] = (a.clamp(0.0, 255.0) as u32) << 24;
@@ -256,14 +262,15 @@ pub(crate) fn cast(pixels: &mut [u32], width: usize, shape: &Outline, up: Option
     let (skip0, skip1) = ((shape.cx - shape.w / 2.0 + 2.0).ceil().max(0.0) as usize, (shape.cx + shape.w / 2.0 - 2.0).floor().max(0.0) as usize);
     let turn = |y: f32| up.map_or(y, |tall| tall - y);
     // How dark it is there, `there` being the row as the shadow has it, moved down.
+    let curve = shape.corner();
     let ink = |x: usize, here: f32, there: f32| {
         let fx = x as f32 + 0.5;
-        let out = shape.distance(fx, here) + 0.5; // 0: the pixel is all the shape's own
-        if out <= 0.0 { -1.0 } else { at(shape.distance(fx, there)) * if glass { out.min(1.0) } else { 1.0 } }
+        let out = shape.distance_by(&curve, fx, here) + 0.5; // 0: the pixel is all the shape's own
+        if out <= 0.0 { -1.0 } else { at(shape.distance_by(&curve, fx, there)) * if glass { out.min(1.0) } else { 1.0 } }
     };
     // Between the round corners a row beside it is like the next, and above and below it each
     // pixel like its neighbour: only the corners are worked out one by one.
-    let r = shape.corner().reach;
+    let r = curve.reach;
     let round = r.max(1.0) + 1.0;
     let (low, high) = (shape.top.map_or(shape.shoulder, |t| t + r) + 1.0, shape.h - r - 1.0);
     let (flat0, flat1) = ((shape.cx - shape.w / 2.0 + round).ceil().max(0.0) as usize, (shape.cx + shape.w / 2.0 - round).floor().max(0.0) as usize);
