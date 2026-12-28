@@ -108,6 +108,8 @@ pub struct Prefs {
     /// The Windows on which Acrylic and Alt + Tab's wall work; "?" before it: they were being tried
     /// (look.rs, `try_calls`).
     pub glass: String,
+    /// The same for Liquid, which hangs on the graphics driver too: it's tried anew at each start.
+    pub liquid: String,
     /// Settings > General: those switched off, by their place in shortcuts::SHORTCUTS.
     pub keys_off: Vec<usize>,
     /// Settings > AI usage: whose limits are shown, and whether all of them are on one tab.
@@ -319,7 +321,7 @@ impl Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, soft_corners: true, follow_motion: true, clear: CLEAR, tuning: crate::glass::Tuning::USUAL, off: Vec::new(), redesigned: true, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, dock_h: 0, dock_len: 0, own_tiles: Vec::new(), pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, start_look: 0, overview: 0, glass: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
+        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, soft_corners: true, follow_motion: true, clear: CLEAR, tuning: crate::glass::Tuning::USUAL, off: Vec::new(), redesigned: true, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, dock_h: 0, dock_len: 0, own_tiles: Vec::new(), pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, start_look: 0, overview: 0, glass: String::new(), liquid: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
     }
 }
 
@@ -521,6 +523,7 @@ impl Prefs {
                 "start_look" => prefs.start_look = choice(v, crate::start::LOOKS.len(), 0),
                 "overview" => prefs.overview = choice(v, crate::overview::LOOKS.len(), 0),
                 "glass" => prefs.glass = v.trim().to_string(),
+                "liquid" => prefs.liquid = v.trim().to_string(),
                 "keys_off" => prefs.keys_off = v.split(',').filter_map(|i| i.trim().parse().ok()).filter(|i| *i < crate::shortcuts::SHORTCUTS.len()).collect(),
                 "middle_closes" => prefs.middle_closes = v.trim() != "0",
                 "bar_hides" => prefs.bar_hides = v.trim() == "1",
@@ -642,6 +645,7 @@ impl Prefs {
         let t = self.tuning;
         let looks = looks + if self.soft_corners { "" } else { "corners=round\n" } + if self.follow_motion { "" } else { "motion=always\n" } + &[("blur", t.blur), ("saturation", t.vivid), ("grain", t.grain), ("refraction", t.bend), ("edge_light", t.shine)].iter().filter(|v| v.1 != 50).map(|v| format!("{}={}\n", v.0, v.1)).collect::<String>();
         let glass = if self.glass.is_empty() { String::new() } else { format!("glass={}\n", self.glass) };
+        let glass = if self.liquid.is_empty() { glass } else { format!("{glass}liquid={}\n", self.liquid) };
         let theirs = match self.their_hiding { crate::dock::Hides::Off => "", crate::dock::Hides::On => "taskbar_hides=on\n", crate::dock::Hides::Held => "taskbar_hides=held\n" };
         let own = if self.own_tiles.is_empty() { String::new() } else { format!("own_tiles={}\n", crate::tiles::text(&self.own_tiles)) };
         let size = [("dock_height", self.dock_h), ("dock_length", self.dock_len), ("start_look", self.start_look as u32), ("overview", self.overview as u32)].iter().filter(|v| v.1 > 0).map(|v| format!("{}={}\n", v.0, v.1)).collect::<String>();

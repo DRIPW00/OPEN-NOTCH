@@ -4,8 +4,8 @@
 
 ### New
 - **Liquid**, a new material (Settings > Appearance > Material). Panels are a thick piece of clear glass: what's behind bends at the rim, the middle is frosted so text stays readable, and the edge catches the light, which follows the pointer. With Album art colours on, the cover's colours drift slowly through the glass while a song plays.
-  - It's drawn by the graphics card with shaders of our own, and only while something of it shows. For that Windows hands OpenNotch a live picture of what lies behind each panel (not of the whole screen). It stays on the graphics card and is never saved or sent.
-  - It takes some 55 MB more memory than Acrylic. Without a suitable graphics card, or while battery saver is on, Acrylic is used.
+  - It's drawn by the graphics card with shaders of our own, and only while something of it shows. For that Windows hands OpenNotch a live picture of what lies behind and around each panel. It stays on the graphics card and is never saved or sent.
+  - It takes some 60 MB more memory than Acrylic, and gives it back while a game or a film is full screen. Without a suitable graphics card, or while battery saver is on, Acrylic is used.
 - **Graphite**, a calm dark surface with a fine grain. Nothing shines through it, so it costs no more than Black.
 - **Glass can be set in detail**: Clear, Frosted or Dense in one click, or Transparency, Blur, Saturation and Grain one by one, and Refraction and Edge light for Liquid. As it comes, Acrylic looks as before.
 - **Corners** can be Continuous: they bend gently at first instead of going from straight to round at once. That's how they come; Round gives you the old ones.

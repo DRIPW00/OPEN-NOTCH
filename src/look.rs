@@ -559,6 +559,12 @@ impl App {
         if glass::on() {
             self.try_calls();
         }
+        let trying = on_this_windows().1;
+        if glass::liquid() && self.prefs.liquid != trying {
+            self.prefs.liquid = trying;
+            self.prefs.save();
+            SetTimer(Some(self.hwnd), GLASS_TIMER, 4000, None);
+        }
     }
 
     /// Something is about to use them (the wall, too: wall.rs): on trial, unless they're known to work
@@ -577,6 +583,9 @@ impl App {
         if self.prefs.glass == on_this_windows().1 {
             glass::go_blind();
         }
+        if self.prefs.liquid == on_this_windows().1 {
+            glass::no_more_liquid();
+        }
     }
 
     /// It has been there for a while, or we're ending as we should: it works here.
@@ -584,6 +593,10 @@ impl App {
         let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
         if let Some(now) = self.prefs.glass.strip_prefix('?').filter(|_| !behind::blind()) {
             self.prefs.glass = now.to_string();
+            self.prefs.save();
+        }
+        if let Some(now) = self.prefs.liquid.strip_prefix('?').filter(|_| !behind::blind() && !glass::no_liquid()) {
+            self.prefs.liquid = now.to_string();
             self.prefs.save();
         }
     }

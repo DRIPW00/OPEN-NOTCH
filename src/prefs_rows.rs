@@ -220,7 +220,7 @@ impl App {
                 } else if p.material == glass::LIQUID && glass::spares() {
                     "Acrylic is used while battery saver is on."
                 } else if p.material == glass::LIQUID && glass::no_liquid() {
-                    "Liquid needs a graphics card. Acrylic is used."
+                    "Liquid isn't available on this PC. Acrylic is used."
                 } else {
                     "Applies to the notch, top bar and dock."
                 };

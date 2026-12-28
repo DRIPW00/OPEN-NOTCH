@@ -9,7 +9,7 @@ use super::*;
 use behind::{Maker, View};
 use shadow::Outline;
 use liquid::Gpu;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::Mutex;
 use windows::core::{implement, Interface, Ref};
 use windows::Graphics::{IGeometrySource2D, IGeometrySource2D_Impl};
@@ -79,7 +79,51 @@ pub(crate) fn graphite() -> bool {
 
 /// Is it to be Liquid, as far as can be?
 pub(crate) fn liquid() -> bool {
-    on() && MATERIAL.load(Relaxed) as usize == LIQUID && !NO_LIQUID.load(Relaxed) && !SPARES.load(Relaxed)
+    on() && MATERIAL.load(Relaxed) as usize == LIQUID && !NO_LIQUID.load(Relaxed) && !SPARES.load(Relaxed) && !PAUSED.load(Relaxed)
+}
+
+/// A game or a film has the screen: the graphics card is all theirs. What of ours is still there under it is Acrylic.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) unsafe fn pause(on: bool) {
+    if PAUSED.swap(on, Relaxed) == on || !on {
+        return;
+    }
+    PANES.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return };
+        let Panes { maker: Some((maker, factory)), gpu, all, .. } = &mut *p else { return };
+        for pane in all.values_mut().filter(|p| p.view.looks()) {
+            pane.close_eyes(maker);
+            let place = pane.at;
+            let _ = pane.cut(maker, factory, place); // the black that Liquid had in itself
+        }
+        *gpu = None;
+        let _ = maker.commit();
+    });
+}
+
+/// It can't be done here: Acrylic from now on, until it's chosen again.
+pub(crate) fn no_more_liquid() {
+    NO_LIQUID.store(true, Relaxed);
+}
+
+pub(crate) fn liquid_again() {
+    if NO_LIQUID.swap(false, Relaxed) {
+        FAILED.store(0, Relaxed);
+        again();
+    }
+}
+
+static FAILED: AtomicU32 = AtomicU32::new(0);
+
+/// Windows gave the picture of what's behind for Liquid, or didn't. It isn't asked again with every frame for ever.
+pub(crate) fn looked(worked: bool) {
+    const OFTEN: u32 = 6;
+    if worked {
+        FAILED.store(0, Relaxed);
+    } else if FAILED.fetch_add(1, Relaxed) + 1 >= OFTEN {
+        no_more_liquid();
+    }
 }
 
 /// Windows saves the battery: Liquid is Acrylic until it doesn't any more.
@@ -133,6 +177,7 @@ pub(crate) fn choose(kind: usize) {
     let was = MATERIAL.swap(kind as u8, Relaxed) as usize;
     if was != kind && (was == LIQUID || kind == LIQUID) {
         NO_LIQUID.store(false, Relaxed); // chosen again is another try
+        FAILED.store(0, Relaxed);
         again(); // panes are made for one or the other
     }
 }
@@ -428,6 +473,9 @@ impl Panes {
         }
         if self.maker.is_none() {
             self.maker = Some((Maker::new()?, D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?));
+        }
+        if !liquid() && self.all.values().all(|p| !p.view.looks()) {
+            self.gpu = None; // it couldn't be done, or something else has come before it
         }
         let Some((maker, factory)) = &self.maker else { return Ok(()) };
         let gpu = if liquid() { self.gpu.as_ref() } else { None };

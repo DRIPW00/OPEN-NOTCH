@@ -314,6 +314,10 @@ impl App {
                     behind::give_up(false); // it didn't work before: another try
                     self.prefs.glass.clear();
                 }
+                if k == glass::LIQUID && glass::no_liquid() {
+                    self.prefs.liquid.clear();
+                    glass::liquid_again();
+                }
                 self.prefs.save();
                 self.follow_looks();
                 return self.try_glass();

@@ -165,7 +165,7 @@ volume keys over a video. **Maximised apps**: it shrinks to a thin bar that open
   nothing is read.
 - With Acrylic, Windows itself blurs what's right behind OpenNotch. OpenNotch gets no picture of it,
   only the place where Windows shows it.
-- With Liquid, Windows hands OpenNotch a live picture of what's right behind each panel, so our own
+- With Liquid, Windows hands OpenNotch a live picture of what's behind and around each panel, so our own
   shaders can bend it. It stays in the graphics card's memory for as long as it's shown, and is never
   saved or sent anywhere.
 - Setup looks for old copies of OpenNotch in Downloads, Desktop and Documents, and only on your PC. Nothing is

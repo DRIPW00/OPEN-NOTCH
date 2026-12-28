@@ -62,6 +62,7 @@ impl App {
         }
         self.rests = rests;
         games::rest(rests);
+        glass::pause(rests);
         self.update_ticker();
         self.update_ear();
         self.claude.rest(rests);
@@ -79,9 +80,12 @@ impl App {
         if !rests {
             behind::stir();
             self.update_lyrics();
+            if self.prefs.material == glass::LIQUID {
+                self.redraw_desk(); // Liquid again
+                self.redraw();
+                self.prefs_changed();
+            }
         } else {
-            // The graphics card is the game's: Liquid's part of it goes, now or once the last of ours is hidden.
-            glass::rest();
             self.rest_later();
         }
     }

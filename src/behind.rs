@@ -290,6 +290,7 @@ impl Layers {
         new.all.SetEffect(&maker.frost(blurred, vivid)?)?;
         if let Some(gpu) = gpu {
             new.eyes = Eyes::new(gpu, &on.cast()?, size(of), came).ok();
+            glass::looked(new.eyes.is_some());
         }
         new.all.cast::<IDCompositionVisual3>()?.SetOpacity2(ALMOST)?;
         Ok(new)
@@ -668,7 +669,8 @@ unsafe fn tell(calls: &Calls, picture: isize, these: &[Placed], all: &[Placed], 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Seen,
-    /// The same, and nothing shines through it: it's maximised, and draws all of itself the plain way.
+    /// The same, and nothing shines through it: it's maximised, and draws all of itself the plain way. Told apart for Liquid
+    /// alone, which has work with each picture; Acrylic is as it was.
     Solid,
     /// The colours behind our bar or dock (`Desk::strip`): only those lie over them, and the notch.
     /// They come and go as a menu opens, which would make its picture anew right then.
@@ -684,6 +686,7 @@ type Placed = (isize, (i32, i32, i32, i32), Kind);
 /// All of them, the topmost first.
 unsafe fn stack() -> Vec<Placed> {
     extern "system" fn each(hwnd: HWND, out: LPARAM) -> BOOL {
+        let solid = glass::liquid();
         // SAFETY: `out` is the list below, there for the whole call.
         unsafe {
             if IsWindowVisible(hwnd).as_bool() {
@@ -700,7 +703,7 @@ unsafe fn stack() -> Vec<Placed> {
                     Kind::Nothing
                 } else if one_of(&[w!("OpenNotchBarStrip"), w!("OpenNotchStrip")]) {
                     Kind::Strip
-                } else if !layered && IsZoomed(hwnd).as_bool() && !WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32).contains(WS_EX_NOREDIRECTIONBITMAP) {
+                } else if solid && !layered && IsZoomed(hwnd).as_bool() && !WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32).contains(WS_EX_NOREDIRECTIONBITMAP) {
                     Kind::Solid
                 } else {
                     Kind::Seen
