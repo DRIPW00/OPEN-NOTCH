@@ -1039,7 +1039,11 @@ impl Layer {
     /// It takes the place of `was`, which was never put there: what was new in that is so in this.
     fn instead(&mut self, was: &Layer) {
         match (&mut self.pixels, &was.pixels) {
-            (Some(now), Some(was)) => now.2 = canvas::around(&now.2, &was.2),
+            // (Its window may have been larger then.)
+            (Some(now), Some(was)) => {
+                let all = canvas::around(&now.2, &was.2);
+                now.2 = RECT { right: all.right.min(now.1.cx), bottom: all.bottom.min(now.1.cy), ..all };
+            }
             (None, Some(_)) => self.pixels = was.pixels,
             _ => {}
         }

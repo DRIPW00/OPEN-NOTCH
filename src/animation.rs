@@ -177,7 +177,7 @@ impl App {
     }
 
     /// The notch, or what's on it, is on its way somewhere. (Lights and colours that change don't count.)
-    fn slides(&self) -> bool {
+    pub(crate) fn slides(&self) -> bool {
         let there = [&self.width, &self.height, &self.hud_mix, &self.music_mix, &self.drop_mix, &self.song_in].iter().all(|s| s.is_settled());
         !there || !self.page_pos.is_settled() || self.fx.borrow().enters()
     }
