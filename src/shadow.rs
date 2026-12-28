@@ -53,6 +53,20 @@ pub(crate) fn corner(r: f32, room: f32) -> Corner {
     Corner { reach, power, lean: (8.0 * 0.5f32.powf(1.0 / power) - 4.0) / 3.0 }
 }
 
+/// `v` to the power of 0.4, a few times as fast as `powf`: a shadow asks for thousands in a frame. From a guess by the number's
+/// own exponent, made exact in two steps.
+fn two_fifths(v: f32) -> f32 {
+    if v <= 1e-12 {
+        return 0.0;
+    }
+    let (mut y, w) = (f32::from_bits((v.to_bits() as f32 * 0.4 + 0.6 * 1_064_866_805.0) as u32), v * v);
+    for _ in 0..2 {
+        let y4 = (y * y) * (y * y);
+        y -= (y4 * y - w) / (5.0 * y4);
+    }
+    y
+}
+
 impl Corner {
     /// How far a place is from its curve, where both sides have ended: `x` and `y` from where they did, both more than 0.
     fn distance(&self, x: f32, y: f32) -> f32 {
@@ -60,10 +74,10 @@ impl Corner {
             return length(x, y) - self.reach;
         }
         // The curve's own measure, made even by how fast it grows there: right to a twentieth of a pixel.
-        let half = self.power == 2.5;
-        let (a, b) = if half { (x * x.sqrt(), y * y.sqrt()) } else { (x.powf(self.power - 1.0), y.powf(self.power - 1.0)) };
+        let usual = self.power == 2.5;
+        let (a, b) = if usual { (x * x.sqrt(), y * y.sqrt()) } else { (x.powf(self.power - 1.0), y.powf(self.power - 1.0)) };
         let sum = a * x + b * y;
-        let far = sum.powf(1.0 / self.power);
+        let far = if usual { two_fifths(sum) } else { sum.powf(1.0 / self.power) };
         (far - self.reach) * sum / (far * length(a, b)).max(1e-6)
     }
 }
