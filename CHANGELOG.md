@@ -1,6 +1,6 @@
 # Changelog
 
-## Next
+## R2.3
 
 ### New
 - **Liquid**, a new material (Settings > Appearance > Material). Panels are a thick piece of clear glass: what's behind bends at the rim, the middle is frosted so text stays readable, and the edge catches the light, which follows the pointer. With Album art colours on, the cover's colours drift slowly through the glass while a song plays.
