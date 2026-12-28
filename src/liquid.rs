@@ -20,11 +20,13 @@ use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFrameP
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{E_FAIL, HMODULE};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{E_FAIL, HANDLE, HMODULE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::UI::Composition::Visual;
 
@@ -71,6 +73,14 @@ impl Look {
     /// Clear at the rim, calm in the middle. `s`: how large the screen's scaling makes things.
     pub(crate) fn new(s: f32) -> Look {
         Look { rim: 28.0 * s, bend: 40.0 * s, parted: 0.06, melt: 14.0 * s, shade: 0.45, vivid: 1.9, frost: 0.85, blur: 12.0 * s, grain: 1.5, light: [-0.55, -0.83], shine: 0.8, line: 1.1 * s, hues: [[0.0; 3]; 3], hued: 0.0, calm: 0.85, alone: false }
+    }
+}
+
+impl Look {
+    /// So far from a shape what's behind it can still be seen in it, px.
+    pub(crate) fn reach(&self) -> f32 {
+        let bent = self.bend.abs() * (1.0 + self.parted.abs());
+        bent.max(self.rim) + self.blur * 3.5 + 4.0 * LESS as f32
     }
 }
 
@@ -126,6 +136,111 @@ pub(crate) struct Gpu {
     smooth: ID3D11SamplerState,
     frame: ID3D11Buffer,
     kernel: ID3D11Buffer,
+    judge: Arc<Mutex<Judge>>,
+    /// Pictures are judged on another thread, by the same card: one at a time tells it what to do.
+    turns: ID3D11Multithread,
+}
+
+/// Tells whether two pictures are the same, without either leaving the graphics card.
+struct Judge {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext4,
+    turns: ID3D11Multithread,
+    corner: ID3D11VertexShader,
+    other: ID3D11PixelShader,
+    part: ID3D11Buffer,
+    any: ID3D11Query,
+    done: ID3D11Fence,
+    woken: HANDLE,
+    nth: u64,
+    /// Something has to be drawn on, so large.
+    on: Option<((u32, u32), ID3D11RenderTargetView)>,
+}
+
+// SAFETY: a D3D11 device's things may go from thread to thread; the context is only used within `turns`.
+unsafe impl Send for Judge {}
+
+impl Drop for Judge {
+    fn drop(&mut self) {
+        // SAFETY: made by us, not used again.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.woken) };
+    }
+}
+
+impl Judge {
+    /// Is anything another in that part of them (left, top, right, bottom)? None if that can't be told.
+    unsafe fn other(&mut self, a: &ID3D11Texture2D, b: &ID3D11Texture2D, part: [i32; 4]) -> Option<bool> {
+        /// A card that takes longer has other things to do: then it's as if it were another.
+        const LONG_MS: u32 = 30;
+        let (mut da, mut db) = (D3D11_TEXTURE2D_DESC::default(), D3D11_TEXTURE2D_DESC::default());
+        a.GetDesc(&mut da);
+        b.GetDesc(&mut db);
+        if (da.Width, da.Height) != (db.Width, db.Height) {
+            return Some(true);
+        }
+        let part = [part[0].max(0), part[1].max(0), part[2].min(da.Width as i32), part[3].min(da.Height as i32)];
+        let (w, h) = (part[2] - part[0], part[3] - part[1]);
+        if w <= 0 || h <= 0 {
+            return Some(false);
+        }
+        let (w, h) = ((w as u32).div_ceil(8), (h as u32).div_ceil(8));
+        let (a, b) = (seen(&self.device, a).ok()?, seen(&self.device, b).ok()?);
+        if self.on.as_ref().is_none_or(|on| on.0 .0 < w || on.0 .1 < h) {
+            let size = self.on.take().map_or((w, h), |on| (on.0 .0.max(w), on.0 .1.max(h)));
+            let how = D3D11_TEXTURE2D_DESC { Width: size.0, Height: size.1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_R8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, ..Default::default() };
+            let (mut on, mut draw) = (None, None);
+            self.device.CreateTexture2D(&how, None, Some(&mut on)).ok()?;
+            self.device.CreateRenderTargetView(&on?, None, Some(&mut draw)).ok()?;
+            self.on = Some((size, draw?));
+        }
+        let on = self.on.as_ref()?.1.clone();
+        self.nth += 1;
+        {
+            let _turn = Turn::take(&self.turns);
+            let c = &self.ctx;
+            c.UpdateSubresource(&self.part, 0, None, part.as_ptr().cast::<c_void>(), 0, 0);
+            c.PSSetShaderResources(0, Some(&[None, None, None]));
+            c.OMSetRenderTargets(Some(&[Some(on)]), None);
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c.VSSetShader(&self.corner, None);
+            c.PSSetShader(&self.other, None);
+            c.PSSetConstantBuffers(2, Some(&[Some(self.part.clone())]));
+            c.PSSetShaderResources(0, Some(&[a, b]));
+            c.Begin(&self.any);
+            c.Draw(3, 0);
+            c.End(&self.any);
+            c.PSSetShaderResources(0, Some(&[None, None, None]));
+            c.OMSetRenderTargets(None, None);
+            c.Signal(&self.done, self.nth).ok()?;
+            c.Flush();
+        }
+        self.done.SetEventOnCompletion(self.nth, self.woken).ok()?;
+        if WaitForSingleObject(self.woken, LONG_MS) != WAIT_OBJECT_0 {
+            return None;
+        }
+        let mut any = BOOL::default();
+        let _turn = Turn::take(&self.turns);
+        self.ctx.GetData(&self.any, Some((&raw mut any).cast()), size_of::<BOOL>() as u32, 0).ok()?;
+        Some(any.as_bool())
+    }
+}
+
+/// While it's there no other thread tells the card anything.
+struct Turn<'a>(&'a ID3D11Multithread);
+
+impl Turn<'_> {
+    unsafe fn take(turns: &ID3D11Multithread) -> Turn<'_> {
+        turns.Enter();
+        Turn(turns)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        // SAFETY: entered as it was made.
+        unsafe { self.0.Leave() };
+    }
 }
 
 impl Gpu {
@@ -147,7 +262,8 @@ impl Gpu {
         D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | alone, Some(&[D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx))?;
         let (device, ctx) = (device.ok_or(E_FAIL)?, ctx.ok_or(E_FAIL)?);
         // Windows hands frames over on a thread of its own.
-        let _ = ctx.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+        let turns: ID3D11Multithread = ctx.cast()?;
+        let _ = turns.SetMultithreadProtected(true);
         let winrt = CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)?.cast()?;
         let (mut corner, mut smooth) = (None, None);
         device.CreateVertexShader(include_bytes!("shaders/corner.cso"), None, Some(&mut corner))?;
@@ -163,11 +279,27 @@ impl Gpu {
             device.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: size as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut out))?;
             out.ok_or(E_FAIL.into())
         };
+        let corner = corner.ok_or(E_FAIL)?;
+        let (mut any, mut done) = (None, None);
+        device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_OCCLUSION_PREDICATE, MiscFlags: 0 }, Some(&mut any))?;
+        device.cast::<ID3D11Device5>()?.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut done)?;
+        let judge = Judge {
+            other: pixel(include_bytes!("shaders/other.cso"))?,
+            part: room(size_of::<[i32; 4]>())?,
+            any: any.ok_or(E_FAIL)?,
+            done: done.ok_or(E_FAIL)?,
+            woken: CreateEventW(None, false, false, None)?,
+            nth: 0,
+            on: None,
+            device: device.clone(), ctx: ctx.cast()?, turns: turns.clone(), corner: corner.clone(),
+        };
         Ok(Gpu {
+            judge: Arc::new(Mutex::new(judge)),
+            turns,
             quarter: pixel(include_bytes!("shaders/quarter.cso"))?,
             blur: pixel(include_bytes!("shaders/blur.cso"))?,
             glass: pixel(include_bytes!("shaders/glass.cso"))?,
-            corner: corner.ok_or(E_FAIL)?,
+            corner,
             smooth: smooth.ok_or(E_FAIL)?,
             frame: room(size_of::<Frame>())?,
             kernel: room(size_of::<Blur>())?,
@@ -292,6 +424,7 @@ impl Glass {
     /// These shapes, the picture of what's behind beginning at `from` (px from the pane's corner), `time` in seconds for
     /// colours that drift.
     pub(crate) unsafe fn paint(&mut self, gpu: &Gpu, forms: &[Form], look: &Look, from: (f32, f32), time: f32) -> Result<()> {
+        let _turn = Turn::take(&gpu.turns);
         let Some(back) = &mut self.back else { return Ok(()) };
         if back.blurred != look.blur {
             back.blurred = look.blur;
@@ -347,16 +480,21 @@ pub(crate) struct Eyes {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     _item: GraphicsCaptureItem,
-    /// The one that's shown: its picture is Windows' again once this goes.
-    shown: Option<Direct3D11CaptureFrame>,
-    /// The newest that's another, put there by a thread of Windows'.
+    /// What a thread of Windows' puts there.
     next: Arc<Mutex<Next>>,
     until: Option<Instant>,
     watch: Watch,
 }
 
 struct Next {
+    /// The one that's shown: its picture is Windows' again once this goes.
+    shown: Option<Direct3D11CaptureFrame>,
+    /// The newest, and whether it's another as far as it's looked at (`part`: left, top, right, bottom, px).
     frame: Option<Direct3D11CaptureFrame>,
+    told: bool,
+    part: [i32; 4],
+    /// Something there moves: so many aren't compared, they'll be others.
+    moves: u32,
     /// Nothing of the glass is to be seen: the newest is kept, and nobody told.
     unseen: bool,
     ended: bool,
@@ -382,9 +520,8 @@ pub(crate) enum Watch {
 
 impl Drop for Eyes {
     fn drop(&mut self) {
-        self.shown = None;
         if let Ok(mut n) = self.next.lock() {
-            (n.frame, n.ended) = (None, true);
+            (n.shown, n.frame, n.ended) = (None, None, true);
         }
         let _ = (self.session.Close(), self.pool.Close());
     }
@@ -397,8 +534,8 @@ impl Eyes {
         // One that's shown, one that's ready and one that's being made.
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&gpu.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, SizeInt32 { Width: size.0.max(1), Height: size.1.max(1) })?;
         let session = pool.CreateCaptureSession(&item)?;
-        let next = Arc::new(Mutex::new(Next { frame: None, unseen: false, ended: false }));
-        let (into, first) = (next.clone(), AtomicBool::new(true));
+        let next = Arc::new(Mutex::new(Next { shown: None, frame: None, told: false, part: [0, 0, i32::MAX, i32::MAX], moves: 0, unseen: false, ended: false }));
+        let (into, first, judge) = (next.clone(), AtomicBool::new(true), gpu.judge.clone());
         pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, _>::new(move |pool, _| {
             let (Ok(pool), Ok(mut n)) = (pool.ok(), into.lock()) else { return Ok(()) };
             if n.ended {
@@ -414,11 +551,26 @@ impl Eyes {
                 }
                 new |= other;
             }
-            let tell = new && !n.unseen;
-            drop(n);
-            if tell {
-                came();
+            if !new || n.unseen || n.told {
+                return Ok(()); // nobody looks, or it's told already that there's one
             }
+            // One comes whenever a window in it draws anything, wherever that is. So it's compared, unless the last ones were others.
+            let (shown, part) = (n.shown.clone(), n.part);
+            n.moves = n.moves.saturating_sub(1);
+            if let (Some(shown), Some(frame), 0) = (shown, n.frame.clone(), n.moves) {
+                drop(n);
+                let same = same(&judge, &shown, &frame, part);
+                let Ok(again) = into.lock() else { return Ok(()) };
+                n = again;
+                // Meanwhile it may have been taken, or more of it is looked at.
+                if n.ended || n.told || n.frame.is_none() || n.unseen || same && n.part == part && n.shown.as_ref() == Some(&shown) {
+                    return Ok(());
+                }
+                n.moves = MOVES;
+            }
+            n.told = true;
+            drop(n);
+            came();
             Ok(())
         }))?;
         let _ = session.SetIsCursorCaptureEnabled(false);
@@ -426,7 +578,7 @@ impl Eyes {
         let _ = session.SetMinUpdateInterval(APART.into());
         let _ = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
         session.StartCapture()?;
-        Ok(Eyes { pool, session, _item: item, shown: None, next, until: None, watch: Watch::Closely })
+        Ok(Eyes { pool, session, _item: item, next, until: None, watch: Watch::Closely })
     }
 
     /// It's for something out of sight now, or thin, or something that can be looked into.
@@ -434,9 +586,19 @@ impl Eyes {
         if std::mem::replace(&mut self.watch, how) != how {
             if let Ok(mut n) = self.next.lock() {
                 n.unseen = how == Watch::Unseen;
+                n.told |= !n.unseen && n.frame.is_some();
             }
             let _ = self.session.SetMinUpdateInterval(match how { Watch::Closely => APART, Watch::Thin => THIN, Watch::Unseen => UNSEEN }.into());
         }
+    }
+
+    /// Only this part of it is looked at (left, top, right, bottom, px): what's another elsewhere is of no interest.
+    pub(crate) fn only(&mut self, part: [i32; 4]) {
+        let Ok(mut n) = self.next.lock() else { return };
+        let more = part[0] < n.part[0] || part[1] < n.part[1] || part[2] > n.part[2] || part[3] > n.part[3];
+        n.part = part;
+        // One that was the same up to here may not be, further out.
+        n.told |= more && n.frame.is_some();
     }
 
     /// It was told that something else is there: what comes now isn't whole.
@@ -449,17 +611,34 @@ impl Eyes {
         self.until.is_some()
     }
 
-    /// The newest picture, if there's one since the last time.
+    /// The newest picture, if it's another than the one that's shown.
     pub(crate) unsafe fn look(&mut self) -> Option<ID3D11Texture2D> {
         if self.until.is_some_and(|t| Instant::now() < t) {
             return None;
         }
         self.until = None;
-        let frame = self.next.lock().ok()?.frame.take()?;
-        let picture = frame.Surface().ok()?.cast::<IDirect3DDxgiInterfaceAccess>().ok()?.GetInterface::<ID3D11Texture2D>().ok();
-        self.shown = Some(frame);
-        picture
+        let mut n = self.next.lock().ok()?;
+        if !std::mem::take(&mut n.told) {
+            return None;
+        }
+        n.shown = Some(n.frame.take()?);
+        n.shown.as_ref().and_then(texture)
     }
+}
+
+fn texture(of: &Direct3D11CaptureFrame) -> Option<ID3D11Texture2D> {
+    // SAFETY: what Windows says a surface is.
+    unsafe { of.Surface().ok()?.cast::<IDirect3DDxgiInterfaceAccess>().ok()?.GetInterface().ok() }
+}
+
+/// So many pictures after one that was another aren't compared.
+const MOVES: u32 = 8;
+
+/// Are they the same in that part? Not if it can't be told.
+fn same(judge: &Mutex<Judge>, a: &Direct3D11CaptureFrame, b: &Direct3D11CaptureFrame, part: [i32; 4]) -> bool {
+    let (Some(a), Some(b), Ok(mut judge)) = (texture(a), texture(b), judge.lock()) else { return false };
+    // SAFETY: both are held by their frames.
+    unsafe { judge.other(&a, &b, part) == Some(false) }
 }
 
 #[cfg(test)]

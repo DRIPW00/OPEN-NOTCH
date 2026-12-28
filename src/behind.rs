@@ -537,6 +537,14 @@ impl View {
         }
     }
 
+    /// Only this part of the screen, and so many px around it, is of interest to Liquid.
+    pub(crate) fn only(&mut self, part: RECT, more: i32) {
+        let of = self.layers.of;
+        if let Some(eyes) = &mut self.layers.eyes {
+            eyes.only([part.left - more - of.left, part.top - more - of.top, part.right + more - of.left, part.bottom + more - of.top]);
+        }
+    }
+
     /// Does it look for Liquid?
     pub(crate) fn looks(&self) -> bool {
         self.layers.eyes.is_some()

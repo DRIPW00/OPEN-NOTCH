@@ -502,6 +502,7 @@ impl Panes {
         pane.view.follow(maker, gpu, window, place)?;
         pane.cut(maker, factory, place)?;
         if let Some(gpu) = gpu {
+            pane.look_at();
             let _ = pane.view.sees(maker, gpu); // one may have come while it was out of sight
             if pane.pour(gpu).is_err() {
                 self.lose_gpu();
@@ -651,8 +652,18 @@ impl Pane {
         }
     }
 
+    /// It only looks at what its shapes show, and what's bent and blurred into them from beside.
+    unsafe fn look_at(&mut self) {
+        let (at, s) = (self.at, GetDpiForWindow(self.hwnd) as f32 / 96.0);
+        let within = rect(0.0, 0.0, (at.right - at.left) as f32, (at.bottom - at.top) as f32);
+        let Some(b) = self.shapes.iter().map(|s| s.bounds(&within)).filter(|b| b.0 < b.2 && b.1 < b.3).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))) else { return };
+        let look = look_of(s, f32::MAX, 0.0, LAMP);
+        self.view.only(RECT { left: at.left + b.0, top: at.top + b.1, right: at.left + b.2, bottom: at.top + b.3 }, look.reach().ceil() as i32);
+    }
+
     /// Liquid's next frame, if anything of it is another.
     unsafe fn next(&mut self, maker: &Maker, factory: &ID2D1Factory, gpu: &Gpu) {
+        self.look_at();
         let first = self.view.poured.is_none();
         let new = self.view.sees(maker, gpu).unwrap_or(false);
         let _ = self.pour(gpu);
@@ -694,7 +705,6 @@ impl Pane {
             return Ok(()); // slid away, or nothing on it: it's drawn as it comes back
         }
         let Some(p) = &mut self.view.poured else { return Ok(()) };
-        let (w, h) = ((at.right - at.left) as f32, (at.bottom - at.top) as f32);
         let forms: Vec<liquid::Form> = self.shapes.iter().take(liquid::FORMS).map(Shape::form).collect();
         let deep = self.shapes.iter().map(Shape::deep).fold(f32::MAX, f32::min);
         let look = look_of(s, deep, black, self.light);
@@ -702,6 +712,7 @@ impl Pane {
         let look = liquid::Look { hues, hued: hues_over(), ..look };
         let now: Drew = (forms, at, look, p.nth, if look.hued > 0.0 { time.to_bits() } else { 0 });
         if self.drawn.as_ref() != Some(&now) {
+            let (w, h) = ((at.right - at.left) as f32, (at.bottom - at.top) as f32);
             p.glass.fit((w.max(1.0) as u32, h.max(1.0) as u32))?;
             p.glass.draw(gpu, &now.0, &look, ((p.of.left - at.left) as f32, (p.of.top - at.top) as f32), time)?;
             self.drawn = Some(now);

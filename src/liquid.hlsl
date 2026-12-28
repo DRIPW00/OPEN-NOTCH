@@ -198,3 +198,24 @@ float4 glass(float4 pos : SV_Position) : SV_Target
     c = saturate(c) + (hash(floor(p)) - 0.5) * Tone.w / 255;
     return float4(saturate(c) * whole, whole);
 }
+
+// ---- Is it another picture?
+
+cbuffer Judge : register(b2)
+{
+    int4 Part; // which part of them counts, px
+}
+
+// Two pictures, a square of 8 x 8 pixels at a time: something is drawn only where they differ (liquid.rs asks whether anything was).
+float4 other(float4 pos : SV_Position) : SV_Target
+{
+    int2 from = Part.xy + int2(pos.xy) * 8, to = min(from + 8, Part.zw);
+    float most = 0;
+    [loop] for (int y = from.y; y < to.y; y++)
+        [loop] for (int x = from.x; x < to.x; x++) {
+            float3 by = abs(Sharp.Load(int3(x, y, 0)).rgb - Soft.Load(int3(x, y, 0)).rgb);
+            most = max(most, max(by.r, max(by.g, by.b)));
+        }
+    clip(most - 0.5 / 255.0);
+    return 1;
+}
