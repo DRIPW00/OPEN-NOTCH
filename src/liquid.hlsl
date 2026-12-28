@@ -158,6 +158,9 @@ float4 glass(float4 pos : SV_Position) : SV_Target
     c = lerp(c, c / (1 + c), More.w);
     c = saturate(dot(c, EYE) + (c - dot(c, EYE)) * Tone.y);
     c *= 1 - Tone.x * (1 - 0.3 * t * t);
+    // No lighter than white words can be read on (4.5 to 1), however clear it's set; at the rim there are none.
+    float bright = dot(c, EYE), top = lerp(0.44, 0.85, smoothstep(0.3, 1, t));
+    c *= min(1, (top * 0.7 + 0.3 * top * (1 - exp(-max(bright - top * 0.7, 0) / (top * 0.3)))) / max(bright, 1e-3) + step(bright, top * 0.7));
 
     [branch] if (Hues[0].a > 0)
     {
