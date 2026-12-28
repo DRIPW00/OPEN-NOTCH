@@ -79,6 +79,10 @@ impl App {
         if !rests {
             behind::stir();
             self.update_lyrics();
+        } else {
+            // The graphics card is the game's: Liquid's part of it goes, now or once the last of ours is hidden.
+            glass::rest();
+            self.rest_later();
         }
     }
 
