@@ -66,7 +66,11 @@ enum Spot {
 
 pub(crate) struct PrefsView {
     pub(crate) sheet: Sheet,
+    /// Where it's going to be with the next frame, and where the window is.
     at: (i32, i32),
+    placed: (i32, i32),
+    /// Something about it has changed: it's drawn with the next frame, however often that was so before.
+    stale: bool,
     pour: Pour,
     front: HWND,
     tab: Tab,
@@ -108,6 +112,30 @@ pub(crate) struct PrefsView {
     show: Option<String>,
     /// ... with how much longer, s.
     flash: Option<(String, f32)>,
+}
+
+/// What sliders were dragged for since the last frame: how glass looks, or how large the dock is.
+#[derive(Default)]
+pub(crate) struct Dragged {
+    glass: bool,
+    dock: bool,
+}
+
+/// What's on the page that's shown, and where it is (`aim_prefs`).
+struct Aimed {
+    tabs: Vec<&'static (Tab, &'static str, Icon, u32, &'static str)>,
+    at_tab: usize,
+    tops: Vec<f32>,
+    heads: Vec<(&'static str, f32)>,
+    groups: Vec<Group>,
+    laid: Laid,
+    far: f32,
+    /// Is the little screen there, and its parts.
+    little: bool,
+    mini_at: [f32; mini::PARTS],
+    /// How tall the layouts of your own are, and the large one of them.
+    own_h: f32,
+    big: (f32, f32),
 }
 
 /// What a click does: it has to end where it began.
@@ -211,6 +239,8 @@ impl App {
         Ok(PrefsView {
             sheet,
             at: ((m.left + m.right - size.0) / 2, (m.top + m.bottom - size.1) / 2),
+            placed: (0, 0),
+            stale: false,
             pour: Pour::new(),
             front: GetForegroundWindow(),
             tab: Tab::General,
@@ -254,18 +284,38 @@ impl App {
 
     /// What it shows may have changed.
     pub(crate) unsafe fn prefs_changed(&mut self) {
-        if self.prefs_view.is_some() {
-            let _ = self.draw_prefs();
+        if let Some(view) = &mut self.prefs_view {
+            view.stale = true;
             self.start_animation();
         }
     }
 
+    /// A click goes by where things are now.
+    unsafe fn prefs_fresh(&mut self) {
+        if self.prefs_view.as_ref().is_some_and(|v| v.stale) {
+            let _ = self.draw_prefs();
+        }
+    }
+
     pub(crate) unsafe fn step_prefs(&mut self, dt: f32) -> bool {
+        if self.prefs_view.as_ref().is_some_and(|v| v.stale) {
+            // It goes on its way with this frame, not the next.
+            if let Some(mut view) = self.prefs_view.take() {
+                self.aim_prefs(&mut view);
+                self.prefs_view = Some(view);
+            }
+        }
         let Some(view) = &mut self.prefs_view else { return false };
         let gliding = view.glide.step(dt);
         let still = view.tab_at.is_settled() && view.scroll.is_settled() && view.flash.is_none() && view.slides.values().all(Spring::is_settled);
-        if !view.pour.step(dt) && still && !gliding {
-            return false;
+        if !view.pour.step(dt) && still && !gliding && !view.stale {
+            // It's being dragged, and that's all.
+            let moves = view.at != view.placed;
+            if moves {
+                view.placed = view.at;
+                glass::move_window(view.sheet.hwnd, view.at);
+            }
+            return moves;
         }
         view.tab_at.step(dt);
         view.scroll.step(dt);
@@ -308,6 +358,7 @@ impl App {
 
     pub(crate) unsafe fn draw_prefs(&mut self) -> Result<()> {
         let Some(mut view) = self.prefs_view.take() else { return Ok(()) };
+        (view.stale, view.placed) = (false, view.at);
         gfx::moves(view.pour.moves() || !view.scroll.is_settled());
         let drawn = self.paint_prefs(&mut view);
         gfx::moves(false);
@@ -337,11 +388,8 @@ impl App {
         }
     }
 
-    unsafe fn paint_prefs(&self, view: &mut PrefsView) -> Result<()> {
-        let s = self.dpi_scale;
-        let fonts = &self.gfx.fonts;
-        let y = |v: f32| v * s;
-        let (ox, oy) = (MARGIN * s, MARGIN * s);
+    /// Where everything on it is going, by what the settings say now; and with that what's on the page.
+    unsafe fn aim_prefs(&self, view: &mut PrefsView) -> Aimed {
         let tabs = tabs(self.prefs.redesigned);
         if !tabs.iter().any(|t| t.0 == view.tab) {
             view.tab = Tab::General; // the desktop was just switched off
@@ -400,6 +448,20 @@ impl App {
             view.scroll.set_target(far, MOVE); // less of it than there was
         }
         view.far = far;
+        Aimed { tabs, at_tab, tops, heads, groups, laid, far, little, mini_at, own_h, big }
+    }
+
+    unsafe fn paint_prefs(&self, view: &mut PrefsView) -> Result<()> {
+        let s = self.dpi_scale;
+        let fonts = &self.gfx.fonts;
+        let y = |v: f32| v * s;
+        let (ox, oy) = (MARGIN * s, MARGIN * s);
+        let Aimed { tabs, at_tab, tops, heads, groups, laid, far, little, mini_at, own_h, big } = self.aim_prefs(view);
+        let finding = !view.query.blank();
+        let key = |what: &str, name: &str| format!("{what} {:?} {name}", view.tab);
+        let slide = |what: &str, name: &str| view.slides.get(&key(what, name)).map_or(0.0, |v| v.value / 100.0);
+        let fold = |row: &Row| slide("fold", &row.name).clamp(0.0, 1.0);
+        let made = self.prefs.own_tiles.get(view.own).filter(|_| self.prefs.has(Part::Tiles));
         let down = view.scroll.value;
         let mut spots: Vec<(D2D_RECT_F, Spot, bool)> = Vec::new();
         let mut large = view.canvas;
@@ -939,10 +1001,10 @@ impl App {
         if let Some((hx, hy)) = view.held {
             // Where the pointer was as this was said: a place in the window, which moves.
             let Some((x, y)) = at else { return };
-            let to = (view.at.0 + x as i32 - hx, view.at.1 + y as i32 - hy);
+            let to = (view.placed.0 + x as i32 - hx, view.placed.1 + y as i32 - hy);
             if to != view.at {
                 view.at = to;
-                glass::move_window(view.sheet.hwnd, to);
+                self.keep_going(); // there with the next frame: a mouse says a thousand times a second where it is
             }
             return;
         }
@@ -1005,6 +1067,7 @@ impl App {
     }
 
     unsafe fn prefs_down(&mut self, x: f32, y: f32) {
+        self.prefs_fresh();
         self.prefs_move(Some((x, y)));
         let s = self.dpi_scale;
         let Some(view) = &mut self.prefs_view else { return };
@@ -1051,6 +1114,7 @@ impl App {
     }
 
     unsafe fn prefs_up(&mut self, x: f32, y: f32) {
+        self.prefs_fresh();
         let Some(view) = &mut self.prefs_view else { return };
         view.glide.press(false);
         if view.held.take().is_some() {
@@ -1156,26 +1220,38 @@ impl App {
             Slide::DockLength => self.prefs.dock_len = if to == 0 { 0 } else { onepiece::LENGTHS.start() + to - 1 },
         }
         if (h, len) != (self.prefs.dock_h, self.prefs.dock_len) {
-            self.dock_changed();
-            self.watch_windows(); // the strip is as tall as the dock
-            self.prefs_changed();
+            self.dragged.dock = true;
+            self.keep_going();
         }
     }
 
     /// The transparency, as it's dragged: all that's glass is drawn in it at once.
     unsafe fn set_clear(&mut self, to: u32) {
-        if self.prefs.clear != to {
-            self.prefs.clear = to;
-            self.follow_looks();
-            let _ = (self.draw_menu(), self.draw_start());
+        if std::mem::replace(&mut self.prefs.clear, to) != to {
+            self.dragged.glass = true;
+            self.keep_going();
         }
     }
 
     /// The same for the rest of how glass looks.
     unsafe fn set_glass(&mut self, what: fn(&mut glass::Tuning) -> &mut u32, to: u32) {
         if std::mem::replace(what(&mut self.prefs.tuning), to) != to {
+            self.dragged.glass = true;
+            self.keep_going();
+        }
+    }
+
+    /// With the next frame: everything a slider changes, once, however many steps it went meanwhile.
+    pub(crate) unsafe fn follow_sliders(&mut self) {
+        let Dragged { glass, dock } = std::mem::take(&mut self.dragged);
+        if glass {
             self.follow_looks();
             let _ = (self.draw_menu(), self.draw_start());
+        }
+        if dock {
+            self.dock_changed();
+            self.watch_windows(); // the strip is as tall as the dock
+            self.prefs_changed();
         }
     }
 

@@ -89,7 +89,7 @@ impl App {
 
         // Only what's another than it was is drawn, and what was put there without this.
         let frame = t.done();
-        let parts = frame.changes(self.hwnd, self.spoiled.take());
+        let parts = frame.changes(self.hwnd, self.spoiled.take().as_slice());
         if let Err(error) = frame.draw(self.hwnd, &self.target, (self.bits, self.px_w), &parts) {
             // Rare, but if the drawing surface is lost, rebuild it and draw next frame.
             if error.code() == D2DERR_RECREATE_TARGET {
@@ -98,8 +98,8 @@ impl App {
             return Err(error);
         }
 
-        #[cfg(test)]
-        canvas::tests::compare(self.hwnd, &self.target, &parts, (rect_px.right, rect_px.bottom), self.bits, |_| {});
+        #[cfg(any(test, debug_assertions))]
+        canvas::check::compare(self.hwnd, &self.target, &parts, (rect_px.right, rect_px.bottom), self.bits, |_| {});
         self.aim_glide();
         self.fx_wake();
         self.painted = Some((self.px_w, self.px_h, self.line_up()));

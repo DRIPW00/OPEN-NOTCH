@@ -647,10 +647,10 @@ impl Canvas {
 
 impl Frame {
     /// Where it differs from what was drawn last on that window, and wherever `spoiled` says so. All of it if nothing was.
-    pub(crate) fn changes(&self, window: HWND, spoiled: Option<RECT>) -> Vec<RECT> {
+    pub(crate) fn changes(&self, window: HWND, spoiled: &[RECT]) -> Vec<RECT> {
         let found = LAST.with(|l| l.borrow().get(&(window.0 as isize)).map(|was| differ(&was.ops, &self.ops)));
         let Some(found) = found else { return vec![self.size] };
-        let out = few(found.into_iter().chain(spoiled), &self.size);
+        let out = few(found.into_iter().chain(spoiled.iter().copied()), &self.size);
         // Nearly all of it: then it's all of it, in one go.
         if out.iter().map(area).sum::<i64>() * 10 > area(&self.size) * 8 { vec![self.size] } else { out }
     }
@@ -768,6 +768,39 @@ struct Panel<'a> {
 /// A part of the panel's middle that's smaller, px, is drawn along with what's around it.
 const LEAST: i32 = 48;
 
+/// In debug builds (and in tests that ask for it): each time only a part of a window was drawn, is it what all of it would
+/// have been?
+#[cfg(any(test, debug_assertions))]
+pub(crate) mod check {
+    use super::*;
+
+    thread_local! {
+        pub(crate) static ON: Cell<bool> = const { Cell::new(!cfg!(test)) };
+    }
+
+    /// `px` are the pixels of a window, `w` x `h`; `then` does what else is done to them once they're drawn.
+    pub(crate) unsafe fn compare(window: HWND, target: &ID2D1DeviceContext, parts: &[RECT], (w, h): (i32, i32), px: *mut u32, then: impl FnOnce(&mut [u32])) {
+        if !ON.get() || parts.first().is_some_and(|p| area(p) == w as i64 * h as i64) {
+            return;
+        }
+        let now = std::slice::from_raw_parts_mut(px, (w * h) as usize);
+        let some = now.to_vec();
+        LAST.with(|l| {
+            let l = l.borrow();
+            let frame = l.get(&(window.0 as isize)).expect("just drawn");
+            frame.draw_to(target, (px, w), &[frame.size]).expect("drawn before");
+        });
+        then(now);
+        let wrong: Vec<usize> = (0..some.len()).filter(|i| some[*i] != now[*i]).collect();
+        if let (Some(first), Some(last)) = (wrong.first(), wrong.last()) {
+            let mut class = [0u16; 40];
+            let n = GetClassNameW(window, &mut class) as usize;
+            let at = |i: usize| (i as i32 % w, i as i32 / w);
+            panic!("{}: {} pixels are others, from {:?} to {:?}, the first {:08x} instead of {:08x}; drawn {parts:?}", String::from_utf16_lossy(&class[..n]), wrong.len(), at(*first), at(*last), some[*first], now[*first]);
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/canvas.rs"]
-pub(crate) mod tests;
+mod tests;

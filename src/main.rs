@@ -448,6 +448,7 @@ struct App {
     start: Option<start::Start>,
     /// Settings (prefs_view.rs), while it's open.
     prefs_view: Option<prefs_view::PrefsView>,
+    dragged: prefs_view::Dragged,
     /// The day picked in the calendar: (year, month, day).
     cal_day: Option<(i32, i32, i32)>,
     /// What Home shows under the time: 0 the date, then calendar::facts.
@@ -790,6 +791,7 @@ impl App {
             theirs: None,
             start: None,
             prefs_view: None,
+            dragged: Default::default(),
             cal_day: None,
             fact: 0,
             first: false,

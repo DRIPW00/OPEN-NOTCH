@@ -808,7 +808,9 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
 
             behind::WM_BEHIND if wparam.0 == 3 => {
-                if glass::see() {
+                behind::seen();
+                // While something moves each frame ends with that by itself.
+                if !with_app(|app| app.animating).unwrap_or(false) && glass::pour() {
                     with_app(|app| app.keep_going());
                 }
                 LRESULT(0)

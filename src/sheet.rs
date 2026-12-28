@@ -157,11 +157,17 @@ impl Sheet {
         let casts = |all: &[glass::Shape]| all.iter().filter(|s| s.casts).map(|s| (s.cut.outline, s.cut.up)).collect::<Vec<_>>();
         let (dpi, how) = (GetDpiForWindow(self.hwnd), shadow::on().then(glass::on));
         let how = how.map(|glass| (dpi, glass));
-        if self.cast.replace(how) != how || how.is_some() && casts(&shapes) != casts(&self.shapes.borrow()) {
+        if self.cast.replace(how) != how {
             canvas::forget(self.hwnd);
         }
+        let (was, now) = (casts(&self.shapes.borrow()), casts(&shapes));
         self.shapes.replace(shapes);
-        let parts = frame.changes(self.hwnd, None);
+        // Where one was that has moved, and where it is.
+        let moved: Vec<RECT> = if how.is_none() || was == now { Vec::new() } else {
+            let soft = shadow::soft(dpi as f32 / 96.0, 1.0);
+            was.iter().filter(|s| !now.contains(s)).chain(now.iter().filter(|s| !was.contains(s))).map(|(o, up)| o.shaded(*up, &soft)).collect()
+        };
+        let parts = frame.changes(self.hwnd, &moved);
         frame.draw(self.hwnd, target, (self.pixels(), self.size.0), &parts)?;
         if let (Some((dpi, glass)), false) = (how, parts.is_empty()) {
             // SAFETY: the bitmap that was just drawn on, this large.
@@ -169,8 +175,8 @@ impl Sheet {
             self.shade(pixels, dpi, glass, &parts);
         }
         self.new.set(parts.iter().fold(self.new.get(), |all, part| canvas::around(&all, part)));
-        #[cfg(test)]
-        canvas::tests::check(self, target, &parts, how);
+        #[cfg(any(test, debug_assertions))]
+        canvas::check::compare(self.hwnd, target, &parts, self.size, self.pixels(), |px| if let Some((dpi, glass)) = how { self.shade(px, dpi, glass, &[self.all()]) });
         Ok(())
     }
 

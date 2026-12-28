@@ -8,7 +8,6 @@ use super::*;
 use std::arch::x86_64::*;
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
-use windows::core::Interface;
 
 pub(crate) enum Fill {
     /// One colour, so solid.

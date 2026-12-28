@@ -88,6 +88,14 @@ impl Outline {
         corner(self.r, (self.w / 2.0).min(self.top.map_or(self.h - self.shoulder, |t| (self.h - t) / 2.0)))
     }
 
+    /// The pixels its shadow and itself can be on. `up`: it stands on the bottom of a sheet this tall.
+    pub(crate) fn shaded(&self, up: Option<f32>, look: &ShadowLook) -> RECT {
+        let by = look.reach() + self.shoulder + 1.0;
+        let (top, bottom) = (self.top.unwrap_or(0.0) - by, self.h + by);
+        let (top, bottom) = up.map_or((top, bottom), |tall| (tall - bottom, tall - top));
+        RECT { left: (self.cx - self.w / 2.0 - by).floor() as i32, top: top.floor() as i32, right: (self.cx + self.w / 2.0 + by).ceil() as i32, bottom: bottom.ceil() as i32 }
+    }
+
     /// Signed distance from (x, y) to the outline: > 0 outside, < 0 inside, so the shadow
     /// hugs the shape the same distance all the way round: round bottom corners, and the
     /// curve where each top corner flares out into the screen edge.
@@ -260,6 +268,10 @@ pub(crate) fn cast(pixels: &mut [u32], width: usize, shape: &Outline, up: Option
     let (low, high) = (shape.top.map_or(shape.shoulder, |t| t + r) + 1.0, shape.h - r - 1.0);
     let (flat0, flat1) = ((shape.cx - shape.w / 2.0 + round).ceil().max(0.0) as usize, (shape.cx + shape.w / 2.0 - round).floor().max(0.0) as usize);
     let mut sides: Vec<f32> = Vec::new();
+    // It's the same on both sides: a pixel's twin there, if it falls on a pixel.
+    let twin = (2.0 * shape.cx).fract() == 0.0;
+    let twin = |x: usize| if twin { (2.0 * shape.cx) as i64 - 1 - x as i64 } else { -1 };
+    let mut left: Vec<f32> = vec![0.0; x1 - x0];
     for (y, row) in pixels.chunks_exact_mut(width).enumerate().take(least(part.bottom)).skip(least(part.top)) {
         let mid = y as f32 + 0.5;
         let here = turn(mid);
@@ -294,7 +306,16 @@ pub(crate) fn cast(pixels: &mut [u32], width: usize, shape: &Outline, up: Option
                 x = flat1; // all its own
                 continue;
             }
-            put(x, if same { sides[x - x0] } else if !straight && x >= flat0 && x < flat1 { flat } else { ink(x, here, there) });
+            put(x, if same {
+                sides[x - x0]
+            } else if !straight && x >= flat0 && x < flat1 {
+                flat
+            } else {
+                let t = twin(x);
+                let a = if t >= x0 as i64 && t < x as i64 && !(t as usize >= flat0 && (t as usize) < flat1) { left[t as usize - x0] } else { ink(x, here, there) };
+                left[x - x0] = a;
+                a
+            });
             x += 1;
         }
     }

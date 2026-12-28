@@ -60,6 +60,7 @@ impl App {
     /// happens.)
     pub(crate) unsafe fn drawn(&mut self) {
         let _ = KillTimer(Some(self.hwnd), DRAW_TIMER);
+        DREW.set(None);
         if self.open_now().nothing() && frame::drawing_kept() {
             self.rest_drawing();
             glass::rest();
@@ -89,10 +90,17 @@ unsafe fn trim() {
     windows::Win32::System::Com::CoFreeUnusedLibrariesEx(SURE_MS, None);
 }
 
+thread_local! {
+    static DREW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
 /// Something is being drawn on this thread: what that takes stays for a while.
 pub(crate) fn drew() {
+    /// Told Windows this lately, it needn't be told again with every frame.
+    const LATELY: Duration = Duration::from_millis(300);
     let notch = window::NOTCH_HWND.with(|h| h.get());
-    if notch != 0 {
+    if notch != 0 && DREW.get().is_none_or(|t| t.elapsed() > LATELY) {
+        DREW.set(Some(Instant::now()));
         // SAFETY: our own window; setting it again only puts it off.
         unsafe { SetTimer(Some(HWND(notch as *mut _)), DRAW_TIMER, KEEP_MS, None) };
     }

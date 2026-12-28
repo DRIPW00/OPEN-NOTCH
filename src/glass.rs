@@ -194,7 +194,7 @@ pub(crate) unsafe fn tune(to: Tuning) {
         for pane in all.values_mut() {
             let _ = pane.view.refrost(maker);
             if let Some(gpu) = gpu {
-                let _ = pane.pour(gpu, 0.0);
+                let _ = pane.pour(gpu);
             }
         }
         let _ = maker.commit();
@@ -399,11 +399,11 @@ pub(crate) unsafe fn step(dt: f32) -> bool {
         let Ok(mut p) = p.try_borrow_mut() else { return false };
         let p = &mut *p;
         let mut left = false;
-        if let Some((maker, factory)) = &p.maker {
+        if let Some((maker, _)) = &p.maker {
             for pane in p.all.values_mut() {
                 left |= pane.view.tidy(maker);
-                if let Some(gpu) = p.gpu.as_ref().filter(|_| pane.view.looks()) {
-                    left |= pane.next(maker, factory, gpu, dt);
+                if pane.view.looks() {
+                    left |= pane.aim(dt); // it's drawn with that once, wherever its window goes meanwhile (`pour`)
                 }
             }
         }
@@ -503,7 +503,7 @@ impl Panes {
         pane.cut(maker, factory, place)?;
         if let Some(gpu) = gpu {
             let _ = pane.view.sees(maker, gpu); // one may have come while it was out of sight
-            if pane.pour(gpu, 0.0).is_err() {
+            if pane.pour(gpu).is_err() {
                 self.lose_gpu();
             }
         }
@@ -651,30 +651,22 @@ impl Pane {
         }
     }
 
-    /// Liquid's next frame, if anything of it is another. True while the light is on its way.
-    unsafe fn next(&mut self, maker: &Maker, factory: &ID2D1Factory, gpu: &Gpu, dt: f32) -> bool {
+    /// Liquid's next frame, if anything of it is another.
+    unsafe fn next(&mut self, maker: &Maker, factory: &ID2D1Factory, gpu: &Gpu) {
         let first = self.view.poured.is_none();
         let new = self.view.sees(maker, gpu).unwrap_or(false);
-        let moves = self.pour(gpu, dt).unwrap_or(false);
+        let _ = self.pour(gpu);
         if new && first {
             // Now it's there, and what was before it goes, in the same frame.
             let place = self.at;
             let _ = self.cut(maker, factory, place);
             let _ = maker.commit();
         }
-        moves
     }
 
-    /// Draw Liquid, unless it's as it was. True while the light is on its way.
-    unsafe fn pour(&mut self, gpu: &Gpu, dt: f32) -> Result<bool> {
-        let (at, s, black) = (self.at, GetDpiForWindow(self.hwnd) as f32 / 96.0, self.black());
-        let seen = self.seen();
-        self.view.watch(if !seen { liquid::Watch::Unseen } else if self.shapes.iter().map(Shape::deep).fold(0.0, f32::max) < 90.0 * s { liquid::Watch::Thin } else { liquid::Watch::Closely });
-        if !seen {
-            return Ok(false); // slid away, or nothing on it: it's drawn as it comes back
-        }
-        let Some(p) = &mut self.view.poured else { return Ok(false) };
-        // The light follows the pointer while that's on it, more so the further it's from the middle.
+    /// The light follows the pointer while that's on it, more so the further it's from the middle. True while it's on its way.
+    unsafe fn aim(&mut self, dt: f32) -> bool {
+        let at = self.at;
         let (mut pointer, mut to) = (POINT::default(), LAMP);
         let (w, h) = ((at.right - at.left) as f32, (at.bottom - at.top) as f32);
         if GetCursorPos(&mut pointer).is_ok() && (at.left..at.right).contains(&pointer.x) && (at.top..at.bottom).contains(&pointer.y) {
@@ -690,9 +682,22 @@ impl Pane {
             light = to;
         }
         self.light = light;
+        light != to
+    }
+
+    /// Draw Liquid, unless it's as it was.
+    unsafe fn pour(&mut self, gpu: &Gpu) -> Result<()> {
+        let (at, s, black) = (self.at, GetDpiForWindow(self.hwnd) as f32 / 96.0, self.black());
+        let seen = self.seen();
+        self.view.watch(if !seen { liquid::Watch::Unseen } else if self.shapes.iter().map(Shape::deep).fold(0.0, f32::max) < 90.0 * s { liquid::Watch::Thin } else { liquid::Watch::Closely });
+        if !seen {
+            return Ok(()); // slid away, or nothing on it: it's drawn as it comes back
+        }
+        let Some(p) = &mut self.view.poured else { return Ok(()) };
+        let (w, h) = ((at.right - at.left) as f32, (at.bottom - at.top) as f32);
         let forms: Vec<liquid::Form> = self.shapes.iter().take(liquid::FORMS).map(Shape::form).collect();
         let deep = self.shapes.iter().map(Shape::deep).fold(f32::MAX, f32::min);
-        let look = look_of(s, deep, black, light);
+        let look = look_of(s, deep, black, self.light);
         let (hues, time) = theme::flows();
         let look = liquid::Look { hues, hued: hues_over(), ..look };
         let now: Drew = (forms, at, look, p.nth, if look.hued > 0.0 { time.to_bits() } else { 0 });
@@ -701,7 +706,7 @@ impl Pane {
             p.glass.draw(gpu, &now.0, &look, ((p.of.left - at.left) as f32, (p.of.top - at.top) as f32), time)?;
             self.drawn = Some(now);
         }
-        Ok(light != to)
+        Ok(())
     }
 }
 
@@ -774,15 +779,17 @@ pub(crate) unsafe fn gpu_came() -> bool {
     })
 }
 
-/// There are new pictures of what's behind. True while there's more to do (`step`).
-pub(crate) unsafe fn see() -> bool {
-    behind::seen();
+/// Draw all of Liquid that's another than it was: what's behind it, its light, or its shape. At the end of each frame of an
+/// animation, and as new pictures of what's behind come (`behind::WM_BEHIND`) while there's none. True if the light has
+/// somewhere to go (`step`).
+pub(crate) unsafe fn pour() -> bool {
     PANES.with(|p| {
         let Ok(mut p) = p.try_borrow_mut() else { return false };
         let Panes { maker: Some((maker, factory)), gpu: Some(gpu), all, .. } = &mut *p else { return false };
         let mut left = false;
         for pane in all.values_mut().filter(|p| p.view.looks()) {
-            left |= pane.next(maker, factory, gpu, 0.0);
+            pane.next(maker, factory, gpu);
+            left |= pane.aim(0.0);
         }
         if !gpu.alive() {
             p.lose_gpu();
@@ -797,7 +804,7 @@ pub(crate) unsafe fn flow() {
         let Ok(mut p) = p.try_borrow_mut() else { return };
         let Panes { gpu: Some(gpu), all, .. } = &mut *p else { return };
         for pane in all.values_mut().filter(|p| p.view.looks()) {
-            let _ = pane.pour(gpu, 0.0);
+            let _ = pane.pour(gpu);
         }
     });
 }

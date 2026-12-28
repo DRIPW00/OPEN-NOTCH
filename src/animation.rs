@@ -209,6 +209,7 @@ impl App {
         let first = self.last_frame.replace(now).is_none();
         let dt = dt * self.pace();
 
+        self.follow_sliders();
         let fading = self.step_theme(dt) | glass::step(dt);
         // Before the notch, whose end of it moves along.
         let dock = self.step_dock(dt);
@@ -233,6 +234,7 @@ impl App {
         }
         self.frames = self.frames.wrapping_add(1);
         let bar_moving = self.step_bar(dt) | dock | self.step_peek(dt) | self.step_menu(dt) | self.step_start(dt) | self.step_prefs(dt) | self.step_grab(dt) | self.step_tiles(dt);
+        glass::pour();
 
         self.card_out &= self.hovered || self.dropping || self.in_settings || !(self.width.is_settled() && self.height.is_settled());
         if !bar_moving && !fading && !self.stale && self.still() {
