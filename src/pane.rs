@@ -316,7 +316,7 @@ impl App {
                 if whole {
                     window::hold_top(true);
                 }
-                Ok(Pane { hwnd, state, all, whole, screen: m, work: info.rcWork, speed: settings::SPEEDS[self.prefs.speed].1, _grain: grain, _frost: frost, _target: target, maker })
+                Ok(Pane { hwnd, state, all, whole, screen: m, work: info.rcWork, speed: self.pace(), _grain: grain, _frost: frost, _target: target, maker })
             }
             Err(e) => {
                 let _ = DestroyWindow(hwnd);

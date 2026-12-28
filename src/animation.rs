@@ -176,6 +176,12 @@ impl App {
         }
     }
 
+    /// The notch, or what's on it, is on its way somewhere. (Lights and colours that change don't count.)
+    fn slides(&self) -> bool {
+        let there = [&self.width, &self.height, &self.hud_mix, &self.music_mix, &self.drop_mix, &self.song_in].iter().all(|s| s.is_settled());
+        !there || !self.page_pos.is_settled() || self.fx.borrow().enters()
+    }
+
     /// Nothing on the notch is moving.
     fn still(&self) -> bool {
         self.width.is_settled()
@@ -201,7 +207,7 @@ impl App {
             None => 1.0 / self.refresh_hz,
         };
         let first = self.last_frame.replace(now).is_none();
-        let dt = dt * settings::SPEEDS[self.prefs.speed].1; // Settings > Appearance > Animation speed
+        let dt = dt * self.pace();
 
         let fading = self.step_theme(dt) | glass::step(dt);
         // Before the notch, whose end of it moves along.
@@ -221,7 +227,9 @@ impl App {
             row.step(dt);
         }
         if draw {
+            gfx::moves(self.fancy() && self.slides());
             let _ = self.render();
+            gfx::moves(false);
         }
         self.frames = self.frames.wrapping_add(1);
         let bar_moving = self.step_bar(dt) | dock | self.step_peek(dt) | self.step_menu(dt) | self.step_start(dt) | self.step_prefs(dt) | self.step_grab(dt) | self.step_tiles(dt);

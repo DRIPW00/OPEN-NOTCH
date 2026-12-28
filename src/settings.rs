@@ -51,6 +51,8 @@ pub struct Prefs {
     pub material: usize,
     /// Settings > Appearance > Shape: a pill floating clear of the edge instead of a notch.
     pub pill: bool,
+    /// Settings > Appearance > Motion: nothing moves while Windows' animation effects are off.
+    pub follow_motion: bool,
     /// How much Acrylic lets through, %.
     pub clear: u32,
     /// Settings > Appearance: the rest of how glass looks.
@@ -315,7 +317,7 @@ impl Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, clear: CLEAR, tuning: crate::glass::Tuning::USUAL, off: Vec::new(), redesigned: true, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, dock_h: 0, dock_len: 0, own_tiles: Vec::new(), pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, start_look: 0, overview: 0, glass: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
+        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, follow_motion: true, clear: CLEAR, tuning: crate::glass::Tuning::USUAL, off: Vec::new(), redesigned: true, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, dock_h: 0, dock_len: 0, own_tiles: Vec::new(), pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, start_look: 0, overview: 0, glass: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
     }
 }
 
@@ -536,6 +538,7 @@ impl Prefs {
                 "eq" => prefs.eq = choice(v, EQ_STYLES, 0),
                 // They were numbers: 1 was Mica, 3 Liquid glass. Acrylic is the nearest to both.
                 "material" => prefs.material = crate::glass::IN_FILE.iter().position(|n| *n == v.trim()).unwrap_or(matches!(v.trim(), "1" | "2" | "3") as usize),
+                "motion" => prefs.follow_motion = v.trim() != "always",
                 "blur" => prefs.tuning.blur = percent(v),
                 "saturation" => prefs.tuning.vivid = percent(v),
                 "grain" => prefs.tuning.grain = percent(v),
@@ -634,7 +637,7 @@ impl Prefs {
         let off = PARTS.iter().filter(|p| self.off.contains(&p.0)).map(|p| p.1).collect::<Vec<_>>().join(",");
         let looks = format!("material={}\nshape={}\nclear={}\noff={off}\n", crate::glass::IN_FILE[self.material.min(crate::glass::IN_FILE.len() - 1)], if self.pill { "pill" } else { "notch" }, self.clear);
         let t = self.tuning;
-        let looks = looks + &[("blur", t.blur), ("saturation", t.vivid), ("grain", t.grain), ("refraction", t.bend), ("edge_light", t.shine)].iter().filter(|v| v.1 != 50).map(|v| format!("{}={}\n", v.0, v.1)).collect::<String>();
+        let looks = looks + if self.follow_motion { "" } else { "motion=always\n" } + &[("blur", t.blur), ("saturation", t.vivid), ("grain", t.grain), ("refraction", t.bend), ("edge_light", t.shine)].iter().filter(|v| v.1 != 50).map(|v| format!("{}={}\n", v.0, v.1)).collect::<String>();
         let glass = if self.glass.is_empty() { String::new() } else { format!("glass={}\n", self.glass) };
         let theirs = match self.their_hiding { crate::dock::Hides::Off => "", crate::dock::Hides::On => "taskbar_hides=on\n", crate::dock::Hides::Held => "taskbar_hides=held\n" };
         let own = if self.own_tiles.is_empty() { String::new() } else { format!("own_tiles={}\n", crate::tiles::text(&self.own_tiles)) };

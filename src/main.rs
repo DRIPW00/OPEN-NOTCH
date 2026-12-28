@@ -939,6 +939,8 @@ impl App {
             shadow_canvas: Vec::new(),
         };
         glass::set_clear(app.prefs.clear);
+        gfx::one_cut(app.prefs.classic);
+        look::see_motion();
         glass::tune(app.prefs.tuning);
         glass::choose(if app.fancy() { app.prefs.material } else { 0 });
         app.judge_calls();

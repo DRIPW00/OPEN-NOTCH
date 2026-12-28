@@ -245,7 +245,10 @@ impl App {
                         switch("Windows transparency effects", "System setting for the Windows Start menu, taskbar and menus.", quick::transparency(), Action::Transparency),
                     ]),
                     group("Colour and shadow", colours),
-                    group("Motion", vec![menu("Animation speed", "", &SPEEDS, p.speed, Action::Speed)]),
+                    group("Motion", vec![
+                        menu("Animation speed", "", &SPEEDS, p.speed, Action::Speed),
+                        switch("Follow Windows animation effects", "When they are off in Windows, OpenNotch changes without motion.", p.follow_motion, Action::FollowMotion).words("reduce motion accessibility"),
+                    ]),
                 ]
             }
             Tab::Open => {

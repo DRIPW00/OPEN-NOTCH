@@ -276,7 +276,7 @@ impl App {
         if let Some((a, b)) = x {
             t.PushAxisAlignedClip(&rect(a, origin.Y - 6.0, b, origin.Y + 2.0 * half_h + 6.0), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
-        t.DrawTextLayout(origin, layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        t.DrawTextLayout(origin, layout, brush, gfx::laid());
         if x.is_some() {
             t.PopAxisAlignedClip();
         }
@@ -295,11 +295,11 @@ impl App {
         let origin = Vector2 { X: cx - width / 2.0, Y: cy - half_h };
         self.brush.SetOpacity(alpha);
         self.brush.SetColor(&rgb(UNSUNG, 1.0));
-        t.DrawTextLayout(origin, layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        t.DrawTextLayout(origin, layout, brush, gfx::laid());
         if sung > 0.0 {
             t.PushAxisAlignedClip(&rect(origin.X, origin.Y, origin.X + sung.min(*width), cy + half_h), D2D1_ANTIALIAS_MODE_ALIASED);
             self.brush.SetColor(&rgb(mix(0xFFFFFF, AWAY, 1.0 - near), 1.0));
-            t.DrawTextLayout(origin, layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            t.DrawTextLayout(origin, layout, brush, gfx::laid());
             t.PopAxisAlignedClip();
         }
         t.SetTransform(outer);

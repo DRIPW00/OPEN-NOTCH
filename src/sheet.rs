@@ -320,7 +320,7 @@ impl Tone {
     /// The colours now.
     fn now(&self) -> Colours {
         let k = (self.mix.value / 100.0).clamp(0.0, 1.0);
-        std::array::from_fn(|i| std::array::from_fn(|c| self.from[i][c] + (self.to[i][c] - self.from[i][c]) * k))
+        std::array::from_fn(|i| theme::turning(self.from[i], self.to[i], k))
     }
 
     /// The colours it's heading for, or has.
@@ -514,6 +514,7 @@ const WAKE_S: f32 = 0.05;
 const RISE: f32 = 14.0;
 /// ...and it's all gone this soon when the panel goes.
 const DRAIN_S: f32 = 0.09;
+const ALL_IN_S: f32 = WAKE_S + look::ENTER_S + 16.0 * look::STAGGER_S;
 /// It lets go of what it hangs from between these parts of its way.
 const LETS_GO: (f32, f32) = (0.5, 0.95);
 
@@ -555,13 +556,17 @@ impl Pour {
 
     /// True while it, or what's in it, moves.
     pub(crate) fn step(&mut self, dt: f32) -> bool {
-        const ALL_IN_S: f32 = WAKE_S + look::ENTER_S + 16.0 * look::STAGGER_S;
-        let moving = !self.across.is_settled() || !self.down.is_settled() || self.age < ALL_IN_S;
+        let moving = self.moves();
         self.across.step(dt);
         self.down.step(dt);
         self.age += dt;
         self.going = self.going.map(|t| t + dt);
         moving
+    }
+
+    /// Is it, or what's in it, on its way?
+    pub(crate) fn moves(&self) -> bool {
+        !self.across.is_settled() || !self.down.is_settled() || self.age < ALL_IN_S
     }
 
     /// The tab was changed, say: what's in it comes in again.
@@ -642,12 +647,11 @@ impl App {
             t.FillRectangle(&all, brush);
             return;
         }
-        let stops: Vec<D2D1_GRADIENT_STOP> = colours.iter().enumerate().map(|(i, c)| D2D1_GRADIENT_STOP { position: (i as f32 + 0.5) / STOPS as f32, color: colour(*c) }).collect();
-        let Ok(stops) = t.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
-        let across = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: 0.0, Y: 0.0 }, endPoint: Vector2 { X: size.0 as f32, Y: 0.0 } };
-        let Ok(paint) = t.CreateLinearGradientBrush(&across, None, &stops) else { return };
-        paint.SetOpacity(solid);
-        t.FillRectangle(&all, &paint);
+        let (w, h) = (size.0.max(1) as u32, size.1.max(1) as u32);
+        let px = theme::along(&colours, w as usize, h as usize);
+        if let Ok(image) = gfx::picture(t, px.as_ptr().cast(), w, h) {
+            t.DrawBitmap(&image, Some(&all), solid, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+        }
     }
 
     /// Draw on a sheet, from empty.

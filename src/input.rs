@@ -352,6 +352,8 @@ impl App {
                 self.hold_look(self.prefs.classic != (k == 1));
                 self.prefs.classic = k == 1;
                 self.prefs.save();
+                gfx::one_cut(self.prefs.classic);
+                self.drop_drawing(); // with the fonts
                 self.update_theme();
                 self.follow_looks();
                 self.update_banner();
@@ -368,6 +370,11 @@ impl App {
                 self.prefs.save();
                 self.set_bar_mode(self.covered && !self.hovered);
                 self.check_covered();
+                return self.redraw();
+            }
+            Action::FollowMotion => {
+                self.prefs.follow_motion = !self.prefs.follow_motion;
+                self.prefs.save();
                 return self.redraw();
             }
             Action::Speed(k) => {

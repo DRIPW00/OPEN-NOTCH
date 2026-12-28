@@ -773,7 +773,9 @@ impl App {
 
     pub(crate) unsafe fn draw_start(&mut self) -> Result<()> {
         let Some(mut start) = self.start.take() else { return Ok(()) };
+        gfx::moves(start.pour.moves() || !start.scroll.is_settled());
         let drawn = self.paint_start(&mut start);
+        gfx::moves(false);
         self.start = Some(start);
         drawn
     }

@@ -1,6 +1,7 @@
 //! Drawing helpers for the notch: icons (vector, from SVG path data), text and album art.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::hash_map::{Entry, HashMap};
 
 use windows::core::{w, Interface, Result};
@@ -26,6 +27,28 @@ pub fn rgb(hex: u32, alpha: f32) -> D2D1_COLOR_F {
         b: (hex & 0xFF) as f32 / 255.0,
         a: alpha,
     }
+}
+
+thread_local! {
+    static MOVES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What's drawn from here on is on its way somewhere (or it isn't any more). Direct2D puts words on whole rows of pixels,
+/// which makes them sharp at rest and jump from row to row as they move.
+pub fn moves(on: bool) {
+    MOVES.set(on);
+}
+
+/// How words are laid on: exactly where they are while they move.
+pub fn laid() -> D2D1_DRAW_TEXT_OPTIONS {
+    if MOVES.get() { D2D1_DRAW_TEXT_OPTIONS_NO_SNAP } else { D2D1_DRAW_TEXT_OPTIONS_NONE }
+}
+
+/// Classic has one cut of Windows' font for all sizes, as it always had. (Before anything is drawn with: `frame::drawing`.)
+static ONE_CUT: AtomicBool = AtomicBool::new(false);
+
+pub fn one_cut(on: bool) {
+    ONE_CUT.store(on, Ordering::Relaxed);
 }
 
 /// Is it one that has colours of its own, or makes the one before it?
@@ -432,7 +455,7 @@ impl Gfx {
 
     pub unsafe fn text(&self, target: &ID2D1RenderTarget, text: &str, format: &IDWriteTextFormat, r: D2D_RECT_F, brush: &ID2D1Brush) {
         let wide: Vec<u16> = text.encode_utf16().collect();
-        target.DrawText(&wide, format, &r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        target.DrawText(&wide, format, &r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | laid(), DWRITE_MEASURING_MODE_NATURAL);
     }
 
     /// Like `text`, for what people write: emoji in their colours. Drawing one of those takes
@@ -543,6 +566,10 @@ pub unsafe fn rounded_image(target: &ID2D1RenderTarget, image: &ID2D1Bitmap, x: 
     target.FillRoundedRectangle(&r, &brush);
 }
 
+/// Up to here, and from there on, design px.
+const SMALL: f32 = 10.0;
+const LARGE: f32 = 18.0;
+
 unsafe fn make_fonts(dwrite: &IDWriteFactory, s: f32) -> Result<Fonts> {
     let make_in = |family: windows::core::PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| -> Result<IDWriteTextFormat> {
         let format = dwrite.CreateTextFormat(
@@ -563,7 +590,10 @@ unsafe fn make_fonts(dwrite: &IDWriteFactory, s: f32) -> Result<Fonts> {
         format.SetTrimming(&trimming, &sign)?;
         Ok(format)
     };
-    let make = |size, weight, align| make_in(w!("Segoe UI Variable Text"), size, weight, align);
+    // Windows' font has three cuts: open and sturdy for small print, fine and close for headings, and one between.
+    let one = ONE_CUT.load(Ordering::Relaxed);
+    let cut = |size: f32| if one || size > SMALL && size < LARGE { w!("Segoe UI Variable Text") } else if size <= SMALL { w!("Segoe UI Variable Small") } else { w!("Segoe UI Variable Display") };
+    let make = |size, weight, align| make_in(cut(size), size, weight, align);
     let leading = DWRITE_TEXT_ALIGNMENT_LEADING;
     Ok(Fonts {
         title: make(15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, leading)?,

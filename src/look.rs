@@ -97,6 +97,11 @@ impl Fx {
         }
     }
 
+    /// Things are still coming in.
+    pub(crate) fn enters(&self) -> bool {
+        self.entered < ENTER_DONE_S || self.list < ENTER_DONE_S
+    }
+
     pub(crate) fn settled(&self) -> bool {
         self.entered >= ENTER_DONE_S
             && self.list >= ENTER_DONE_S
@@ -261,7 +266,25 @@ pub(crate) fn neighbour(c: [f32; 3]) -> [f32; 3] {
     [0.0f32, 4.0, 2.0].map(|shift| min + d * (((h + shift).rem_euclid(6.0) - 3.0).abs() - 1.0).clamp(0.0, 1.0))
 }
 
+/// Windows' own "Animation effects" are off.
+static STILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Then everything is where it goes at once: this much faster, nothing is seen of the way there.
+const AT_ONCE: f32 = 14.0;
+
+/// Ask Windows, at first and whenever a setting of its changes.
+pub(crate) unsafe fn see_motion() {
+    let mut on = windows::core::BOOL(1);
+    if SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut on).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok() {
+        STILL.store(!on.as_bool(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl App {
+    /// How much faster than usual everything moves (Settings > Appearance > Motion).
+    pub(crate) fn pace(&self) -> f32 {
+        if self.prefs.follow_motion && self.fancy() && STILL.load(std::sync::atomic::Ordering::Relaxed) { AT_ONCE } else { settings::SPEEDS[self.prefs.speed].1 }
+    }
+
     /// The new look is on (Settings > Appearance > Style).
     pub(crate) fn fancy(&self) -> bool {
         !self.prefs.classic
@@ -576,6 +599,7 @@ impl App {
     /// The material, as set now; draw everything in it.
     pub(crate) unsafe fn follow_looks(&mut self) {
         glass::set_clear(self.prefs.clear);
+        gfx::one_cut(self.prefs.classic);
         glass::tune(self.prefs.tuning);
         self.follow_shadows();
         glass::choose(if self.fancy() { self.prefs.material } else { 0 });

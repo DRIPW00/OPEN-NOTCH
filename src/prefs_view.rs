@@ -308,7 +308,9 @@ impl App {
 
     pub(crate) unsafe fn draw_prefs(&mut self) -> Result<()> {
         let Some(mut view) = self.prefs_view.take() else { return Ok(()) };
+        gfx::moves(view.pour.moves() || !view.scroll.is_settled());
         let drawn = self.paint_prefs(&mut view);
+        gfx::moves(false);
         self.prefs_view = Some(view);
         drawn
     }

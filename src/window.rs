@@ -790,6 +790,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
             // Windows' colours, or its transparency.
             WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                look::see_motion();
                 with_app(|app| app.follow_looks());
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }

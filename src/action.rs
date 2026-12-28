@@ -176,6 +176,8 @@ pub(crate) enum Action {
     Shape(usize),
     /// Settings: a part of ours, on or off.
     Part(Part),
+    /// Settings > Appearance > Motion: whether Windows' own setting counts.
+    FollowMotion,
     /// Settings > Appearance > Animation speed option.
     Speed(usize),
     /// Settings > Music > Hide when paused option (index into PAUSED_HIDE).

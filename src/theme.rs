@@ -35,6 +35,11 @@ fn between(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * k)
 }
 
+/// The same for a colour that turns into another over time: mixed as light, or the way there would be dull.
+pub(crate) fn turning(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] {
+    if a == b || k <= 0.0 { a } else if k >= 1.0 { b } else { between(a.map(to_light), b.map(to_light), k).map(from_light) }
+}
+
 /// Colours that only say whose page or dial it is follow the cover; those with a meaning (red, the
 /// camera's green, the microphone's orange, a brand's) stay.
 pub(crate) fn instead(hex: u32) -> Option<[f32; 3]> {
@@ -101,19 +106,21 @@ pub(crate) fn colours_of(pixels: &[u8]) -> ([[f32; 3]; 2], [f32; 3]) {
         return (NONE.two, NONE.bright);
     }
     let far = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>();
+    let seen: Vec<[f32; 3]> = all.iter().map(|c| as_seen(*c)).collect();
     // The first middle is any pixel; each other is the one furthest from those there are.
-    let mut mids = vec![all[all.len() / 2]];
+    let mut mids = vec![all.len() / 2];
     while mids.len() < 4 {
-        let least = |p: &[f32; 3]| mids.iter().map(|m| far(*p, *m)).fold(f32::MAX, f32::min);
-        let next = all.iter().copied().max_by(|a, b| least(a).total_cmp(&least(b))).unwrap_or_default();
-        mids.push(next);
+        let least = |p: usize| mids.iter().map(|m| far(seen[p], seen[*m])).fold(f32::MAX, f32::min);
+        mids.push((0..all.len()).max_by(|a, b| least(*a).total_cmp(&least(*b))).unwrap_or(0));
     }
+    let mut mids: Vec<[f32; 3]> = mids.into_iter().map(|i| all[i]).collect();
     let mut count = [0.0f32; 4];
     for _ in 0..8 {
         let mut sums = [[0.0f32; 3]; 4];
         count = [0.0; 4];
-        for p in &all {
-            let i = (0..4).min_by(|a, b| far(*p, mids[*a]).total_cmp(&far(*p, mids[*b]))).unwrap_or(0);
+        let there: [[f32; 3]; 4] = std::array::from_fn(|i| as_seen(mids[i]));
+        for (p, seen) in all.iter().zip(&seen) {
+            let i = (0..4).min_by(|a, b| far(*seen, there[*a]).total_cmp(&far(*seen, there[*b]))).unwrap_or(0);
             count[i] += 1.0;
             (0..3).for_each(|c| sums[i][c] += p[c]);
         }
@@ -125,7 +132,7 @@ pub(crate) fn colours_of(pixels: &[u8]) -> ([[f32; 3]; 2], [f32; 3]) {
     let best = |score: &dyn Fn(usize) -> f32| (0..4).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap_or(0);
     // A strong colour counts for more than a grey as large.
     let first = best(&|i| count[i] * (0.15 + strong(mids[i])));
-    let second = best(&|i| if i == first { -1.0 } else { count[i].sqrt() * (0.1 + strong(mids[i])) * far(mids[i], mids[first]).sqrt() });
+    let second = best(&|i| if i == first { -1.0 } else { count[i].sqrt() * (0.1 + strong(mids[i])) * far(as_seen(mids[i]), as_seen(mids[first])).sqrt() });
     ([deep(mids[first], DEEP[0]), deep(mids[second], DEEP[1])], lit(mids[first]))
 }
 
@@ -175,8 +182,7 @@ fn blend<R>(size: (u32, u32), at: [f32; 4], two: [[f32; 3]; 2], with: impl FnOnc
                 let k = k * k * (3.0 - 2.0 * k); // no edge where it begins or ends
                 for (c, to) in to.iter_mut().enumerate() {
                     let v = ends[0][c] + (ends[1][c] - ends[0][c]) * k;
-                    let v = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
-                    to.push((v * 255.0 * 256.0) as u16);
+                    to.push((from_light(v) * 255.0 * 256.0) as u16);
                 }
             }
             to
@@ -207,6 +213,20 @@ fn blend<R>(size: (u32, u32), at: [f32; 4], two: [[f32; 3]; 2], with: impl FnOnc
         all.push((key, px));
         done
     })
+}
+
+fn from_light(v: f32) -> f32 {
+    if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// A colour as the eye has it: how light, and how far to red or green and to yellow or blue. Two that look as unlike are as far
+/// apart there, which red, green and blue don't do. (Björn Ottosson's OKLab, which is in the public domain.)
+fn as_seen(c: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = c.map(to_light);
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    [0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s, 1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s, 0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s]
 }
 
 fn to_light(v: f32) -> f32 {
@@ -257,9 +277,31 @@ impl Theme {
         }
         self.way.step(dt);
         let (a, b, k) = (self.from, self.to, (self.way.value / 100.0).clamp(0.0, 1.0));
-        NOW.set(if self.way.is_settled() { b } else { Shades { on: a.on + (b.on - a.on) * k, two: [0, 1].map(|i| between(a.two[i], b.two[i], k)), bright: between(a.bright, b.bright, k) } });
+        NOW.set(if self.way.is_settled() { b } else { Shades { on: a.on + (b.on - a.on) * k, two: [0, 1].map(|i| turning(a.two[i], b.two[i], k)), bright: turning(a.bright, b.bright, k) } });
         true
     }
+}
+
+/// Colours along a strip, evenly spaced, as pixels: from middle to middle, each rounded by the grain, or so slow a change
+/// shows as stripes.
+pub(crate) fn along(colours: &[[f32; 3]], w: usize, h: usize) -> Vec<u32> {
+    let n = colours.len();
+    let mut px = vec![0xFF00_0000u32; w * h];
+    let row: Vec<[u16; 3]> = (0..w).map(|x| {
+        let at = ((x as f32 + 0.5) / w as f32 * n as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+        let i = (at as usize).min(n.saturating_sub(2));
+        between(colours[i], colours[(i + 1).min(n - 1)], at - i as f32).map(|v| (v.clamp(0.0, 1.0) * 255.0 * 256.0) as u16)
+    }).collect();
+    GRAIN.with(|grain| {
+        for (y, line) in px.chunks_exact_mut(w.max(1)).enumerate() {
+            let grain = &grain[y % TILE * TILE..][..TILE];
+            for (x, (p, c)) in line.iter_mut().zip(&row).enumerate() {
+                let one = |v: u16| ((v as u32 + grain[x % TILE] as u32) >> 8).min(255);
+                *p = 0xFF00_0000 | one(c[0]) << 16 | one(c[1]) << 8 | one(c[2]);
+            }
+        }
+    });
+    px
 }
 
 impl App {

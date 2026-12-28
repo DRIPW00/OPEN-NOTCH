@@ -403,3 +403,7 @@ impl Eyes {
         picture
     }
 }
+
+#[cfg(test)]
+#[path = "tests/liquid.rs"]
+mod tests;

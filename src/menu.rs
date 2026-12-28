@@ -563,7 +563,9 @@ impl App {
 
     pub(crate) unsafe fn draw_menu(&mut self) -> Result<()> {
         let Some(mut menu) = self.menu.take() else { return Ok(()) };
+        gfx::moves(menu.pour.moves());
         let drawn = self.paint_menu(&mut menu);
+        gfx::moves(false);
         self.menu = Some(menu);
         drawn
     }
