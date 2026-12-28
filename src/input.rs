@@ -338,6 +338,12 @@ impl App {
                 }
                 return self.follow_looks();
             }
+            Action::Corners(k) => {
+                self.hold_look(self.prefs.soft_corners != (k == 1));
+                self.prefs.soft_corners = k == 1;
+                self.prefs.save();
+                return self.follow_looks();
+            }
             Action::Part(part) => return self.switch_part(part),
             Action::AiBars => {
                 let on = self.prefs.ai_bars();

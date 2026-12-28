@@ -16,7 +16,64 @@ pub(crate) struct Outline {
     pub(crate) top: Option<f32>,
 }
 
+/// Settings > Appearance > Corners: they begin further out and bend gently at first, as a continuous curve, instead of going
+/// from straight to round at once. In the new look only, and on the thread that draws.
+pub(crate) fn soften(on: bool) {
+    SOFT.set(on);
+}
+
+thread_local! {
+    static SOFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How a corner of ours goes. Everything that draws one, cuts one out or measures from one asks here, so they agree.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Corner {
+    /// So far from the corner the sides stop being straight.
+    pub(crate) reach: f32,
+    /// How round it is: |x|^power + |y|^power. 2 is a circle.
+    pub(crate) power: f32,
+    /// How far along the sides its curve (a cubic one) leans, as a part of `reach`.
+    pub(crate) lean: f32,
+}
+
+/// A corner of radius `r` with this much `room` for it on both sides.
+pub(crate) fn corner(r: f32, room: f32) -> Corner {
+    /// A continuous one of the same size to the eye goes this much further, with this power: nowhere more than a pixel
+    /// from the circle at the card's size.
+    const FURTHER: f32 = 1.28;
+    const POWER: f32 = 2.5;
+    let round = Corner { reach: r, power: 2.0, lean: BEZIER_CIRCLE };
+    if r <= 0.0 || room <= r || !SOFT.get() {
+        return round;
+    }
+    let reach = (r * FURTHER).min(room);
+    let power = 2.0 + (POWER - 2.0) * ((reach / r - 1.0) / (FURTHER - 1.0)).min(1.0);
+    // It goes through the same point half way round.
+    Corner { reach, power, lean: (8.0 * 0.5f32.powf(1.0 / power) - 4.0) / 3.0 }
+}
+
+impl Corner {
+    /// How far a place is from its curve, where both sides have ended: `x` and `y` from where they did, both more than 0.
+    fn distance(&self, x: f32, y: f32) -> f32 {
+        if self.power <= 2.0 {
+            return length(x, y) - self.reach;
+        }
+        // The curve's own measure, made even by how fast it grows there: right to a twentieth of a pixel.
+        let half = self.power == 2.5;
+        let (a, b) = if half { (x * x.sqrt(), y * y.sqrt()) } else { (x.powf(self.power - 1.0), y.powf(self.power - 1.0)) };
+        let sum = a * x + b * y;
+        let far = sum.powf(1.0 / self.power);
+        (far - self.reach) * sum / (far * length(a, b)).max(1e-6)
+    }
+}
+
 impl Outline {
+    /// Its round corners, the bottom ones or all four.
+    pub(crate) fn corner(&self) -> Corner {
+        corner(self.r, (self.w / 2.0).min(self.top.map_or(self.h - self.shoulder, |t| (self.h - t) / 2.0)))
+    }
+
     /// Signed distance from (x, y) to the outline: > 0 outside, < 0 inside, so the shadow
     /// hugs the shape the same distance all the way round: round bottom corners, and the
     /// curve where each top corner flares out into the screen edge.
@@ -24,9 +81,11 @@ impl Outline {
         let ax = (x - self.cx).abs(); // the shape is mirror-symmetric
         let half = self.w / 2.0;
         // The body: a box hanging from the top, round bottom corners.
-        let qx = ax - (half - self.r);
-        let qy = self.top.map_or(y - (self.h - self.r), |top| (y - (top + self.h) / 2.0).abs() - ((self.h - top) / 2.0 - self.r));
-        let body = length(qx.max(0.0), qy.max(0.0)) + qx.max(qy).min(0.0) - self.r;
+        let round = self.corner();
+        let r = round.reach;
+        let qx = ax - (half - r);
+        let qy = self.top.map_or(y - (self.h - r), |top| (y - (top + self.h) / 2.0).abs() - ((self.h - top) / 2.0 - r));
+        let body = if qx > 0.0 && qy > 0.0 { round.distance(qx, qy) } else { qx.max(qy) - r };
         if self.shoulder <= 0.0 {
             return body;
         }
@@ -169,8 +228,9 @@ pub(crate) fn cast(pixels: &mut [u32], width: usize, shape: &Outline, up: Option
     };
     // Between the round corners a row beside it is like the next, and above and below it each
     // pixel like its neighbour: only the corners are worked out one by one.
-    let round = shape.r.max(1.0) + 1.0;
-    let (low, high) = (shape.top.map_or(shape.shoulder, |t| t + shape.r) + 1.0, shape.h - shape.r - 1.0);
+    let r = shape.corner().reach;
+    let round = r.max(1.0) + 1.0;
+    let (low, high) = (shape.top.map_or(shape.shoulder, |t| t + r) + 1.0, shape.h - r - 1.0);
     let (flat0, flat1) = ((shape.cx - shape.w / 2.0 + round).ceil().max(0.0) as usize, (shape.cx + shape.w / 2.0 - round).floor().max(0.0) as usize);
     let mut sides: Vec<f32> = Vec::new();
     for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
@@ -183,7 +243,7 @@ pub(crate) fn cast(pixels: &mut [u32], width: usize, shape: &Outline, up: Option
         let ease = if shape.top.is_some() { 1.0 } else { (here / (shape.shoulder + 2.0 * look.sigma)).clamp(0.0, 1.0) };
         let there = turn(mid - look.drop * ease * ease * (3.0 - 2.0 * ease));
         // Rows between the round corners are only its own in the middle.
-        let straight = here < shape.h - shape.r && here > shape.top.map_or(0.0, |t| t + shape.r);
+        let straight = here < shape.h - r && here > shape.top.map_or(0.0, |t| t + r);
         let same = here > low && here < high && there > low && there < high;
         if same && sides.is_empty() {
             sides = (x0..x1).map(|x| if x >= skip0 && x < skip1 { -1.0 } else { ink(x, here, there) }).collect();

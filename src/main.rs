@@ -940,6 +940,7 @@ impl App {
         };
         glass::set_clear(app.prefs.clear);
         gfx::one_cut(app.prefs.classic);
+        shadow::soften(app.prefs.soft_corners && app.fancy());
         look::see_motion();
         glass::tune(app.prefs.tuning);
         glass::choose(if app.fancy() { app.prefs.material } else { 0 });

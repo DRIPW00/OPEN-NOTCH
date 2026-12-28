@@ -742,12 +742,12 @@ pub(crate) fn rest() {
 impl Shape {
     /// Its outline as the shader has it.
     fn form(&self) -> liquid::Form {
-        let (o, m) = (&self.cut.outline, &self.at);
+        let (o, m, corner) = (&self.cut.outline, &self.at, self.cut.outline.corner());
         liquid::Form {
             turn: [m.M11, m.M12, m.M21, m.M22],
             at: [m.M31, m.M32, o.cx, o.w / 2.0],
-            size: [o.h, o.r.max(0.5), o.shoulder, o.top.unwrap_or(0.0)],
-            how: [self.cut.up.unwrap_or(-1.0), self.cut.ends as u8 as f32, o.top.is_some() as u8 as f32, 0.0],
+            size: [o.h, corner.reach.max(0.5), o.shoulder, o.top.unwrap_or(0.0)],
+            how: [self.cut.up.unwrap_or(-1.0), self.cut.ends as u8 as f32, o.top.is_some() as u8 as f32, corner.power],
         }
     }
 
@@ -800,10 +800,11 @@ const UP: f32 = 4096.0;
 /// The way around an outline, in pieces: from where, two points that bend it, to where. Bent, as
 /// arcs couldn't be turned and flipped with the rest; they're a circle's to 1/4000 of its size.
 fn outline(o: &Outline) -> Vec<[(f32, f32); 4]> {
-    const K: f32 = 0.552_285;
+    const K: f32 = BEZIER_CIRCLE;
     let half = o.w / 2.0;
     let (l, r, top) = (o.cx - half, o.cx + half, o.top.unwrap_or(-UP));
-    let round = o.r.min(half).min((o.h - top) / 2.0).max(0.0);
+    let corner = Outline { r: o.r.min(half).min((o.h - top) / 2.0).max(0.0), ..*o }.corner();
+    let round = corner.reach;
     let mut all = Vec::with_capacity(12);
     let mut at = (l + if o.top.is_some() { round } else { 0.0 }, top);
     let mut go = |a: Option<((f32, f32), (f32, f32))>, to: (f32, f32)| {
@@ -811,7 +812,7 @@ fn outline(o: &Outline) -> Vec<[(f32, f32); 4]> {
         all.push([at, a, b, to]);
         at = to;
     };
-    let k = round * (1.0 - K);
+    let k = round * (1.0 - corner.lean);
     if o.top.is_some() {
         go(None, (r - round, top));
         go(Some(((r - k, top), (r, top + k))), (r, top + round));

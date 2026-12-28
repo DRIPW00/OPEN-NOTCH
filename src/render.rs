@@ -333,8 +333,9 @@ impl App {
             return sheet::pill(&self.factory, rect(left, 0.0, right, h), self.corner_radius());
         }
         let shoulder = (self.shoulder() * s).min(h / 2.0); // smaller on the thin bar
-        let r = self.corner_radius();
-        let (ks, kr) = (BEZIER_CIRCLE * shoulder, BEZIER_CIRCLE * r);
+        let corner = shadow::corner(self.corner_radius(), (w / 2.0).min(h - shoulder));
+        let r = corner.reach;
+        let (ks, kr) = (BEZIER_CIRCLE * shoulder, corner.lean * r);
 
         let pt = |x: f32, y: f32| Vector2 { X: x, Y: y };
         let curve = |p1, p2, p3| D2D1_BEZIER_SEGMENT { point1: p1, point2: p2, point3: p3 };

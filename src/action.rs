@@ -174,6 +174,8 @@ pub(crate) enum Action {
     /// ...and into GLASSES: all of the glass in one go.
     Glass(usize),
     Shape(usize),
+    /// Settings > Appearance > Corners: index into CORNERS.
+    Corners(usize),
     /// Settings: a part of ours, on or off.
     Part(Part),
     /// Settings > Appearance > Motion: whether Windows' own setting counts.
