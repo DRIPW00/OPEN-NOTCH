@@ -157,7 +157,6 @@ pub(crate) struct Group {
 
 /// The names in this window of what's only a number in the settings; Classic and the file have their own.
 const LOOKS: [&str; 2] = ["Modern", "Classic"];
-const CORNERS: [&str; 2] = ["Round", "Continuous"];
 const SPEEDS: [&str; settings::SPEEDS.len()] = ["Slow (0.7×)", "Normal", "Fast (1.4×)", "Very fast (2×)", "3×", "5×", "10×"];
 const PAUSED: [&str; settings::PAUSED_HIDE.len()] = ["Never", "After 10 seconds", "After 30 seconds", "After 1 minute", "After 5 minutes"];
 /// By their place in `shortcuts::SHORTCUTS`.
@@ -213,7 +212,6 @@ impl App {
                     return vec![group("Notch", notch), group("Motion", vec![menu("Animation speed", "", &SPEEDS, p.speed, Action::Speed)])];
                 }
                 notch.insert(0, pills("Shape", "", &settings::SHAPES, p.pill as usize, Action::Shape));
-                notch.insert(1, pills("Corners", "", &CORNERS, p.soft_corners as usize, Action::Corners).words("round continuous curve squircle"));
                 let glassy = matches!(p.material, glass::ACRYLIC | glass::LIQUID);
                 let made_of = if glassy && behind::blind() {
                     "Glass isn't supported by this version of Windows. Black is used."

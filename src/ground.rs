@@ -53,7 +53,6 @@ impl Box_ {
             if !end.round || d >= end.deep || end.deep <= 0.0 {
                 return 0;
             }
-            // By a circle: any other corner of ours is fuller than one this deep.
             let up = end.deep - d.max(0.0);
             (end.deep - (end.deep * end.deep - up * up).max(0.0).sqrt() + 1.0).ceil() as i32
         };

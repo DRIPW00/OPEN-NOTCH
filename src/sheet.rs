@@ -488,10 +488,9 @@ pub(crate) fn median(mut v: Vec<f32>) -> f32 {
 /// (not where it reaches the screen's corner).
 pub(crate) unsafe fn island(factory: &ID2D1Factory, s: f32, (x0, x1): (f32, f32), depth: f32, corner: f32, ends: (bool, bool), up: Option<f32>) -> Result<ID2D1PathGeometry> {
     let out = (SHOULDER * s).min(depth / 2.0);
-    let corner = shadow::corner((corner * s).min(depth / 2.0), ((x1 - x0) / 2.0).min(depth - out));
-    let (r, kr) = (corner.reach, corner.lean);
+    let r = (corner * s).min(depth / 2.0);
     let p = |x: f32, y: f32| Vector2 { X: x, Y: up.map_or(y, |h| h - y) };
-    let key = Key::new(40).f(&[x0, x1, depth, out, r, kr, up.unwrap_or(-1.0), ends.0 as u8 as f32, ends.1 as u8 as f32]);
+    let key = Key::new(40).f(&[x0, x1, depth, out, r, up.unwrap_or(-1.0), ends.0 as u8 as f32, ends.1 as u8 as f32]);
     canvas::path(key, || {
     let path = factory.CreatePathGeometry()?;
     let sink = path.Open()?;
@@ -501,14 +500,14 @@ pub(crate) unsafe fn island(factory: &ID2D1Factory, s: f32, (x0, x1): (f32, f32)
         sink.BeginFigure(p(x0 - out, 0.0), D2D1_FIGURE_BEGIN_FILLED);
         curve(p(x0 - out + k * out, 0.0), p(x0, out - k * out), p(x0, out));
         sink.AddLine(p(x0, depth - r));
-        curve(p(x0, depth - r + kr * r), p(x0 + r - kr * r, depth), p(x0 + r, depth));
+        curve(p(x0, depth - r + k * r), p(x0 + r - k * r, depth), p(x0 + r, depth));
     } else {
         sink.BeginFigure(p(x0, 0.0), D2D1_FIGURE_BEGIN_FILLED);
         sink.AddLine(p(x0, depth));
     }
     if ends.1 {
         sink.AddLine(p(x1 - r, depth));
-        curve(p(x1 - r + kr * r, depth), p(x1, depth - r + kr * r), p(x1, depth - r));
+        curve(p(x1 - r + k * r, depth), p(x1, depth - r + k * r), p(x1, depth - r));
         sink.AddLine(p(x1, out));
         curve(p(x1, out - k * out), p(x1 + out - k * out, 0.0), p(x1 + out, 0.0));
     } else {
@@ -542,7 +541,7 @@ impl Body {
     fn within(&self) -> ground::Box_ {
         let r = &self.r;
         let most = ((r.right - r.left).min(r.bottom - r.top) / 2.0).max(0.0);
-        let end = |v: f32| ground::End { deep: shadow::corner(v.abs().min(most), most).reach.max(v.abs().min(most)), round: v >= 0.0 };
+        let end = |v: f32| ground::End { deep: v.abs().min(most), round: v >= 0.0 };
         let ends = [end(self.top), end(self.bottom)];
         match self.up {
             None => ground::Box_ { r: *r, ends },
@@ -554,11 +553,8 @@ impl Body {
         let r = &self.r;
         let most = ((r.right - r.left).min(r.bottom - r.top) / 2.0).max(0.0);
         let (a, b) = (self.top.clamp(-most, most), self.bottom.clamp(0.0, most));
-        // All of them alike: the shadow and the glass know one kind (`cut`). What flares out is a quarter round.
-        let room = if a >= 0.0 { most } else { ((r.right - r.left) / 2.0).min(r.bottom - r.top + a) };
-        let (top, bottom) = (if a >= 0.0 { shadow::corner(a, room) } else { shadow::Corner { reach: a, power: 2.0, lean: BEZIER_CIRCLE } }, shadow::corner(b, room));
-        let (a, b, k, kb) = (top.reach, bottom.reach, top.lean, bottom.lean);
-        canvas::path(Key::new(41).f(&[r.left, r.top, r.right, r.bottom, a, b, k, kb, self.up.unwrap_or(-1.0)]), || {
+        let k = BEZIER_CIRCLE;
+        canvas::path(Key::new(41).f(&[r.left, r.top, r.right, r.bottom, a, b, self.up.unwrap_or(-1.0)]), || {
         let path = factory.CreatePathGeometry()?;
         let sink = path.Open()?;
         let p = |x: f32, y: f32| Vector2 { X: x, Y: self.up.map_or(y, |h| h - y) };
@@ -567,9 +563,9 @@ impl Body {
         sink.AddLine(p(r.right - a, r.top));
         turn(p(r.right - a + a * k, r.top), p(r.right, r.top + a.abs() * (1.0 - k)), p(r.right, r.top + a.abs()));
         sink.AddLine(p(r.right, r.bottom - b));
-        turn(p(r.right, r.bottom - b + b * kb), p(r.right - b + b * kb, r.bottom), p(r.right - b, r.bottom));
+        turn(p(r.right, r.bottom - b + b * k), p(r.right - b + b * k, r.bottom), p(r.right - b, r.bottom));
         sink.AddLine(p(r.left + b, r.bottom));
-        turn(p(r.left + b - b * kb, r.bottom), p(r.left, r.bottom - b + b * kb), p(r.left, r.bottom - b));
+        turn(p(r.left + b - b * k, r.bottom), p(r.left, r.bottom - b + b * k), p(r.left, r.bottom - b));
         sink.AddLine(p(r.left, r.top + a.abs()));
         turn(p(r.left, r.top + a.abs() * (1.0 - k)), p(r.left + a - a * k, r.top), p(r.left + a, r.top));
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);

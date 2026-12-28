@@ -130,7 +130,7 @@ impl App {
         t.SetTransform(&self.shape_at());
         // Round below, and above flared out into the edge, or as round.
         let flare = if self.pill() { 0.0 } else { (self.shoulder() * self.dpi_scale).min(depth / 2.0) };
-        let round = ground::End { deep: shadow::corner(self.corner_radius(), (along / 2.0).min(if self.pill() { depth / 2.0 } else { depth - flare })).reach, round: true };
+        let round = ground::End { deep: self.corner_radius(), round: true };
         let above = if self.pill() { round } else { ground::End { deep: flare, round: false } };
         self.fill_shape(t, brush, &notch.clone().into(), ground::Box_ { r: rect(mid - along / 2.0, 0.0, mid + along / 2.0, depth), ends: [above, round] });
     }
@@ -305,14 +305,13 @@ impl App {
             return sheet::pill(&self.factory, rect(left, 0.0, right, h), self.corner_radius());
         }
         let shoulder = (self.shoulder() * s).min(h / 2.0); // smaller on the thin bar
-        let corner = shadow::corner(self.corner_radius(), (w / 2.0).min(h - shoulder));
-        let r = corner.reach;
-        let (ks, kr) = (BEZIER_CIRCLE * shoulder, corner.lean * r);
+        let r = self.corner_radius();
+        let (ks, kr) = (BEZIER_CIRCLE * shoulder, BEZIER_CIRCLE * r);
 
         let pt = |x: f32, y: f32| Vector2 { X: x, Y: y };
         let curve = |p1, p2, p3| D2D1_BEZIER_SEGMENT { point1: p1, point2: p2, point3: p3 };
 
-        canvas::path(Key::new(43).f(&[left, right, h, shoulder, r, kr]), || {
+        canvas::path(Key::new(43).f(&[left, right, h, shoulder, r]), || {
         let geometry = self.factory.CreatePathGeometry()?;
         let sink = geometry.Open()?;
         sink.BeginFigure(pt(left - shoulder, 0.0), D2D1_FIGURE_BEGIN_FILLED);

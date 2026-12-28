@@ -98,7 +98,7 @@ its left or right edge); the pages go round in a loop, and it opens on the page 
   a task, +C to copy text from the screen, +P to pick a colour, +M for the microphone, and Win+V for the clipboard history.
 - **Appearance**: shape (notch or floating pill), position (top, bottom, left or right edge), style (Modern, or Classic for
   the original interface), material (Black, Graphite, Acrylic or Liquid, with adjustable
-  transparency, blur, saturation and grain), corners, colours, shadows and animation speed.
+  transparency, blur, saturation and grain), colours, shadows and animation speed.
   A preview shows each change. At the bottom edge, the notch and the dock form one shape.
 - **Behaviour**: open on hover, click or both; the hover delay; the camera and microphone indicators; and what a click on the
   clock opens.

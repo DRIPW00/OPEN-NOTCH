@@ -6,7 +6,7 @@ struct Form
     float4 turn; // from the window's pixels to the shape's own canvas: turned and flipped
     float4 at;   // where that begins on the window; its middle; half its width
     float4 size; // how far down it goes, its corners' radius, its shoulders', and its top (if it has one)
-    float4 how;  // the sheet's height if it stands on its bottom (or -1), 1 if it ends where it hangs from, 1 if it has a top, its corners' power
+    float4 how;  // the sheet's height if it stands on its bottom (or -1), 1 if it ends where it hangs from, 1 if it has a top
 };
 
 cbuffer Frame : register(b0)
@@ -79,15 +79,8 @@ float3 far(Form f, float2 p)
     float3 all;
     [branch] if (max(c.x, c.y) > 0)
     {
-        // A circle, or a softer curve (`Corner` in shadow.rs): its own measure, made even by how fast it grows.
         float l = length(o);
         all = float3(l - r, o / max(l, 1e-4));
-        if (f.how.w > 2 && min(o.x, o.y) > 0)
-        {
-            float2 g = pow(o, f.how.w - 1);
-            float sum = dot(g, o), reach = pow(sum, 1 / f.how.w), fast = max(length(g), 1e-6);
-            all = float3((reach - r) * sum / (reach * fast), g / fast);
-        }
     }
     else
     {

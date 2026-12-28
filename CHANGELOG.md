@@ -8,7 +8,6 @@
   - It takes some 60 MB more memory than Acrylic, and gives it back while a game or a film is full screen. Without a suitable graphics card, or while battery saver is on, Acrylic is used.
 - **Graphite**, a calm dark surface with a fine grain. Nothing shines through it, so it costs no more than Black.
 - **Glass can be set in detail**: Clear, Frosted or Dense in one click, or Transparency, Blur, Saturation and Grain one by one, and Refraction and Edge light for Liquid. As it comes, Acrylic looks as before.
-- **Corners** can be Continuous: they bend gently at first instead of going from straight to round at once. That's how they come; Round gives you the old ones.
 - **Follow Windows animation effects**: with animation effects off in Windows, OpenNotch changes without motion. Can be switched off.
 
 ### Changed

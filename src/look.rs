@@ -613,7 +613,6 @@ impl App {
     pub(crate) unsafe fn follow_looks(&mut self) {
         glass::set_clear(self.prefs.clear);
         gfx::one_cut(self.prefs.classic);
-        shadow::soften(self.prefs.soft_corners && self.fancy());
         glass::tune(self.prefs.tuning);
         self.follow_shadows();
         glass::choose(if self.fancy() { self.prefs.material } else { 0 });

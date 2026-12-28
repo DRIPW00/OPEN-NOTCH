@@ -2,11 +2,10 @@
 //! rest of Settings (user, 27 Dec 2026: "write professional"); the long story is in CHANGELOG.md. New ones go at
 //! the top of theirs, and with a new version all of it starts afresh.
 
-pub(crate) const NEW: [&str; 7] = [
+pub(crate) const NEW: [&str; 6] = [
     "Appearance: Liquid, a glass material that refracts what is behind it.",
     "Appearance: Graphite, an opaque dark material with a fine grain.",
     "Appearance: presets and controls for blur, saturation and grain.",
-    "Appearance: continuous corners.",
     "Appearance: motion follows the Windows animation effects setting.",
     "Text moves smoothly in animations.",
     "Substantially lower processor use: only what has changed is redrawn.",
