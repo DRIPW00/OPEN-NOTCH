@@ -529,10 +529,10 @@ impl View {
         Ok(true)
     }
 
-    /// How closely it has to look (`Eyes::thin`).
-    pub(crate) fn thin(&mut self, on: bool) {
+    /// How closely it has to look.
+    pub(crate) fn watch(&mut self, how: liquid::Watch) {
         if let Some(eyes) = &mut self.layers.eyes {
-            eyes.thin(on);
+            eyes.watch(how);
         }
     }
 
@@ -610,7 +610,7 @@ fn next(now: RECT, need: RECT, screen: RECT, moves: bool) -> RECT {
 }
 
 /// The screen a window is on, or all of them if it's on two.
-unsafe fn screen_of(place: RECT) -> RECT {
+pub(crate) unsafe fn screen_of(place: RECT) -> RECT {
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     let known = GetMonitorInfoW(MonitorFromRect(&place, MONITOR_DEFAULTTONEAREST), &mut info).as_bool();
     if known && holds(info.rcMonitor, place) {

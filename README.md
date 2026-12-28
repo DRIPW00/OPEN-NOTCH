@@ -97,7 +97,8 @@ its left or right edge); the pages go round in a loop, and it opens on the page 
   keyboard shortcuts, and screen time. The shortcuts are Win+Alt+Space to open the notch (arrow keys, Enter, Esc), +T to add
   a task, +C to copy text from the screen, +P to pick a colour, +M for the microphone, and Win+V for the clipboard history.
 - **Appearance**: shape (notch or floating pill), position (top, bottom, left or right edge), style (Modern, or Classic for
-  the original interface), material (Black or Acrylic, with adjustable transparency), colours, shadows and animation speed.
+  the original interface), material (Black, Graphite, Acrylic or Liquid, with adjustable
+  transparency, blur, saturation and grain), corners, colours, shadows and animation speed.
   A preview shows each change. At the bottom edge, the notch and the dock form one shape.
 - **Behaviour**: open on hover, click or both; the hover delay; the camera and microphone indicators; and what a click on the
   clock opens.
@@ -164,6 +165,9 @@ volume keys over a video. **Maximised apps**: it shrinks to a thin bar that open
   nothing is read.
 - With Acrylic, Windows itself blurs what's right behind OpenNotch. OpenNotch gets no picture of it,
   only the place where Windows shows it.
+- With Liquid, Windows hands OpenNotch a live picture of what's right behind each panel, so our own
+  shaders can bend it. It stays in the graphics card's memory for as long as it's shown, and is never
+  saved or sent anywhere.
 - Setup looks for old copies of OpenNotch in Downloads, Desktop and Documents, and only on your PC. Nothing is
   removed unless you choose Delete, and then it goes to the Recycle Bin.
 - Your settings, your city and the last page you were on are in `%APPDATA%\OpenNotch\settings.ini`. Beside the

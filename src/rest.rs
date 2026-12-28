@@ -62,6 +62,7 @@ impl App {
         let _ = KillTimer(Some(self.hwnd), DRAW_TIMER);
         if self.open_now().nothing() && frame::drawing_kept() {
             self.rest_drawing();
+            glass::rest();
             trim();
         }
     }

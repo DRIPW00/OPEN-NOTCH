@@ -349,11 +349,13 @@ pub(crate) struct Eyes {
     /// The newest that's another, put there by a thread of Windows'.
     next: Arc<Mutex<Next>>,
     until: Option<Instant>,
-    thin: bool,
+    watch: Watch,
 }
 
 struct Next {
     frame: Option<Direct3D11CaptureFrame>,
+    /// Nothing of the glass is to be seen: the newest is kept, and nobody told.
+    unseen: bool,
     ended: bool,
 }
 
@@ -364,6 +366,16 @@ const THERE: Duration = Duration::from_millis(50);
 const APART: Duration = Duration::from_millis(16);
 /// The same for what's only as deep as the closed notch: nothing can be followed in there.
 const THIN: Duration = Duration::from_millis(33);
+/// And for what's out of sight.
+const UNSEEN: Duration = Duration::from_millis(250);
+
+/// How closely something is looked at.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Watch {
+    Closely,
+    Thin,
+    Unseen,
+}
 
 impl Drop for Eyes {
     fn drop(&mut self) {
@@ -382,7 +394,7 @@ impl Eyes {
         // One that's shown, one that's ready and one that's being made.
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&gpu.winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, SizeInt32 { Width: size.0.max(1), Height: size.1.max(1) })?;
         let session = pool.CreateCaptureSession(&item)?;
-        let next = Arc::new(Mutex::new(Next { frame: None, ended: false }));
+        let next = Arc::new(Mutex::new(Next { frame: None, unseen: false, ended: false }));
         let (into, first) = (next.clone(), AtomicBool::new(true));
         pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, _>::new(move |pool, _| {
             let (Ok(pool), Ok(mut n)) = (pool.ok(), into.lock()) else { return Ok(()) };
@@ -399,8 +411,9 @@ impl Eyes {
                 }
                 new |= other;
             }
+            let tell = new && !n.unseen;
             drop(n);
-            if new {
+            if tell {
                 came();
             }
             Ok(())
@@ -410,13 +423,16 @@ impl Eyes {
         let _ = session.SetMinUpdateInterval(APART.into());
         let _ = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
         session.StartCapture()?;
-        Ok(Eyes { pool, session, _item: item, shown: None, next, until: None, thin: false })
+        Ok(Eyes { pool, session, _item: item, shown: None, next, until: None, watch: Watch::Closely })
     }
 
-    /// It's for something thin now, or for something that can be looked into.
-    pub(crate) fn thin(&mut self, on: bool) {
-        if std::mem::replace(&mut self.thin, on) != on {
-            let _ = self.session.SetMinUpdateInterval(if on { THIN } else { APART }.into());
+    /// It's for something out of sight now, or thin, or something that can be looked into.
+    pub(crate) fn watch(&mut self, how: Watch) {
+        if std::mem::replace(&mut self.watch, how) != how {
+            if let Ok(mut n) = self.next.lock() {
+                n.unseen = how == Watch::Unseen;
+            }
+            let _ = self.session.SetMinUpdateInterval(match how { Watch::Closely => APART, Watch::Thin => THIN, Watch::Unseen => UNSEEN }.into());
         }
     }
 

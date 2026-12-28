@@ -447,13 +447,14 @@ impl Panes {
             }
         };
         (pane.shapes, pane.alpha) = (shapes.to_vec(), alpha);
-        if let Some(gpu) = gpu.filter(|_| !pane.view.looks()) {
+        pane.at = place;
+        if let Some(gpu) = gpu.filter(|_| !pane.view.looks() && !shapes.is_empty()) {
             let _ = pane.view.open_eyes(maker, gpu, window); // else it stays Acrylic
         }
         pane.view.follow(maker, gpu, window, place)?;
         pane.cut(maker, factory, place)?;
         if let Some(gpu) = gpu {
-            pane.at = place;
+            let _ = pane.view.sees(maker, gpu); // one may have come while it was out of sight
             if pane.pour(gpu, 0.0).is_err() {
                 self.lose_gpu();
             }
@@ -502,9 +503,6 @@ impl Panes {
         let visible = IsWindowVisible(window).as_bool();
         if visible != IsWindowVisible(pane.hwnd).as_bool() {
             put_below(pane.hwnd, window, visible);
-            if let (false, Some((maker, _))) = (visible, &self.maker) {
-                pane.close_eyes(maker);
-            }
         }
         Ok(())
     }
@@ -590,6 +588,13 @@ impl Pane {
         self.shapes.iter().map(|s| s.shade).fold(0.0, f32::max)
     }
 
+    /// Is any of its shapes on the screen? A bar that hides is only moved past the edge.
+    unsafe fn seen(&self) -> bool {
+        let (at, screen) = (self.at, behind::screen_of(self.at));
+        let within = rect(0.0, 0.0, (at.right - at.left) as f32, (at.bottom - at.top) as f32);
+        self.shapes.iter().map(|s| s.bounds(&within)).any(|b| b.0 < b.2 && b.1 < b.3 && at.top + b.1 < screen.bottom && at.top + b.3 > screen.top && at.left + b.0 < screen.right && at.left + b.2 > screen.left)
+    }
+
     /// Nobody sees it: what Liquid takes goes.
     unsafe fn close_eyes(&mut self, maker: &Maker) {
         if self.view.looks() {
@@ -615,7 +620,11 @@ impl Pane {
     /// Draw Liquid, unless it's as it was. True while the light is on its way.
     unsafe fn pour(&mut self, gpu: &Gpu, dt: f32) -> Result<bool> {
         let (at, s, black) = (self.at, GetDpiForWindow(self.hwnd) as f32 / 96.0, self.black());
-        self.view.thin(self.shapes.iter().map(Shape::deep).fold(0.0, f32::max) < 90.0 * s);
+        let seen = self.seen();
+        self.view.watch(if !seen { liquid::Watch::Unseen } else if self.shapes.iter().map(Shape::deep).fold(0.0, f32::max) < 90.0 * s { liquid::Watch::Thin } else { liquid::Watch::Closely });
+        if !seen {
+            return Ok(false); // slid away, or nothing on it: it's drawn as it comes back
+        }
         let Some(p) = &mut self.view.poured else { return Ok(false) };
         // The light follows the pointer while that's on it, more so the further it's from the middle.
         let (mut pointer, mut to) = (POINT::default(), LAMP);
@@ -746,11 +755,16 @@ pub(crate) unsafe fn flow() {
 }
 
 /// Nothing of ours has been open for a while: the graphics card's part goes too, if nothing shows it.
-pub(crate) fn rest() {
+pub(crate) unsafe fn rest() {
     PANES.with(|p| {
         if let Ok(mut p) = p.try_borrow_mut() {
-            if p.all.values().all(|p| !p.view.looks()) {
-                p.gpu = None;
+            let Panes { maker: Some((maker, _)), gpu, all, .. } = &mut *p else { return };
+            // Not at once as it's hidden: it may be back in a moment, and it takes a while to make.
+            for pane in all.values_mut().filter(|p| !IsWindowVisible(p.hwnd).as_bool() || !p.seen()) {
+                pane.close_eyes(maker);
+            }
+            if all.values().all(|p| !p.view.looks()) {
+                *gpu = None;
             }
         }
     });
@@ -1077,13 +1091,6 @@ pub(crate) unsafe fn show_window(window: HWND, how: SHOW_WINDOW_CMD) {
         put_below(pane, window, how != SW_HIDE);
         if how != SW_HIDE {
             behind::stir(); // it isn't looked behind while it's hidden
-        } else {
-            PANES.with(|p| p.try_borrow_mut().map(|mut p| {
-                let Panes { maker: Some((maker, _)), all, .. } = &mut *p else { return };
-                if let Some(pane) = all.get_mut(&(window.0 as isize)) {
-                    pane.close_eyes(maker);
-                }
-            }).ok());
         }
     }
 }
