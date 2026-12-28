@@ -186,11 +186,35 @@ impl App {
 
     /// The line on the closed notch, once it's in its place. (0: none; None: it still moves.)
     fn line_up(&self) -> Option<u64> {
-        match self.lyric_now().filter(|_| self.fancy()) {
-            None => Some(0),
-            Some((up_for, _)) if up_for < 0.32 => None,
-            Some((_, words)) => Some(look::fx_id(words) | 1),
+        if !self.fancy() {
+            return Some(0);
         }
+        let Some(current) = self.closed_lyric() else {
+            return Some(0);
+        };
+        if current.up_for < 0.32 {
+            return None;
+        }
+        if self.closed_karaoke() {
+            if current.line.is_break() {
+                return None;
+            }
+            let end = if !current.line.words.is_empty() {
+                current.line.end
+                    .or(current.next_start)
+                    .or_else(|| current.line.words.last().map(|(t, _)| *t + 0.6))
+                    .unwrap_or(current.line.start)
+            } else {
+                let span = current.next_start.map(|n| n - current.line.start).unwrap_or_else(|| {
+                    self.current().filter(|s| s.duration > current.line.start).map_or(4.5, |s| s.duration - current.line.start)
+                });
+                lyrics_view::estimated_word_at(&lyrics_view::closed_text(current.line), current.line.start, span, current.position).1
+            };
+            if current.position <= end + 0.05 {
+                return None;
+            }
+        }
+        Some(look::fx_id((current.line.start.to_bits(), current.line.text.trim(), self.closed_karaoke())) | 1)
     }
 
     /// The part of the canvas it's on, with room for soft edges, in whole pixels.

@@ -334,6 +334,7 @@ impl App {
                     group("Now playing", playing),
                     group("Lyrics", vec![
                         switch("Synced lyrics", "Retrieved from lrclib.net.", p.lyrics, Action::Lyrics).words("words karaoke"),
+                        part(Part::Karaoke).under(p.lyrics).words("closed notch sweep scroll"),
                         Row::new("Timing", format!("Applies to {}.", self.nudge_app()), Control::Steps(settings::nudge_text(p.nudge_for(self.nudge_app())), [Some(Action::LyricsNudge(-1)), Some(Action::LyricsNudge(1))])).under(p.lyrics).words("sync delay offset"),
                         Row::new("Timing for this track", title, Control::Steps(now, steps)).under(p.lyrics).words("sync delay offset"),
                     ]),

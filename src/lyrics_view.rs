@@ -34,6 +34,11 @@ const EDGE_FADE: f32 = 8.0;
 /// Colour of words not sung yet, and of sung words away from the middle.
 const UNSUNG: u32 = 0x5A5A60;
 const AWAY: u32 = 0x6E6E73;
+/// Closed-notch karaoke: soft gradient width (design px) and unsung word colour (brighter for 13pt).
+const CLOSED_SOFT: f32 = 10.0;
+const CLOSED_UNSUNG: u32 = 0x6C6C74;
+/// Active-word lift on the compact closed bar (design px).
+const CLOSED_LIFT: f32 = 1.4;
 
 /// How much of a line has been sung, in UTF-16 positions of the line's text.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,6 +85,89 @@ pub(crate) fn edge_fade(dist: f32, half: f32) -> f32 {
 /// line `width` px wide. None without spaces.
 pub(crate) fn split_point(spaces: &[(usize, f32)], width: f32) -> Option<usize> {
     spaces.iter().min_by(|a, b| (a.1 - width / 2.0).abs().total_cmp(&(b.1 - width / 2.0).abs())).map(|s| s.0)
+}
+
+/// Horizontal scroll offset (px) for a closed-notch lyric `width` px wide in a `room` px slot:
+/// keeps `focus` (the active sweep point) around 40% across the slot once it passes that point.
+pub(crate) fn closed_scroll(width: f32, room: f32, focus: f32) -> f32 {
+    let max_scroll = (width - room).max(0.0);
+    if max_scroll <= 0.0 {
+        return 0.0;
+    }
+    (focus - room * 0.40).clamp(0.0, max_scroll)
+}
+
+/// Estimate the active word (UTF-16 start..end, progress 0–1) and estimated singing end for a
+/// line-timed LRC line without per-word timestamps. Caps duration so short lines don't crawl
+/// across long instrumental gaps.
+pub(crate) fn estimated_word_at(text: &str, line_start: f64, span: f64, position: f64) -> (Sung, f64) {
+    let mut spans: Vec<(usize, usize, f64)> = Vec::new();
+    let mut utf16 = 0usize;
+    let mut cur_start: Option<usize> = None;
+    let mut chars = 0usize;
+    let mut last_ch = ' ';
+    let mut total_chars = 0usize;
+    for ch in text.chars() {
+        let len16 = ch.len_utf16();
+        if ch.is_whitespace() {
+            if let Some(start) = cur_start.take() {
+                let pause = match last_ch {
+                    ',' | ';' | ':' | '—' | '–' | '-' => 1.2,
+                    '.' | '!' | '?' => 2.0,
+                    _ => 0.0,
+                };
+                let w = (chars.max(1) as f64).powf(0.85) + 0.6 + pause;
+                spans.push((start, utf16, w));
+                chars = 0;
+            }
+        } else {
+            if cur_start.is_none() {
+                cur_start = Some(utf16);
+            }
+            chars += 1;
+            total_chars += 1;
+            last_ch = ch;
+        }
+        utf16 += len16;
+    }
+    if let Some(start) = cur_start {
+        let w = (chars.max(1) as f64).powf(0.85) + 0.6;
+        spans.push((start, utf16, w));
+    }
+    if spans.is_empty() {
+        return (Sung::All, line_start);
+    }
+    let gap = span.clamp(0.4, 20.0);
+    let max_cap = (total_chars as f64 * 0.14 + spans.len() as f64 * 0.25).max(1.2);
+    let natural = (total_chars as f64 * 0.08 + spans.len() as f64 * 0.14).max(0.6);
+    let est_dur = natural.max((gap * 0.88).min(max_cap)).min(gap * 0.95).max(0.35);
+    let est_end = line_start + est_dur;
+    if position < line_start {
+        return (Sung::None, est_end);
+    }
+    if position >= est_end {
+        return (Sung::All, est_end);
+    }
+    let total_w: f64 = spans.iter().map(|s| s.2).sum();
+    let target = ((position - line_start) / est_dur).clamp(0.0, 1.0) * total_w;
+    let mut acc = 0.0;
+    for &(start, end, w) in &spans {
+        if target <= acc + w || acc + w >= total_w {
+            let part = ((target - acc) / w.max(1e-6)).clamp(0.0, 1.0) as f32;
+            return (Sung::Word { start, end, part }, est_end);
+        }
+        acc += w;
+    }
+    (Sung::All, est_end)
+}
+
+/// The exact text laid out for a closed-notch line (matches UTF-16 offsets of `line.words`).
+pub(crate) fn closed_text(line: &lyrics::Line) -> String {
+    if line.words.is_empty() {
+        line.text.trim().to_string()
+    } else {
+        line.words.iter().map(|(_, w)| w.as_str()).collect()
+    }
 }
 
 impl App {
@@ -162,6 +250,13 @@ impl App {
                         None => Sung::None,
                     }
                 }
+                Some(i) if *k as usize == i && self.closed_karaoke() => {
+                    let next_start = lines.get(i + 1).map(|n| n.start);
+                    let span = next_start.map(|n| n - line.start).unwrap_or_else(|| {
+                        self.current().filter(|s| s.duration > line.start).map_or(4.5, |s| s.duration - line.start)
+                    });
+                    estimated_word_at(&line.text, line.start, span, position).0
+                }
                 Some(i) if *k as usize == i => Sung::All,
                 _ => Sung::None,
             };
@@ -186,7 +281,7 @@ impl App {
             let fade = fade + (1.0 - fade) * hot;
             // How long the word being sung lasts: held notes lift higher.
             let held = match (sung, now) {
-                (Sung::Word { part, .. }, Some(i)) if self.fancy() => lyrics::word_at(line, lines.get(i + 1).map(|n| n.start), position).map_or(0.0, |(w, _)| {
+                (Sung::Word { part, .. }, Some(i)) if self.fancy() && !line.words.is_empty() => lyrics::word_at(line, lines.get(i + 1).map(|n| n.start), position).map_or(0.0, |(w, _)| {
                     let ends = line.words.get(w + 1).map(|n| n.0).or(line.end).unwrap_or(line.words[w].0);
                     let long = ((ends - line.words[w].0 - HELD_S) / 0.8).clamp(0.0, 1.0) as f32;
                     long * (part * std::f32::consts::PI).sin()
@@ -266,11 +361,27 @@ impl App {
             return self.row_part(t, layout, origin, &fill, None, half_h, outer);
         };
         let (a, b) = (origin.X + a, origin.X + b);
+        let env = (part.clamp(0.0, 1.0).powf(0.6) * std::f32::consts::PI).sin();
+        let up = LIFT * (1.0 + 0.8 * held) * s * env;
+        if self.closed_karaoke() {
+            let glow_hex = self.karaoke_glow_colour(self.current());
+            let glow_k = (0.40 + 0.60 * env) * near;
+            self.draw_word_glow(t, a, b, cy - up * 0.4, 11.0 * s, glow_hex, alpha * glow_k);
+        }
         self.row_part(t, layout, origin, &fill, Some((origin.X - 20.0 * s, a)), half_h, &place);
         self.row_part(t, layout, origin, &fill, Some((b, origin.X + width + 20.0 * s)), half_h, &place);
         // Up quickly as the word begins, back down as it ends.
-        let up = LIFT * (1.0 + 0.8 * held) * s * (part.clamp(0.0, 1.0).powf(0.6) * std::f32::consts::PI).sin();
         t.SetTransform(&(Matrix3x2::translation(0.0, -up) * place));
+        if self.closed_karaoke() {
+            let glow_hex = self.karaoke_glow_colour(self.current());
+            let glow_k = (0.40 + 0.60 * env) * near;
+            self.brush.SetColor(&rgb(glow_hex, 1.0));
+            self.brush.SetOpacity(alpha * glow_k * 0.30);
+            let glow_brush: ID2D1Brush = self.brush.clone().into();
+            let halo = 0.8 * s;
+            self.row_part(t, layout, Vector2 { X: origin.X - halo, Y: origin.Y }, &glow_brush, Some((a - halo, b + halo)), half_h, &(Matrix3x2::translation(0.0, -up) * place));
+            self.row_part(t, layout, Vector2 { X: origin.X + halo, Y: origin.Y }, &glow_brush, Some((a - halo, b + halo)), half_h, &(Matrix3x2::translation(0.0, -up) * place));
+        }
         self.row_part(t, layout, origin, &fill, Some((a, b)), half_h, outer);
     }
 
@@ -351,6 +462,216 @@ impl App {
         }
         cache.insert(key, laid.clone());
         Some(laid)
+    }
+
+    /// A closed-notch lyric laid out once at 13pt (no ellipsis trimming) and kept in the same cache.
+    unsafe fn closed_lyric_layout(&self, text: &str) -> Option<(IDWriteTextLayout, f32)> {
+        let height = 32.0 * self.dpi_scale;
+        let key = format!("closed|{height}|{text}");
+        if let Some(hit) = self.lyric_layouts.borrow().get(&key) {
+            return Some(hit.clone());
+        }
+        let layout = self.gfx.layout(text, &self.gfx.fonts.closed_song, height)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut metrics).ok()?;
+        let laid = (layout, metrics.width + 1.0);
+        let mut cache = self.lyric_layouts.borrow_mut();
+        if cache.len() > 300 {
+            cache.clear();
+        }
+        cache.insert(key, laid.clone());
+        Some(laid)
+    }
+
+    /// Vivid glow colour for the active karaoke word: album-art accent when Album art colours is
+    /// on, bright soft ice-white otherwise.
+    fn karaoke_glow_colour(&self, session: Option<&Session>) -> u32 {
+        if self.prefs.has(Part::Colours) && session.and_then(|s| s.art.as_ref()).is_some() {
+            let c = self.accent_now();
+            ((c.r * 255.0) as u32) << 16 | ((c.g * 255.0) as u32) << 8 | (c.b * 255.0) as u32
+        } else {
+            0xD6E8FF
+        }
+    }
+
+    /// Soft 3-layer luminous bloom capsule behind an active word spanning `x0..x1` around `cy`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_word_glow(&self, t: &Canvas, x0: f32, x1: f32, cy: f32, base_half_h: f32, hex: u32, alpha: f32) {
+        if alpha <= 0.005 || x1 <= x0 {
+            return;
+        }
+        let s = self.dpi_scale;
+        let brush: ID2D1Brush = self.brush.clone().into();
+        self.brush.SetColor(&rgb(hex, 1.0));
+        for (px, py, a) in [(8.5 * s, 3.0 * s, 0.11), (5.0 * s, 1.6 * s, 0.17), (2.2 * s, 0.4 * s, 0.24)] {
+            let hh = base_half_h + py;
+            self.brush.SetOpacity((alpha * a).clamp(0.0, 1.0));
+            t.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: rect(x0 - px, cy - hh, x1 + px, cy + hh), radiusX: hh, radiusY: hh },
+                &brush,
+            );
+        }
+    }
+
+    /// Closed-notch karaoke: word-by-word luminous glow, active-word lift & highlight (exact word
+    /// timing when available, capped word-weighted pacing for line-only LRC), smooth horizontal
+    /// auto-scroll, vertical cross-slide, and compact countdown dots during breaks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn draw_closed_lyric(&self, t: &Canvas, brush: &ID2D1Brush, session: &Session, current: &music::ClosedLyric<'_>, text_left: f32, text_right: f32, h: f32, alpha: f32) {
+        let s = self.dpi_scale;
+        let room = text_right - text_left;
+        let glow_hex = self.karaoke_glow_colour(Some(session));
+        let sung_hex = if self.prefs.has(Part::Colours) && session.art.is_some() { mix(glow_hex, 0xFFFFFF, 0.58) } else { 0xEAEAF0 };
+        let p = 1.0 - (1.0 - (current.up_for / 0.3).clamp(0.0, 1.0) as f32).powi(3);
+        let dy = (1.0 - p) * 10.0 * s;
+
+        t.PushAxisAlignedClip(&rect(text_left, 0.0, text_right, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        if p < 0.99 {
+            if let Some(prev) = current.prev {
+                let prev_text = closed_text(prev);
+                if let Some((layout, width)) = self.closed_lyric_layout(&prev_text) {
+                    let prev_scroll = (width - room).max(0.0);
+                    self.brush.SetColor(&rgb(sung_hex, 1.0));
+                    self.brush.SetOpacity(alpha * (1.0 - p) * 0.85);
+                    t.DrawTextLayout(Vector2 { X: text_left - prev_scroll, Y: -p * 10.0 * s }, &layout, brush, gfx::laid());
+                }
+            }
+        }
+
+        if current.line.is_break() {
+            let until = current.next_start.or(current.line.end).unwrap_or(current.line.start + 1.0);
+            let k = ((current.position - current.line.start) / (until - current.line.start).max(0.1)).clamp(0.0, 1.0) as f32;
+            self.draw_closed_break(t, brush, k, current.position, (text_left + text_right) / 2.0, h / 2.0 + dy, glow_hex, alpha * p);
+            t.PopAxisAlignedClip();
+            return;
+        }
+
+        let text = closed_text(current.line);
+        let Some((layout, width)) = self.closed_lyric_layout(&text) else {
+            t.PopAxisAlignedClip();
+            return;
+        };
+
+        let utf16_len = text.encode_utf16().count();
+        let sung_state = if !current.line.words.is_empty() {
+            match lyrics::word_at(current.line, current.next_start, current.position) {
+                Some((w, part)) => {
+                    let start: usize = current.line.words[..w].iter().map(|(_, w)| w.encode_utf16().count()).sum();
+                    let end = start + current.line.words[w].1.trim_end().encode_utf16().count();
+                    let line_end = current.line.end.or(current.next_start).or_else(|| current.line.words.last().map(|(t, _)| *t + 0.6));
+                    if w + 1 == current.line.words.len() && line_end.is_some_and(|e| current.position >= e) {
+                        Sung::All
+                    } else {
+                        Sung::Word { start, end, part }
+                    }
+                }
+                None => Sung::None,
+            }
+        } else {
+            let span = current.next_start.map(|n| n - current.line.start).unwrap_or_else(|| {
+                if session.duration > current.line.start { session.duration - current.line.start } else { 4.5 }
+            });
+            estimated_word_at(&text, current.line.start, span, current.position).0
+        };
+
+        let px = row_sung(sung_state, 0, utf16_len, |i| x_at(&layout, i));
+        let focus = if px == f32::MAX { width } else { px };
+        let scroll = closed_scroll(width, room, focus);
+        let origin = Vector2 { X: text_left - scroll, Y: dy };
+
+        let word = match sung_state {
+            Sung::Word { start, end, part } if end > start => Some((x_at(&layout, start), x_at(&layout, end.min(utf16_len)), part)),
+            _ => None,
+        };
+
+        let Some((wa, wb, part)) = word else {
+            // Line either hasn't started yet or finished all words: draw solid cleanly.
+            self.brush.SetColor(&rgb(if sung_state == Sung::None { CLOSED_UNSUNG } else { sung_hex }, 1.0));
+            self.brush.SetOpacity(alpha * p * if sung_state == Sung::None { 1.0 } else { 0.90 });
+            t.DrawTextLayout(origin, &layout, brush, gfx::laid());
+            t.PopAxisAlignedClip();
+            return;
+        };
+
+        let (x0, x1) = (origin.X + wa, origin.X + wb);
+        let env = (part.clamp(0.0, 1.0).powf(0.55) * std::f32::consts::PI).sin();
+        let glow_k = 0.45 + 0.55 * env;
+        let up = CLOSED_LIFT * s * env;
+        let cy = h / 2.0 + dy;
+
+        // 1. Soft luminous bloom capsule behind the active word.
+        self.draw_word_glow(t, x0, x1, cy - up * 0.4, 8.2 * s, glow_hex, alpha * p * glow_k);
+
+        // 2. Already-sung words to the left of the active word.
+        if x0 > text_left {
+            t.PushAxisAlignedClip(&rect(origin.X - 20.0 * s, 0.0, x0, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.brush.SetColor(&rgb(sung_hex, 1.0));
+            self.brush.SetOpacity(alpha * p * 0.84);
+            t.DrawTextLayout(origin, &layout, brush, gfx::laid());
+            t.PopAxisAlignedClip();
+        }
+
+        // 3. Upcoming words to the right of the active word.
+        if x1 < text_right {
+            t.PushAxisAlignedClip(&rect(x1, 0.0, origin.X + width + 20.0 * s, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.brush.SetColor(&rgb(CLOSED_UNSUNG, 1.0));
+            self.brush.SetOpacity(alpha * p);
+            t.DrawTextLayout(origin, &layout, brush, gfx::laid());
+            t.PopAxisAlignedClip();
+        }
+
+        // 4. Active word: subtle glyph halo + bright white soft sweep, lifted slightly.
+        let lifted = Vector2 { X: origin.X, Y: dy - up };
+        let halo = 0.75 * s;
+        t.PushAxisAlignedClip(&rect(x0 - halo, 0.0, x1 + halo, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        self.brush.SetColor(&rgb(glow_hex, 1.0));
+        self.brush.SetOpacity(alpha * p * glow_k * 0.34);
+        t.DrawTextLayout(Vector2 { X: lifted.X - halo, Y: lifted.Y }, &layout, brush, gfx::laid());
+        t.DrawTextLayout(Vector2 { X: lifted.X + halo, Y: lifted.Y }, &layout, brush, gfx::laid());
+        t.PopAxisAlignedClip();
+
+        let soft = CLOSED_SOFT * s;
+        let front = origin.X + px.clamp(wa, wb + soft);
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { X: front - soft * 0.55, Y: cy - up },
+            endPoint: Vector2 { X: front + soft * 0.45, Y: cy - up },
+        };
+        let (a_col, b_col) = (rgb(0xFFFFFF, 1.0), rgb(mix(glow_hex, 0xFFFFFF, 0.42), 1.0));
+        let stop = |position: f32, color: D2D1_COLOR_F| D2D1_GRADIENT_STOP { position, color };
+        let key = Key::new(63).f(&[a_col.r, a_col.g, a_col.b, a_col.a, b_col.r, b_col.g, b_col.b, b_col.a, props.startPoint.X, props.endPoint.X, cy - up]);
+        let active_brush: ID2D1Brush = match canvas::brush::<ID2D1LinearGradientBrush>(key, (alpha * p, Matrix3x2::identity()), || {
+            let stops = t.raw().CreateGradientStopCollection(&[stop(0.0, a_col), stop(1.0, b_col)], D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            t.raw().CreateLinearGradientBrush(&props, None, &stops)
+        }) {
+            Ok(fill) => fill.into(),
+            Err(_) => {
+                self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
+                self.brush.SetOpacity(alpha * p);
+                brush.clone()
+            }
+        };
+        t.PushAxisAlignedClip(&rect(x0, 0.0, x1, h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        t.DrawTextLayout(lifted, &layout, &active_brush, gfx::laid());
+        t.PopAxisAlignedClip();
+
+        t.PopAxisAlignedClip();
+    }
+
+    /// Compact 3-dot countdown in the closed notch during an intro or instrumental break.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_closed_break(&self, t: &Canvas, brush: &ID2D1Brush, k: f32, position: f64, cx: f32, cy: f32, lit: u32, alpha: f32) {
+        let s = self.dpi_scale;
+        let breath = 1.0 + 0.10 * (position as f32 * 2.2).sin();
+        let end = ((k - 0.94) / 0.06).clamp(0.0, 1.0);
+        for i in 0..3 {
+            let fill = (k * 3.0 / 0.94 - i as f32).clamp(0.0, 1.0);
+            self.brush.SetColor(&rgb(mix(0x3A3A3E, lit, fill), 1.0));
+            self.brush.SetOpacity(alpha * (1.0 - end));
+            let r = (2.3 + 0.9 * fill) * breath * (1.0 + 0.4 * end) * s;
+            let x = cx + (i as f32 - 1.0) * 12.0 * s;
+            t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: cy }, radiusX: r, radiusY: r }, brush);
+        }
     }
 }
 

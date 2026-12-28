@@ -91,10 +91,11 @@ pub fn fetch(notify: HWND, key: String, title: String, artist: String, album: St
     });
 }
 
-/// The song's lines: from its own album, then by its exact names, then plainer ones, then from
-/// LRCLIB's search. Lines that will do go to `early` while it looks for better ones: by names
-/// alone LRCLIB gives its oldest record within 2 s, whatever its length or timing. None if it
-/// can't be reached or refuses, and then it isn't asked again.
+/// The song's lines: from its own album, then by its exact names, then plainer ones, then
+/// without duration (fast single-track fallback for outro/mastering length differences), then
+/// from LRCLIB's search. Lines that will do go to `early` while it looks for better ones: by
+/// names alone LRCLIB gives its oldest record within 2 s, whatever its length or timing. None
+/// if it can't be reached or refuses, and then it isn't asked again.
 fn request(title: &str, artist: &str, album: &str, duration: f64, early: &dyn Fn(Lines)) -> Option<Lines> {
     // LRCLIB asks for a pause between requests.
     let pause = || std::thread::sleep(std::time::Duration::from_millis(300));
@@ -102,20 +103,31 @@ fn request(title: &str, artist: &str, album: &str, duration: f64, early: &dyn Fn
     let mut found = (Vec::new(), 0.0);
     if !album.trim().is_empty() {
         found = ask(title, artist, album, duration)?;
-        pause();
     }
     let release = !found.0.is_empty();
     if !release {
+        if !album.trim().is_empty() {
+            pause();
+        }
         found = ask(title, artist, "", duration)?;
     }
     if found.0.is_empty() && (plain != title || by != artist) {
         pause();
         found = ask(plain, by, "", duration)?;
     }
+    // Fast single-record fallback without duration: handles outro/fade differences (>2 s)
+    // without downloading a 200 KB /api/search response first.
+    if found.0.is_empty() && duration >= 1.0 {
+        pause();
+        let loose = ask(plain, by, "", 0.0)?;
+        if !loose.0.is_empty() && (loose.1 <= 0.0 || (loose.1 - duration).abs() <= EXACT_VERSION_S) {
+            found = loose;
+        }
+    }
     let (lines, length) = found;
     // Another pressing of a song can start up to a second sooner: look for one of this length.
-    let near = release || (length - duration).abs() <= NEAR_S;
-    if duration < 1.0 || (near && by_word(&lines)) {
+    let near = release || (duration >= 1.0 && (length - duration).abs() <= NEAR_S);
+    if !lines.is_empty() && (duration < 1.0 || (near && by_word(&lines))) {
         return Some(lines); // without its length there's no telling the versions apart
     }
     if !lines.is_empty() {
@@ -123,17 +135,20 @@ fn request(title: &str, artist: &str, album: &str, duration: f64, early: &dyn Fn
     }
     // The right release without word timing: only change it for the same thing with.
     let better = |new: &Lines| lines.is_empty() || !near || (by_word(new) && agree(&lines, new));
-    // Names alone also find odd uploads, so only for a song that isn't found otherwise.
+    // Try structured track+artist, then combined full-text (keeps artist in top 20), then title-only.
     let named = format!("track_name={}&artist_name={}", encode(plain), encode(by));
+    let both = format!("q={}", encode(&format!("{plain} {by}")));
     let alone = format!("q={}", encode(&search_words(title)));
-    for (q, fits) in [(named, !plain.is_empty() && !by.is_empty()), (alone, lines.is_empty())] {
+    let have_both = !plain.is_empty() && !by.is_empty();
+    for (q, fits) in [(named, have_both), (both, lines.is_empty() && have_both), (alone, lines.is_empty())] {
         if !fits {
             continue;
         }
         pause();
         let answer = get(&format!("/api/search?{q}"));
         let Some((200, body)) = answer else { return (!lines.is_empty()).then_some(lines) };
-        let found = closest(&body, title, artist, duration, if lines.is_empty() { SAME_VERSION_S } else { NEAR_S }, !near && !lines.is_empty(), &better);
+        let within = if duration < 1.0 { f64::INFINITY } else if lines.is_empty() { SAME_VERSION_S } else { NEAR_S };
+        let found = closest(&body, title, artist, duration, within, !near && !lines.is_empty(), &better);
         if !found.is_empty() {
             return Some(found);
         }
@@ -162,7 +177,9 @@ pub(crate) fn agree(a: &Lines, b: &Lines) -> bool {
 }
 
 /// A search result this much longer or shorter is another version, timed differently, s.
-const SAME_VERSION_S: f64 = 3.0;
+const SAME_VERSION_S: f64 = 10.0;
+/// Exact title + artist matches (no version-word mismatch) allow a wider outro/fade difference, s.
+const EXACT_VERSION_S: f64 = 30.0;
 /// LRCLIB's lengths are mostly whole seconds: within this it's the same one.
 const NEAR_S: f64 = 0.75;
 
@@ -170,14 +187,21 @@ const NEAR_S: f64 = 0.75;
 /// worse than no lyrics. `within`: how far its length may be off, s; `full_name`: extras like
 /// "(feat. ...)" have to be the same too; `good` has the last word.
 pub(crate) fn closest(json: &str, title: &str, artist: &str, duration: f64, within: f64, full_name: bool, good: &dyn Fn(&Lines) -> bool) -> Lines {
+    let plain_w = words(plain_names(title, artist).0).concat();
     let mut fits: Vec<(bool, bool, bool, f64, &str)> = json
         .split("{\"id\":") // the quotes inside a string are escaped, so this only starts a result
         .skip(1)
         .filter_map(|song| {
             let (name, by) = (string_field(song, "trackName")?, string_field(song, "artistName")?);
-            let off = (super::claude::field(song, "duration")?.parse::<f64>().ok()? - duration).abs();
+            let off = if duration < 1.0 {
+                0.0
+            } else {
+                (super::claude::field(song, "duration")?.parse::<f64>().ok()? - duration).abs()
+            };
             let other_name = words(&name) != words(title);
-            let fits = off <= within && !(full_name && other_name);
+            let exact_title = !plain_w.is_empty() && words(plain_names(&name, &by).0).concat() == plain_w;
+            let limit = if exact_title && within >= SAME_VERSION_S { within.max(EXACT_VERSION_S) } else { within };
+            let fits = off <= limit && !(full_name && other_name);
             let album = string_field(song, "albumName").unwrap_or_default();
             (fits && same_song(title, artist, &name, &by, &album)).then(|| (other_name, off > NEAR_S, super::claude::field(song, "hasWordSync") != Some("true"), off, song))
         })
@@ -189,6 +213,41 @@ pub(crate) fn closest(json: &str, title: &str, artist: &str, duration: f64, with
 
 /// Words that make another version of a song.
 const VERSIONS: [&str; 14] = ["remix", "live", "sped", "slowed", "reverb", "nightcore", "karaoke", "instrumental", "acoustic", "cover", "demo", "unplugged", "lofi", "8d"];
+
+/// Split a multi-artist credit ("A, B & C feat. D") into individual artist names.
+fn split_artists(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let bytes = s.as_bytes();
+    let low = s.to_ascii_lowercase();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &s[i..];
+        let low_rest = &low[i..];
+        let sep_len = if [",", "&", ";", "/"].iter().any(|p| rest.starts_with(p)) {
+            Some(1)
+        } else if ["×", "•", "·"].iter().find_map(|p| rest.starts_with(p).then_some(p.len())).is_some() {
+            ["×", "•", "·"].iter().find_map(|p| rest.starts_with(p).then_some(p.len()))
+        } else {
+            [" feat. ", " feat ", " ft. ", " ft ", " featuring ", " x ", " with "].iter().find_map(|p| low_rest.starts_with(p).then_some(p.len()))
+        };
+        if let Some(len) = sep_len {
+            let part = s[start..i].trim();
+            if !part.is_empty() {
+                out.push(part);
+            }
+            i += len;
+            start = i;
+        } else {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
 
 /// Is a result (`name`, `by`, `album`) the song a player calls `title` by `artist`? The title
 /// has to be the same and one of its artists, or its album, named by the player too. A video's
@@ -215,12 +274,15 @@ pub(crate) fn same_song(title: &str, artist: &str, name: &str, by: &str, album: 
         return false; // the player names both, and it's another title
     }
     let from = name.split_once("From ").map_or("", |(_, film)| film);
+    let player_artists = split_artists(artist);
     let named = |s: &str| {
         let w = words(s);
-        w.concat().chars().count() >= 2 && (find(&rest, &w).is_some() || (same && find(&words(artist), &w).is_some()))
+        w.concat().chars().count() >= 2
+            && (find(&rest, &w).is_some()
+                || (same && (find(&words(artist), &w).is_some() || player_artists.iter().any(|pa| alike(s, pa)))))
     };
     let film = |s: &str| words(s).concat().chars().count() >= 4 && find(&rest, &words(s)).is_some();
-    by.split([',', '&', ';', '/']).flat_map(|p| p.split(" feat")).any(named) || named(by) || (same && alike(by, who)) || film(album) || film(from)
+    split_artists(by).into_iter().any(named) || named(by) || (same && alike(by, who)) || film(album) || film(from)
 }
 
 /// Where `part` is in `all`, word for word.
@@ -271,25 +333,48 @@ pub(crate) fn plain_names<'a>(title: &'a str, artist: &'a str) -> (&'a str, &'a 
     let split = [" - ", " – ", " — "].iter().find_map(|dash| title.split_once(dash));
     match split {
         Some((who, song)) if !song.trim().is_empty() && (artist.is_empty() || alike(first_artist(who), artist)) => (song.trim(), first_artist(who)),
+        Some((song, who)) if !song.trim().is_empty() && !artist.is_empty() && alike(first_artist(who), artist) => (song.trim(), first_artist(who)),
         _ => (title, first_artist(artist)),
     }
 }
 
-/// "BedRock (feat. Lloyd) [Remastered]" -> "BedRock"; "Song - 2011 Remaster" -> "Song".
+/// "BedRock (feat. Lloyd) [2011 Remaster]" -> "BedRock"; "Song - 2011 Remaster" -> "Song".
 pub(crate) fn plain_title(title: &str) -> &str {
-    let low = title.to_ascii_lowercase(); // same length, so positions match
-    let extra = ["(feat", "(from ", "[from ", "[feat", "(ft.", "[ft.", "(with ", "[with ", " feat. ", " ft. ", "(remaster", "[remaster", "(live", "(deluxe", "(bonus", "(official", "[official", "(lyric", "[lyric", "(audio", "[audio", "(visuali", "(music video", "[music video"].iter().filter_map(|m| low.find(m)).min();
-    let dash = low.rfind(" - ").filter(|&at| ["remaster", "version", "edit", "mix", "live", "single", "mono", "stereo"].iter().any(|w| low[at..].contains(w)));
-    let end = extra.into_iter().chain(dash).min().unwrap_or(title.len());
+    const TAGS: [&str; 25] = [
+        "feat", "ft.", "with ", "from ", "remaster", "version", "edit", "mix", "live", "deluxe", "bonus",
+        "explicit", "clean", "official", "lyric", "audio", "video", "visuali", "soundtrack", "mono", "stereo",
+        "single", "album", "original", "ost",
+    ];
+    let low = title.to_ascii_lowercase(); // same byte length for ASCII markers
+    // Parenthetical/bracketed extras: "(2011 Remaster)", "(Taylor's Version)", "(feat. ...)", "[Official Video]"
+    let mut bracket: Option<usize> = None;
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        let mut from = 0;
+        while let Some(rel) = low[from..].find(open) {
+            let at = from + rel;
+            let end = low[at + 1..].find(close).map_or(low.len(), |c| at + 1 + c);
+            let inside = &low[at + 1..end];
+            if TAGS.iter().any(|t| inside.contains(t)) {
+                bracket = Some(bracket.map_or(at, |b| b.min(at)));
+                break;
+            }
+            from = (end + 1).min(low.len());
+        }
+    }
+    let inline = [" feat. ", " feat ", " ft. "].iter().filter_map(|m| low.find(m)).min();
+    let dash = [" - ", " – ", " — "]
+        .iter()
+        .filter_map(|sep| low.rfind(sep))
+        .filter(|&at| ["remaster", "version", "edit", "mix", "live", "single", "mono", "stereo", "from ", "radio", "explicit", "clean", "deluxe", "bonus", "original", "soundtrack"].iter().any(|w| low[at..].contains(w)))
+        .min();
+    let end = [bracket, inline, dash].into_iter().flatten().min().unwrap_or(title.len());
     let plain = title[..end].trim();
     if plain.is_empty() { title } else { plain }
 }
 
 /// "Young Money, Lloyd & Gudda" -> "Young Money"
 pub(crate) fn first_artist(artist: &str) -> &str {
-    let end = [", ", " & ", " feat", " x "].iter().filter_map(|m| artist.find(m)).min().unwrap_or(artist.len());
-    let first = artist[..end].trim();
-    if first.is_empty() { artist } else { first }
+    split_artists(artist).into_iter().next().unwrap_or(artist)
 }
 
 /// The lines under these exact names, and the length of the song they're for.
@@ -307,8 +392,8 @@ fn ask(title: &str, artist: &str, album: &str, duration: f64) -> Option<(Lines, 
     }
     match get(&path)? {
         (200, body) => Some((from_reply(&body), super::claude::field(&body, "duration").and_then(|d| d.parse().ok()).unwrap_or(duration))),
-        (404, _) => Some((Vec::new(), 0.0)),
-        _ => None,
+        (429 | 503, _) => None,
+        _ => Some((Vec::new(), 0.0)),
     }
 }
 
@@ -402,8 +487,8 @@ fn hex4(chars: &mut std::str::Chars) -> Option<u16> {
     u16::from_str_radix(&chars.take(4).collect::<String>(), 16).ok()
 }
 
-/// LRC text ("[01:02.50] words", several stamps per line allowed) into sorted timed lines.
-/// Tag lines like "[ar: …]" are skipped.
+/// LRC text ("[01:02.50] words", several stamps per line allowed, plus optional Enhanced LRC
+/// inline word timestamps "<01:02.50>word") into sorted timed lines. Tag lines like "[ar: …]" are skipped.
 pub(crate) fn parse_lrc(text: &str) -> Lines {
     let mut lines = Vec::new();
     for raw in text.lines() {
@@ -417,12 +502,67 @@ pub(crate) fn parse_lrc(text: &str) -> Lines {
             }
             rest = tag[end + 1..].trim_start();
         }
+        let body = rest.trim();
         for t in stamps {
-            lines.push(Line { start: t, end: None, text: rest.trim().to_string(), words: Vec::new() });
+            let (plain, words) = parse_enhanced_words(body, t);
+            lines.push(Line { start: t, end: None, text: plain, words });
         }
     }
     lines.sort_by(|a, b| a.start.total_cmp(&b.start));
     lines
+}
+
+/// Parse Enhanced LRC inline word tags (`<mm:ss.xx>word ...`) if present; otherwise return `(body, [])`.
+fn parse_enhanced_words(body: &str, line_start: f64) -> (String, Vec<(f64, String)>) {
+    if !body.contains('<') {
+        return (body.to_string(), Vec::new());
+    }
+    let mut words: Vec<(f64, String)> = Vec::new();
+    let mut plain = String::new();
+    let mut rest = body;
+    let mut cur_t = line_start;
+    let mut saw_tag = false;
+    while let Some(lt) = rest.find('<') {
+        let before = &rest[..lt];
+        if !before.is_empty() {
+            plain.push_str(before);
+            if saw_tag || !before.trim().is_empty() {
+                words.push((cur_t, before.to_string()));
+            }
+        }
+        let after = &rest[lt + 1..];
+        let Some(gt) = after.find('>') else {
+            plain.push_str(&rest[lt..]);
+            if saw_tag {
+                words.push((cur_t, rest[lt..].to_string()));
+            }
+            rest = "";
+            break;
+        };
+        if let Some(t) = stamp(&after[..gt]) {
+            saw_tag = true;
+            cur_t = t;
+            rest = &after[gt + 1..];
+        } else {
+            let chunk = &rest[lt..lt + 1 + gt + 1];
+            plain.push_str(chunk);
+            if saw_tag {
+                words.push((cur_t, chunk.to_string()));
+            }
+            rest = &after[gt + 1..];
+        }
+    }
+    if !rest.is_empty() {
+        plain.push_str(rest);
+        if saw_tag {
+            words.push((cur_t, rest.to_string()));
+        }
+    }
+    if !saw_tag {
+        return (body.to_string(), Vec::new());
+    }
+    words.retain(|(_, w)| !w.is_empty());
+    (plain.trim().to_string(), words)
 }
 
 /// "mm:ss.xx" (or "mm:ss") → seconds.
