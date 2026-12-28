@@ -333,6 +333,7 @@ impl What {
     }
 }
 
+// None of them is copied to where it's called, or there'd be some hundred of each in the exe.
 #[allow(non_snake_case)] // Direct2D's own names
 impl Canvas {
     /// All that's drawn on it is drawn at once.
@@ -365,6 +366,7 @@ impl Canvas {
     }
 
     /// The brush as it is now.
+    #[inline(never)]
     unsafe fn ink(&self, brush: &ID2D1Brush) -> Ink {
         let Some(notes) = &self.notes else { return Ink::Now(brush.clone()) };
         let mut notes = notes.borrow_mut();
@@ -383,6 +385,7 @@ impl Canvas {
     }
 
     /// Something is drawn: `key` is made of all that's in it, and it's all in the box `local`, before it's turned.
+    #[inline(never)]
     unsafe fn put(&self, key: Key, local: &D2D_RECT_F, what: What) {
         let Some(notes) = &self.notes else { return what.draw(&self.raw, None, &self.at.get(), None) };
         let mut notes = notes.borrow_mut();
@@ -402,6 +405,7 @@ impl Canvas {
     }
 
     /// The last clip or layer ends.
+    #[inline(never)]
     unsafe fn end(&self, what: What) {
         let Some(notes) = &self.notes else { return what.draw(&self.raw, None, &self.at.get(), None) };
         let mut notes = notes.borrow_mut();
@@ -412,59 +416,70 @@ impl Canvas {
     }
 
     /// A panel, in the box `r`, with nothing on it yet. (`brush` is the one for plain colours.)
+    #[inline(never)]
     pub(crate) unsafe fn lay(&self, ground: Rc<Ground>, r: &D2D_RECT_F, brush: &ID2D1Brush) {
         let _ = self.ink(brush);
         let within = if self.notes.is_some() { ground.shape.GetBounds(None).unwrap_or(*r) } else { *r };
         self.put(Key::new(15).n(ground.key), &whole(&within, 0.0), What::Ground(ground));
     }
 
+    #[inline(never)]
     pub(crate) unsafe fn FillRectangle(&self, r: &D2D_RECT_F, brush: &ID2D1Brush) {
         let ink = self.ink(brush);
         self.put(Key::new(1).rect(r).ink(&ink), &wider(r, 0.0), What::Box(*r, ink));
     }
 
+    #[inline(never)]
     pub(crate) unsafe fn DrawRectangle(&self, r: &D2D_RECT_F, brush: &ID2D1Brush, w: f32, _: Option<&ID2D1StrokeStyle>) {
         let ink = self.ink(brush);
         self.put(Key::new(2).rect(r).f(&[w]).ink(&ink), &wider(r, w), What::BoxLine(*r, ink, w));
     }
 
+    #[inline(never)]
     pub(crate) unsafe fn FillRoundedRectangle(&self, r: &D2D1_ROUNDED_RECT, brush: &ID2D1Brush) {
         let ink = self.ink(brush);
         self.put(Key::new(3).rect(&r.rect).f(&[r.radiusX, r.radiusY]).ink(&ink), &wider(&r.rect, 0.0), What::Round(*r, ink));
     }
 
+    #[inline(never)]
     pub(crate) unsafe fn DrawRoundedRectangle(&self, r: &D2D1_ROUNDED_RECT, brush: &ID2D1Brush, w: f32, style: Option<&ID2D1StrokeStyle>) {
         let (ink, style) = (self.ink(brush), style.cloned());
         self.put(Key::new(4).rect(&r.rect).f(&[r.radiusX, r.radiusY, w]).maybe(&style).ink(&ink), &wider(&r.rect, w), What::RoundLine(*r, ink, w, style));
     }
 
+    #[inline(never)]
     pub(crate) unsafe fn FillEllipse(&self, e: &D2D1_ELLIPSE, brush: &ID2D1Brush) {
         let ink = self.ink(brush);
         self.put(Key::new(5).f(&[e.point.X, e.point.Y, e.radiusX, e.radiusY]).ink(&ink), &round_it(e, 0.0), What::Oval(*e, ink));
     }
 
+    #[inline(never)]
     pub(crate) unsafe fn DrawEllipse(&self, e: &D2D1_ELLIPSE, brush: &ID2D1Brush, w: f32, style: Option<&ID2D1StrokeStyle>) {
         let (ink, style) = (self.ink(brush), style.cloned());
         self.put(Key::new(6).f(&[e.point.X, e.point.Y, e.radiusX, e.radiusY, w]).maybe(&style).ink(&ink), &round_it(e, w), What::OvalLine(*e, ink, w, style));
     }
 
+    #[inline(never)]
     pub(crate) unsafe fn DrawLine(&self, a: Vector2, b: Vector2, brush: &ID2D1Brush, w: f32, _: Option<&ID2D1StrokeStyle>) {
         let ink = self.ink(brush);
         self.put(Key::new(7).f(&[a.X, a.Y, b.X, b.Y, w]).ink(&ink), &wider(&rect(a.X, a.Y, b.X, b.Y), w), What::Line([a, b], ink, w));
     }
 
+    #[inline(never)]
     pub(crate) unsafe fn FillGeometry(&self, g: &ID2D1Geometry, brush: &ID2D1Brush, _: Option<&ID2D1Brush>) {
         let ink = self.ink(brush);
         let within = if self.notes.is_some() { g.GetBounds(None).unwrap_or(EVERYWHERE) } else { EVERYWHERE };
         self.put(Key::new(8).of(g).ink(&ink), &whole(&within, 0.0), What::Shape(g.clone(), ink));
     }
 
+    #[inline(never)]
     pub(crate) unsafe fn DrawGeometry(&self, g: &ID2D1Geometry, brush: &ID2D1Brush, w: f32, style: Option<&ID2D1StrokeStyle>) {
         let (ink, style) = (self.ink(brush), style.cloned());
         let within = if self.notes.is_some() { line_box(g, w, style.as_ref()) } else { EVERYWHERE };
         self.put(Key::new(9).of(g).f(&[w]).maybe(&style).ink(&ink), &whole(&within, 1.0), What::ShapeLine(g.clone(), ink, w, style));
     }
 
+    #[inline(never)]
     pub(crate) unsafe fn DrawTextLayout(&self, at: Vector2, layout: &IDWriteTextLayout, brush: &ID2D1Brush, how: D2D1_DRAW_TEXT_OPTIONS) {
         let ink = self.ink(brush);
         let mut within = EVERYWHERE;
@@ -479,12 +494,14 @@ impl Canvas {
         self.put(Key::new(10).of(layout).f(&[at.X, at.Y]).n(how.0 as u64).ink(&ink), &wider(&within, 1.0), What::Text(at, layout.clone(), ink, how));
     }
 
+    #[inline(never)]
     pub(crate) unsafe fn DrawBitmap(&self, b: &ID2D1Bitmap, to: &D2D_RECT_F, opacity: f32, how: D2D1_BITMAP_INTERPOLATION_MODE, from: Option<&D2D_RECT_F>) {
         let key = Key::new(11).of(b).rect(to).f(&[opacity]).n(how.0 as u64);
         self.put(from.map_or(key, |r| key.rect(r)), &wider(to, 0.0), What::Picture(b.clone(), *to, opacity, how, from.copied()));
     }
 
     /// The same, seen from a side.
+    #[inline(never)]
     pub(crate) unsafe fn tilted(&self, b: &ID2D1Bitmap, to: &D2D_RECT_F, opacity: f32, how: D2D1_INTERPOLATION_MODE, from: &D2D_RECT_F, eye: Option<&Matrix4x4>) {
         let key = Key::new(12).of(b).rect(to).f(&[opacity]).n(how.0 as u64).rect(from);
         let Some(m) = eye else { return self.put(key, &wider(to, 0.0), What::Tilted(b.clone(), *to, opacity, how, *from, None)) };
@@ -501,6 +518,7 @@ impl Canvas {
         self.put(key, &wider(&within.flatten().unwrap_or(EVERYWHERE), 1.0), What::Tilted(b.clone(), *to, opacity, how, *from, Some(*m)));
     }
 
+    #[inline(never)]
     pub(crate) unsafe fn PushAxisAlignedClip(&self, r: &D2D_RECT_F, how: D2D1_ANTIALIAS_MODE) {
         self.put(Key::new(13).rect(r).n(how.0 as u64), &wider(r, 0.0), What::Clip(*r, how));
     }
@@ -509,6 +527,7 @@ impl Canvas {
         self.end(What::Unclip);
     }
 
+    #[inline(never)]
     pub(crate) unsafe fn PushLayer(&self, l: &D2D1_LAYER_PARAMETERS, _: Option<&ID2D1Layer>) {
         let layer = Layer { within: l.contentBounds, mask: (*l.geometricMask).clone(), soft: l.maskAntialiasMode, turn: l.maskTransform, opacity: l.opacity, how: l.layerOptions };
         let key = Key::new(14).rect(&layer.within).maybe(&layer.mask).n(layer.soft.0 as u64).turn(&layer.turn).f(&[layer.opacity]).n(layer.how.0 as u64);

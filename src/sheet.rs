@@ -152,7 +152,11 @@ impl Sheet {
         let page = Canvas::noting(target, self.size);
         glass::take();
         draw(&page);
-        let (frame, shapes) = (page.done(), glass::take());
+        self.lay_on(target, page.done(), glass::take())
+    }
+
+    /// (By itself, or there'd be as many of it as there are things to draw.)
+    unsafe fn lay_on(&self, target: &ID2D1DeviceContext, frame: canvas::Frame, shapes: Vec<glass::Shape>) -> Result<()> {
         // A shadow reaches further than what casts it.
         let casts = |all: &[glass::Shape]| all.iter().filter(|s| s.casts).map(|s| (s.cut.outline, s.cut.up)).collect::<Vec<_>>();
         let (dpi, how) = (GetDpiForWindow(self.hwnd), shadow::on().then(glass::on));

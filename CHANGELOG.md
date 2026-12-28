@@ -16,7 +16,11 @@
 - Large and very small text use the cuts of Windows' font that are made for those sizes.
 - Panels have a second, close shadow, which sets them off more clearly.
 - Colours turn into one another without going dull half way.
-- Settings opens with less work, and a top bar or dock that hides is no longer drawn anew in every frame as it slides.
+- **OpenNotch takes about half as much of the processor as before, and often far less.** Nothing about how it looks has changed.
+  - Only what differs from the frame before is drawn and handed to Windows: a row that lights up in Settings costs that row, no longer the whole window. Moving over Settings takes 80 to 90 % less, scrolling 60 % less.
+  - What draws the windows no longer wakes a thread on every processor for each small shape.
+  - Backgrounds and shadows that stay as they are aren't worked out again, and a slider or a window that's dragged follows once per refresh of the screen, however often the mouse reports.
+  - Liquid is only drawn again when something it shows has changed. At rest over a busy window it takes 40 % less.
 - The two colours taken from a cover are picked by how different they look to the eye.
 
 ### Fixed

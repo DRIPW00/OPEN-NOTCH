@@ -295,14 +295,14 @@ fn laid(b: __m128i, a: __m128i) -> __m128i {
 /// is left of what's below. Every step of it counts, or some come out one off.
 pub(crate) struct At {
     opacity: f32,
-    of: [u32; 256],
+    of: Box<[u32; 256]>,
     less: i16,
 }
 
 impl At {
     pub(crate) fn new(opacity: f32) -> At {
         let step = |v: f32| (v / 255.0 * opacity * 255.0).round_ties_even() as u32;
-        At { opacity, of: std::array::from_fn(|v| step(v as f32)), less: 255 - step(255.0) as i16 }
+        At { opacity, of: Box::new(std::array::from_fn(|v| step(v as f32))), less: 255 - step(255.0) as i16 }
     }
 
     /// Lay `above` over it.

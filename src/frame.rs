@@ -131,8 +131,8 @@ struct Kit {
     brush: ID2D1SolidColorBrush,
 }
 
-/// What's drawn on, and the same as it can be read: one for all windows, as large as the largest of them. A window's own
-/// pixels are elsewhere, and only get what's new.
+/// What's drawn on, and the same as it can be read. Windows share them (`room`): a window's own pixels are elsewhere, and only
+/// get what's new.
 struct Surface {
     of: usize,
     size: (i32, i32),
@@ -142,7 +142,19 @@ struct Surface {
 
 thread_local! {
     static KIT: RefCell<Option<Kit>> = const { RefCell::new(None) };
-    static SURFACE: RefCell<Option<Surface>> = const { RefCell::new(None) };
+    static SURFACES: RefCell<Vec<Surface>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Which of the surfaces there are is for something of this size, and how large it has to be: one that fits, or one that's made
+/// larger, unless that takes more than another one would. (The bar is as wide as the screen, Settings half as tall.)
+fn room(all: &[(i32, i32)], size: (i32, i32)) -> (Option<usize>, (i32, i32)) {
+    let area = |s: (i32, i32)| s.0 as i64 * s.1 as i64;
+    let both = |s: (i32, i32)| (s.0.max(size.0), s.1.max(size.1));
+    let more = |i: &usize| area(both(all[*i])) - area(all[*i]);
+    match (0..all.len()).min_by_key(more).filter(|i| more(i) <= area(size)) {
+        Some(i) => (Some(i), both(all[i])),
+        None => (None, size),
+    }
 }
 
 fn pixel_format() -> D2D1_PIXEL_FORMAT {
@@ -154,18 +166,21 @@ fn pixel_format() -> D2D1_PIXEL_FORMAT {
 /// is done while it's being drawn on another thread, and then `take` gets the pixels: which turn, which of its parts, a row
 /// of the surface, and what's in it.
 pub(crate) unsafe fn onto(target: &ID2D1DeviceContext, size: (i32, i32), turns: &[&[RECT]], mut draw: impl FnMut(usize, &ID2D1RenderTarget), meanwhile: impl FnOnce(), mut take: impl FnMut(usize, usize, i32, &[u32])) -> Result<()> {
-    SURFACE.with(|s| {
-        let mut s = s.borrow_mut();
+    SURFACES.with(|s| {
+        let mut all = s.borrow_mut();
         let of = target.as_raw() as usize;
-        let was = s.as_ref().filter(|s| s.of == of).map_or((0, 0), |s| s.size);
-        if was.0 < size.0 || was.1 < size.1 {
+        all.retain(|s| s.of == of);
+        let (i, size) = room(&all.iter().map(|s| s.size).collect::<Vec<_>>(), size);
+        let i = i.filter(|i| all[*i].size == size).map_or_else(|| {
             target.SetTarget(None);
-            *s = None; // first: both at once are large
-            let size = (was.0.max(size.0), was.1.max(size.1));
+            if let Some(i) = i {
+                all.remove(i); // first: both at once are large
+            }
             let make = |options| target.CreateBitmap(D2D_SIZE_U { width: size.0 as u32, height: size.1 as u32 }, None, 0, &D2D1_BITMAP_PROPERTIES1 { pixelFormat: pixel_format(), dpiX: 96.0, dpiY: 96.0, bitmapOptions: options, colorContext: std::mem::ManuallyDrop::new(None) });
-            *s = Some(Surface { of, size, on: make(D2D1_BITMAP_OPTIONS_TARGET)?, read: make(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW)? });
-        }
-        let Some(s) = &*s else { return Err(E_FAIL.into()) };
+            all.push(Surface { of, size, on: make(D2D1_BITMAP_OPTIONS_TARGET)?, read: make(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW)? });
+            Result::Ok(all.len() - 1)
+        }, Ok)?;
+        let s = &all[i];
         target.SetTarget(&s.on);
         for (i, parts) in turns.iter().enumerate().filter(|t| !t.1.is_empty()) {
             target.BeginDraw();
@@ -207,7 +222,7 @@ pub(crate) fn drawing_kept() -> bool {
 /// All that's drawn with, none of it made yet; what there was is no longer kept here.
 pub(crate) fn drawing(scale: f32) -> (Made<ID2D1Factory>, Made<ID2D1DeviceContext>, Made<ID2D1SolidColorBrush>, Made<Gfx>) {
     KIT.with(|k| k.borrow_mut().take());
-    drop(SURFACE.take());
+    drop(SURFACES.take());
     canvas::forget_all();
     ground::rest();
     let gfx = move || unsafe { Gfx::new(&kit().factory, scale) }.expect("DirectWrite");

@@ -9,7 +9,7 @@ pub(crate) const NEW: [&str; 7] = [
     "Appearance: continuous corners.",
     "Appearance: motion follows the Windows animation effects setting.",
     "Text moves smoothly in animations.",
-    "Lower processor use when Settings opens and the top bar or dock slides.",
+    "Substantially lower processor use: only what has changed is redrawn.",
 ];
 
 pub(crate) const FIXED: [&str; 1] = [
