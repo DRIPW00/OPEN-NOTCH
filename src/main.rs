@@ -142,6 +142,9 @@ mod overview;
 mod pane;
 mod switcher;
 mod wall;
+mod wallpaper;
+mod wallpaper_live;
+mod screensaver;
 mod wifi;
 mod winstart;
 
@@ -527,7 +530,10 @@ struct App {
     /// Windows dragged to the top or a side (tiles.rs).
     tiles: Option<tiles::Tiles>,
     /// Alt+Tab.
+    /// The curved Alt+Tab wall.
     wall: Option<wall::Wall>,
+    /// Desktop & synced lock screen wallpaper changer (static + live video).
+    wallpaper: wallpaper::WallManager,
     /// Windows+Tab.
     overview: Option<overview::Overview>,
     /// Windows for what's left of a layout (assist.rs).
@@ -840,6 +846,7 @@ impl App {
             osd: None,
             tiles: None,
             wall: None,
+            wallpaper: wallpaper::WallManager::new(),
             overview: None,
             assist: None,
             going: None,
@@ -1109,6 +1116,9 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.wallpaper.stop_live();
+        wallpaper::restore_system();
+        screensaver::restore_system();
         connect::stop_all();
         self.save_rest();
         unsafe {
@@ -1122,8 +1132,12 @@ impl Drop for App {
 }
 
 fn main() -> Result<()> {
+    // Launched by Windows as OpenNotchSaver.scr (/s, /p, /c)?
+    if screensaver::run_if_saver() {
+        return Ok(());
+    }
     // Started by ourselves for one job, in memory of its own that goes with it?
-    if dock::guarding() || claude::asked() || mirror::helping() {
+    if dock::guarding() || claude::asked() || mirror::helping() || wallpaper::helping() {
         return Ok(());
     }
     if setup::run()? {

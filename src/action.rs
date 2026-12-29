@@ -191,6 +191,28 @@ pub(crate) enum Action {
     /// Settings: a page's show/hide switch, and its drag handle (press and drag to reorder).
     TabToggle(Page),
     TabGrip(usize),
+    /// Settings > Wallpaper: enable, pick file/folder, clear, slideshow next/prev, fit, lock sync, live options.
+    WallToggle,
+    WallPickFile,
+    WallPickFolder,
+    WallClear,
+    WallNext,
+    WallPrev,
+    WallFit(usize),
+    WallSyncLock,
+    WallInterval(usize),
+    WallShuffle,
+    WallOnUnlock,
+    WallPauseCovered,
+    WallPauseSaver,
+    WallMute,
+    WallLockSettings,
+    WallSaver,
+    WallSaverWait(usize),
+    WallSaverLock,
+    WallSaverClock,
+    WallSaverStart,
+    WallSkipCurtain,
 }
 
 impl Action {

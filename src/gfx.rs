@@ -141,11 +141,13 @@ pub enum Icon {
     TopBar,
     DockBar,
     Panes,
+    Wallpaper,
 }
 
 /// Icons as 24×24 SVG-style paths (same shapes as the design).
 /// `true` = filled, `false` = drawn as a 2px line.
-const ICONS: [(Icon, bool, &str); 79] = [
+const ICONS: [(Icon, bool, &str); 80] = [
+    (Icon::Wallpaper, false, "M3.5 5 H20.5 V19 H3.5 Z M4.5 16.5 L9.5 11.5 L13.5 15.5 L16 13 L19.5 16.5 M15.5 7.8 A1.3 1.3 0 1 1 15.5 10.4 A1.3 1.3 0 1 1 15.5 7.8 Z"),
     (Icon::Half, false, "M12 3 A9 9 0 1 1 12 21 A9 9 0 1 1 12 3 Z M12 3 V21 M14.2 3.8 V20.2 M16.4 5 V19 M18.6 7 V17"),
     (Icon::Drop, false, "M3 5 H7 A2 2 0 0 1 9 7 A2.5 2.5 0 0 0 11.5 9.5 H12.5 A2.5 2.5 0 0 0 15 7 A2 2 0 0 1 17 5 H21 M12 14 V20.5 M9 17.5 L12 20.5 L15 17.5"),
     (Icon::Stack, false, "M4 9 H20 V20 H4 Z M6.5 5 H17.5"),

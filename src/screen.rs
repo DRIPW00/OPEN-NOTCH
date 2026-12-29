@@ -250,6 +250,8 @@ impl App {
         // In our own bar the notch has its own strip: maximised apps start below it.
         let beside = cover == Cover::Maximized && (self.in_bar() || self.on_dock()) || self.over_full.is_some();
         let covered = cover != Cover::None && !beside;
+        let saver = self.battery.as_ref().is_some_and(|b| b.saver);
+        self.wallpaper.update_live_pause(&self.prefs.wall, cover != Cover::None, saver);
         self.refresh_bar();
         if covered != self.covered {
             self.covered = covered;
@@ -425,9 +427,11 @@ impl App {
     pub(crate) unsafe fn battery_changed(&mut self) {
         let before = self.battery;
         self.battery = sysinfo::battery();
-        if glass::spare(self.battery.as_ref().is_some_and(|b| b.saver)) {
+        let saver = self.battery.as_ref().is_some_and(|b| b.saver);
+        if glass::spare(saver) {
             self.follow_looks();
         }
+        self.wallpaper.update_live_pause(&self.prefs.wall, self.covered || self.fullscreen, saver);
         match (&self.battery, before) {
             _ if !self.prefs.has(Part::Battery) => self.redraw(),
             (Some(b), Some(was)) if low_battery(was, *b) => {

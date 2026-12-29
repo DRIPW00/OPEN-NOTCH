@@ -15,8 +15,10 @@ features = [
     "ApplicationModel",
     "Graphics",
     "Media_Control",
+    "Storage",
     "Storage_Streams",
     "System",
+    "System_UserProfile",
     "Graphics_Capture", # Liquid glass (liquid.rs): the picture of what's behind, as a texture
     "Graphics_DirectX_Direct3D11",
     "Graphics_Imaging", # text off the screen (grab.rs)
@@ -80,6 +82,7 @@ features = [
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_SystemServices",
+    "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ]

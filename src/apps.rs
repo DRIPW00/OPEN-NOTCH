@@ -385,7 +385,13 @@ impl Power {
         let shutdown = |how| run(&system_tool("shutdown.exe"), how, "", SW_HIDE);
         match self {
             // SAFETY: plain calls without arguments that could be wrong.
-            Power::Lock => drop(unsafe { windows::Win32::System::Shutdown::LockWorkStation() }),
+            Power::Lock => {
+                if crate::screensaver::enabled_in_prefs() {
+                    crate::screensaver::trigger_now(true);
+                } else {
+                    drop(unsafe { windows::Win32::System::Shutdown::LockWorkStation() });
+                }
+            }
             Power::Sleep => drop(std::thread::spawn(|| unsafe { windows::Win32::System::Power::SetSuspendState(false, false, false) })),
             Power::SignOut => shutdown("/l"),
             Power::Restart => shutdown("/r /t 0"),

@@ -112,6 +112,8 @@ pub(crate) struct PrefsView {
     show: Option<String>,
     /// ... with how much longer, s.
     flash: Option<(String, f32)>,
+    /// Cached Direct2D bitmap of the current wallpaper preview, keyed by `Preview::id`.
+    wall_bmp: RefCell<Option<(u64, ID2D1Bitmap)>>,
 }
 
 /// What sliders were dragged for since the last frame: how glass looks, or how large the dock is.
@@ -119,6 +121,13 @@ pub(crate) struct PrefsView {
 pub(crate) struct Dragged {
     glass: bool,
     dock: bool,
+    wall_audio: bool,
+}
+
+impl PrefsView {
+    pub(crate) fn on_wallpaper(&self) -> bool {
+        self.tab == Tab::Wallpaper
+    }
 }
 
 /// What's on the page that's shown, and where it is (`aim_prefs`).
@@ -267,6 +276,7 @@ impl App {
             found: Vec::new(),
             show: None,
             flash: None,
+            wall_bmp: RefCell::new(None),
         })
     }
 
@@ -323,6 +333,7 @@ impl App {
         view.flash = view.flash.take().map(|(row, left)| (row, left - dt)).filter(|f| f.1 > 0.0);
         if view.pour.gone() {
             self.prefs_view = None;
+            self.wallpaper.drop_preview();
             self.in_use();
             self.check_covered();
             return false;
@@ -353,6 +364,10 @@ impl App {
         turn_to(view, tab);
         view.more = more.flatten();
         (view.show, view.flash) = (Some(row.clone()), Some((row, FLASH_S)));
+        if tab == Tab::Wallpaper {
+            self.wallpaper.refresh_system_flags();
+            self.wallpaper.ensure_preview(self.hwnd);
+        }
         self.prefs_changed();
     }
 
@@ -384,7 +399,7 @@ impl App {
             Control::Slider(..) => 250.0,
             Control::Button(Some(word), _) => widest(&[word], &fonts.choice) + 28.0,
             Control::Page(_, _, options) => if *options { 40.0 + 88.0 } else { 40.0 },
-            Control::Button(None, _) | Control::Checks(_) | Control::Looks(_) | Control::Own | Control::News => 0.0,
+            Control::Button(None, _) | Control::Checks(_) | Control::Looks(_) | Control::Own | Control::News | Control::WallPreview => 0.0,
         }
     }
 
@@ -686,7 +701,7 @@ impl App {
         let (left, right, mid) = (LEFT + PAD + if row.sub { IN } else { 0.0 }, RIGHT - PAD, top + tall / 2.0);
         let wide = self.control_wide(row);
         let control = rect(y(right - wide), y(mid - CONTROL_H / 2.0), y(right), y(mid + CONTROL_H / 2.0));
-        if !matches!(row.control, Control::Checks(_) | Control::Looks(_) | Control::News) {
+        if !matches!(row.control, Control::Checks(_) | Control::Looks(_) | Control::News | Control::WallPreview) {
             self.words(t, brush, (left, right - wide - if wide > 0.0 { PAD } else { 0.0 }), (top, tall), &row.name, &row.note, a);
         }
         match row.side {
@@ -850,6 +865,9 @@ impl App {
                     self.gfx.text(t, text, &fonts.artist, rect(y(left + NEWS_TAG), y(at), y(right), y(at + NEWS_H)), brush);
                 }
             }
+            Control::WallPreview => {
+                self.draw_wall_preview(t, brush, view, top, tall, a);
+            }
             Control::Own | Control::Page(..) => {}
         }
         None
@@ -893,6 +911,100 @@ impl App {
             sheet::switch(t, &self.brush, s, RIGHT - PAD, mid, k, 1.0);
             spots.push((rect(y(RIGHT - 64.0), y(rests), y(RIGHT), y(rests + PAGE_H)), Spot::Do(Action::TabToggle(page)), false));
             spots.push((rect(y(LEFT), y(rests), y(RIGHT - 64.0), y(rests + PAGE_H)), grip, false));
+        }
+    }
+
+    /// Preview card on Settings > Wallpaper: 16:9 thumbnail + status + error/notice.
+    unsafe fn draw_wall_preview(&self, t: &Canvas, brush: &ID2D1Brush, view: &PrefsView, top: f32, tall: f32, a: f32) {
+        let (s, fonts) = (self.dpi_scale, &self.gfx.fonts);
+        let y = |v: f32| v * s;
+        let left = LEFT + PAD;
+        let right = RIGHT - PAD;
+        let (pw, ph) = (204.0, 114.0);
+        let py = top + (tall - ph) / 2.0;
+        let box_r = rect(y(left), y(py), y(left + pw), y(py + ph));
+
+        // Frame background
+        self.ink(0x000000, 0.35 * a);
+        self.round_box(t, brush, box_r, 10.0);
+
+        if let Some(prev) = self.wallpaper.preview.as_ref() {
+            let mut cached = view.wall_bmp.borrow_mut();
+            if cached.as_ref().is_none_or(|(id, _)| *id != prev.id) {
+                *cached = gfx::picture(t.raw(), prev.px.as_ptr().cast(), prev.w, prev.h).ok().map(|b| (prev.id, b));
+            }
+            if let Some((_, bmp)) = cached.as_ref() {
+                let how = D2D1_BITMAP_BRUSH_PROPERTIES {
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                };
+                let sx = (box_r.right - box_r.left) / prev.w.max(1) as f32;
+                let sy = (box_r.bottom - box_r.top) / prev.h.max(1) as f32;
+                let place = Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: box_r.left, M32: box_r.top };
+                if let Ok(bbrush) = t.raw().CreateBitmapBrush(bmp, Some(&how), None) {
+                    bbrush.SetOpacity(a);
+                    bbrush.SetTransform(&place);
+                    t.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: box_r, radiusX: y(10.0), radiusY: y(10.0) }, &bbrush);
+                }
+            }
+        } else {
+            *view.wall_bmp.borrow_mut() = None;
+            self.ink(0xFFFFFF, 0.35 * a);
+            self.gfx.icon(t, Icon::Wallpaper, (box_r.left + box_r.right) / 2.0, (box_r.top + box_r.bottom) / 2.0, y(26.0), brush);
+        }
+
+        // Subtle border around preview
+        self.ink(0xFFFFFF, 0.14 * a);
+        t.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: box_r, radiusX: y(10.0), radiusY: y(10.0) }, brush, y(1.0), None);
+
+        // Live video pill badge on preview
+        if self.wallpaper.active_is_video() {
+            let badge = rect(box_r.left + y(8.0), box_r.top + y(8.0), box_r.left + y(76.0), box_r.top + y(26.0));
+            self.ink(0x000000, 0.65 * a);
+            self.round_box(t, brush, badge, 6.0);
+            self.ink(0x30D158, a);
+            t.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: badge.left + y(9.0), Y: (badge.top + badge.bottom) / 2.0 }, radiusX: y(3.0), radiusY: y(3.0) }, brush);
+            self.ink(0xFFFFFF, 0.95 * a);
+            self.gfx.text(t, "Live", &fonts.bubble_text, rect(badge.left + y(17.0), badge.top, badge.right - y(4.0), badge.bottom), brush);
+        }
+
+        // Info column on the right
+        let tx = left + pw + 18.0;
+        let title = if self.prefs.wall.path.is_empty() {
+            "No wallpaper selected".to_string()
+        } else {
+            self.wallpaper.active_name()
+        };
+        self.ink(0xFFFFFF, 0.95 * a);
+        self.gfx.text(t, &title, &fonts.pill, rect(y(tx), y(py + 6.0), y(right), y(py + 28.0)), brush);
+
+        let state = if self.wallpaper.applying {
+            "Applying wallpaper…".to_string()
+        } else if !self.prefs.wall.on {
+            if self.prefs.wall.path.is_empty() {
+                "Pick a local image, video, or folder below to get started.".to_string()
+            } else {
+                "Wallpaper changer is off.".to_string()
+            }
+        } else {
+            let target = if self.prefs.wall.sync_lock { "Desktop & Lock screen (synced)" } else { "Desktop only" };
+            let kind = if self.wallpaper.active_is_video() { "Live video" } else { "Static image" };
+            let fit = settings::WALL_FITS.get(self.prefs.wall.fit).copied().unwrap_or("Fill");
+            format!("{kind} · {target} · {fit}")
+        };
+        self.ink(0xFFFFFF, 0.62 * a);
+        self.gfx.text(t, &state, &fonts.bubble_text, rect(y(tx), y(py + 32.0), y(right), y(py + 68.0)), brush);
+
+        if let Some(err) = self.wallpaper.error.as_deref().or(self.wallpaper.live_notice.as_deref()) {
+            self.ink(MIC_ORANGE, 0.95 * a);
+            self.gfx.text(t, err, &fonts.bubble_text, rect(y(tx), y(py + 70.0), y(right), y(py + ph)), brush);
+        } else if self.wallpaper.is_folder() {
+            let count = self.wallpaper.items.len();
+            let every = settings::WALL_INTERVALS.get(self.prefs.wall.interval).map_or("Manual", |i| i.0);
+            let detail = format!("Folder slideshow · {count} {} · {every}", if count == 1 { "item" } else { "items" });
+            self.ink(0xFFFFFF, 0.45 * a);
+            self.gfx.text(t, &detail, &fonts.bubble_text, rect(y(tx), y(py + 70.0), y(right), y(py + ph)), brush);
         }
     }
 
@@ -1150,6 +1262,12 @@ impl App {
             Some(Spot::Tab(tab)) => {
                 if tab != view.tab || !view.query.blank() {
                     turn_to(view, tab);
+                    if tab == Tab::Wallpaper {
+                        self.wallpaper.refresh_system_flags();
+                        self.wallpaper.ensure_preview(self.hwnd);
+                    } else {
+                        self.wallpaper.drop_preview();
+                    }
                 }
             }
             Some(Spot::Close) => return self.close_prefs(true),
@@ -1218,6 +1336,15 @@ impl App {
             // As tall as the taskbar is the usual, and stays so if that changes.
             Slide::DockHeight => self.prefs.dock_h = Some(onepiece::HEIGHTS.start() + to).filter(|h| *h != usual).unwrap_or(0),
             Slide::DockLength => self.prefs.dock_len = if to == 0 { 0 } else { onepiece::LENGTHS.start() + to - 1 },
+            Slide::WallVolume => {
+                let to = to.min(100);
+                if self.prefs.wall.volume != to {
+                    self.prefs.wall.volume = to;
+                    self.dragged.wall_audio = true;
+                    self.keep_going();
+                }
+                return self.prefs_changed();
+            }
         }
         if (h, len) != (self.prefs.dock_h, self.prefs.dock_len) {
             self.dragged.dock = true;
@@ -1243,7 +1370,7 @@ impl App {
 
     /// With the next frame: everything a slider changes, once, however many steps it went meanwhile.
     pub(crate) unsafe fn follow_sliders(&mut self) {
-        let Dragged { glass, dock } = std::mem::take(&mut self.dragged);
+        let Dragged { glass, dock, wall_audio } = std::mem::take(&mut self.dragged);
         if glass {
             self.follow_looks();
             let _ = (self.draw_menu(), self.draw_start());
@@ -1252,6 +1379,9 @@ impl App {
             self.dock_changed();
             self.watch_windows(); // the strip is as tall as the dock
             self.prefs_changed();
+        }
+        if wall_audio {
+            self.wallpaper.update_live_audio(&self.prefs.wall);
         }
     }
 
