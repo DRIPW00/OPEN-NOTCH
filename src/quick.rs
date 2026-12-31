@@ -106,11 +106,7 @@ impl App {
                 SetThreadExecutionState(ES_CONTINUOUS | keep); // Windows drops it when we close
             }
             Action::Lock => {
-                if self.prefs.wall.saver {
-                    screensaver::trigger_now(true);
-                } else {
-                    let _ = windows::Win32::System::Shutdown::LockWorkStation();
-                }
+                let _ = windows::Win32::System::Shutdown::LockWorkStation();
             }
             // A moment later, so letting go of the mouse doesn't wake it again.
             Action::ScreenOff => {

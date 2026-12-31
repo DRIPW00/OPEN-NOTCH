@@ -5,14 +5,13 @@ use super::*;
 use field::Focus;
 
 /// (its name and what it does, for Settings), in the order of keys::COMBOS.
-pub(crate) const SHORTCUTS: [(&str, &str); 7] = [
+pub(crate) const SHORTCUTS: [(&str, &str); 6] = [
     ("Windows + Alt + Space", "Open the notch; the arrow keys go about it, Enter presses, Esc closes"),
     ("Windows + Alt + T", "Add a task"),
     ("Windows + Alt + C", "Copy text from the screen"),
     ("Windows + Alt + P", "Pick a colour from the screen"),
     ("Windows + Alt + M", "Microphone on or off"),
     ("Windows + V", "The Clipboard page, in place of Windows' list: Enter pastes"),
-    ("Windows + Alt + L", "Lock with the live lock screen"),
 ];
 /// Holding an arrow on a slider goes this far each time.
 const STEP: f32 = 0.02;
@@ -46,13 +45,6 @@ impl App {
                 self.open_by_key(Some(Page::Clipboard), Focus::Find);
                 self.clip_paste = self.focus.is_some();
                 self.ring_moved();
-            }
-            6 => {
-                if self.prefs.wall.saver {
-                    screensaver::trigger_now(true);
-                } else {
-                    let _ = windows::Win32::System::Shutdown::LockWorkStation();
-                }
             }
             _ => {}
         }

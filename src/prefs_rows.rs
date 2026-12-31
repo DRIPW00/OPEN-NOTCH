@@ -14,7 +14,6 @@ use std::borrow::Cow;
 pub(crate) enum Tab {
     General,
     Look,
-    Wallpaper,
     Open,
     Pages,
     Notes,
@@ -29,10 +28,9 @@ pub(crate) enum Tab {
 
 /// (page, its name, its icon and that one's colour, the heading it's under). The colours are as light and as
 /// strong as each other, so that none is louder.
-pub(crate) const TABS: [(Tab, &str, Icon, u32, &str); 13] = [
+pub(crate) const TABS: [(Tab, &str, Icon, u32, &str); 12] = [
     (Tab::General, "General", Icon::Mixer, 0x6D727A, ""),
     (Tab::Look, "Appearance", Icon::Half, 0x7974C7, ""),
-    (Tab::Wallpaper, "Wallpaper", Icon::Wallpaper, 0x3A9D8F, ""),
     (Tab::Open, "Behaviour", Icon::Drop, 0x3E84C8, "Notch"),
     (Tab::Pages, "Tabs", Icon::Stack, 0x009697, "Notch"),
     (Tab::Notes, "Notifications", Icon::Bell, 0xC05F59, "Notch"),
@@ -62,7 +60,6 @@ pub(crate) enum Slide {
     Delay,
     DockHeight,
     DockLength,
-    WallVolume,
 }
 
 /// The hover delay goes by so much, ms.
@@ -72,7 +69,7 @@ pub(crate) const DELAY_STEP: u32 = 50;
 pub(crate) fn most_of(what: Slide) -> u32 {
     match what {
         Slide::Clear => CLEAR_MAX,
-        Slide::Blur | Slide::Vivid | Slide::Grain | Slide::Bend | Slide::Shine | Slide::WallVolume => 100,
+        Slide::Blur | Slide::Vivid | Slide::Grain | Slide::Bend | Slide::Shine => 100,
         Slide::Delay => (settings::HOVER_MAX_MS - settings::HOVER_MIN_MS) / DELAY_STEP,
         Slide::DockHeight => onepiece::HEIGHTS.end() - onepiece::HEIGHTS.start(),
         Slide::DockLength => onepiece::LENGTHS.end() - onepiece::LENGTHS.start() + 1,
@@ -103,8 +100,6 @@ pub(crate) enum Control {
     Own,
     /// What this version brings.
     News,
-    /// Wallpaper preview card.
-    WallPreview,
     /// A tab of the notch: which, whether it's there, and whether it has options below it.
     Page(Page, bool, bool),
 }
@@ -172,7 +167,6 @@ const KEYS: [(&str, &str); shortcuts::SHORTCUTS.len()] = [
     ("Pick a colour from the screen", "Win + Alt + P"),
     ("Mute or unmute the microphone", "Win + Alt + M"),
     ("Open clipboard history", "Win + V"),
-    ("Live lock screen", "Win + Alt + L"),
 ];
 
 /// What other parts say of themselves, as all is said here: with a full stop.
@@ -258,90 +252,6 @@ impl App {
                         switch("Follow Windows animation effects", "When they are off in Windows, OpenNotch changes without motion.", p.follow_motion, Action::FollowMotion).words("reduce motion accessibility"),
                     ]),
                 ]
-            }
-            Tab::Wallpaper => {
-                let w = &p.wall;
-                let has_path = !w.path.is_empty();
-                let is_folder = self.wallpaper.is_folder();
-                let count = self.wallpaper.items.len();
-                let lock_note: Cow<'static, str> = if self.wallpaper.policy_locked {
-                    "Lock screen image is managed by a Windows policy on this PC.".into()
-                } else if self.wallpaper.spotlight {
-                    "Windows Spotlight is on and may later replace the lock screen image.".into()
-                } else {
-                    "Applies the image, or a frame from a live video, to the Windows lock screen.".into()
-                };
-                let file_note: Cow<'static, str> = if has_path && !is_folder {
-                    w.path.clone().into()
-                } else {
-                    "Local image (JPG, PNG, WebP…) or live video (MP4, MOV, WebM…).".into()
-                };
-                let folder_note: Cow<'static, str> = if is_folder {
-                    format!("{} ({count} supported {})", w.path, if count == 1 { "file" } else { "files" }).into()
-                } else {
-                    "Cycles through local images and live videos in a folder.".into()
-                };
-                let pick_label = if self.wallpaper.picking { None } else { Some("Browse") };
-                let mut source_rows = vec![
-                    switch("Wallpaper changer", "Manages desktop and synced lock screen wallpaper locally.", w.on, Action::WallToggle).words("desktop lockscreen live video background"),
-                    Row::new("Choose file", file_note, Control::Button(pick_label, Action::WallPickFile)).words("image video mp4 local"),
-                    Row::new("Choose folder", folder_note, Control::Button(pick_label, Action::WallPickFolder)).words("slideshow directory folder"),
-                ];
-                if is_folder && count > 1 {
-                    source_rows.push(Row::new(
-                        "Current item",
-                        self.wallpaper.active_name(),
-                        Control::Steps(format!("{count} items"), [Some(Action::WallPrev), Some(Action::WallNext)]),
-                    ).words("next previous skip"));
-                }
-                if has_path {
-                    source_rows.push(Row::new("Clear source", "Stops managing wallpaper and clears the chosen path.", Control::Button(Some("Clear"), Action::WallClear)).words("remove reset"));
-                }
-
-                let mut display_rows = vec![
-                    switch("Sync lock screen", "", w.sync_lock, Action::WallSyncLock).words("lockscreen spotlight"),
-                ];
-                display_rows[0].note = lock_note;
-                display_rows.push(
-                    Row::new("Windows Spotlight", "Switch Lock screen personalisation to Picture so Spotlight doesn't overwrite it.", Control::Button(Some("Open settings"), Action::WallLockSettings))
-                        .under(w.sync_lock && self.wallpaper.spotlight)
-                        .words("spotlight lockscreen"),
-                );
-                display_rows.push(menu("Fit", "Synced across all connected monitors.", &settings::WALL_FITS, w.fit, Action::WallFit).words("fill stretch center span scale"));
-
-                let mut groups = vec![
-                    group("", vec![Row::new("Preview", "", Control::WallPreview).words("wallpaper preview")]),
-                    group("Source", source_rows),
-                    group("Display", display_rows),
-                ];
-
-                if is_folder {
-                    let intervals: Vec<&'static str> = settings::WALL_INTERVALS.iter().map(|i| i.0).collect();
-                    groups.push(group("Slideshow", vec![
-                        menu("Change every", "", &intervals, w.interval, Action::WallInterval).words("interval timer rotate"),
-                        switch("Shuffle", "Picks files in random order.", w.shuffle, Action::WallShuffle).words("random"),
-                        switch("Change on unlock", "Advances to the next wallpaper when you unlock Windows.", w.on_unlock, Action::WallOnUnlock).words("lockscreen unlock"),
-                    ]));
-                }
-
-                groups.push(group("Live video", vec![
-                    switch("Pause when covered", "Pauses video decoding while a full-screen or maximised window covers the desktop.", w.pause_covered, Action::WallPauseCovered).words("game fps performance cpu gpu"),
-                    switch("Pause on battery saver", "Pauses video decoding while Windows battery saver is on.", w.pause_saver, Action::WallPauseSaver).words("power laptop"),
-                    switch("Mute audio", "Silences audio from live video wallpapers.", w.muted, Action::WallMute).words("sound silent"),
-                    slider("Volume", Slide::WallVolume, w.volume, format!("{}%", w.volume)).under(!w.muted).words("sound live video"),
-                ]));
-
-                let waits: Vec<&'static str> = settings::SAVER_WAITS.iter().map(|i| i.0).collect();
-                groups.push(group("Live lock screen", vec![
-                    switch("Live lock screen", "Plays your synced live wallpaper full-screen when locking or idle (no admin required).", w.saver, Action::WallSaver).words("screensaver lockscreen video idle"),
-                    menu("Start after", "", &waits, w.saver_wait, Action::WallSaverWait).under(w.saver).words("timeout idle minutes"),
-                    switch("Require sign-in on wake", "Opens Windows PIN / password sign-in when you click Sign in.", w.saver_lock, Action::WallSaverLock).under(w.saver).words("password pin security lock"),
-                    switch("Skip Windows lock curtain", "Goes straight to the PIN / password prompt without Windows' extra lock screen (asks for admin permission once).", self.wallpaper.skip_curtain, Action::WallSkipCurtain).under(w.saver && w.saver_lock).words("direct signin password bypass curtain nolockscreen"),
-                    switch("Show lock screen clock", "Displays the date and time over the live lock screen.", w.saver_clock, Action::WallSaverClock).under(w.saver).words("time date overlay"),
-                    Row::new("Start live lock screen", "Launches the live lock screen now (or press Win + Alt + L anytime).", Control::Button(Some("Start now"), Action::WallSaverStart)).under(w.saver).words("preview test lock now"),
-                ]));
-
-                groups
             }
             Tab::Open => {
                 // The bar and the dock wait as long when they hide.
@@ -573,7 +483,6 @@ pub(crate) fn tall(row: &Row, own: f32) -> f32 {
         Control::Looks(_) => 128.0,
         Control::Own => own,
         Control::News => 16.0 + (news::NEW.len() + news::FIXED.len()) as f32 * NEWS_H,
-        Control::WallPreview => 142.0,
         Control::Page(..) => PAGE_H,
         _ if row.sub => if noted { 50.0 } else { 40.0 },
         _ => if noted { 54.0 } else { 44.0 },

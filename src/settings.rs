@@ -117,88 +117,7 @@ pub struct Prefs {
     pub timer: u32,
     /// The screen edge the notch sits on.
     pub edge: Edge,
-    /// Settings > Wallpaper: desktop & synced lock screen (static images or live video).
-    pub wall: Wallpaper,
 }
-
-/// Wallpaper changer settings (Settings > Wallpaper).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Wallpaper {
-    /// Whether OpenNotch manages the wallpaper.
-    pub on: bool,
-    /// Local image, video, or folder path.
-    pub path: String,
-    /// Index into `WALL_FITS`: Fill, Fit, Stretch, Center, Span.
-    pub fit: usize,
-    /// Sync desktop wallpaper (or video poster frame) to the Windows lock screen.
-    pub sync_lock: bool,
-    /// Slideshow interval when `path` is a folder (index into `WALL_INTERVALS`).
-    pub interval: usize,
-    /// Shuffle order for folder slideshows.
-    pub shuffle: bool,
-    /// Advance to the next item in the folder when unlocking Windows.
-    pub on_unlock: bool,
-    /// Live video: pause while a full-screen or maximised window covers the desktop.
-    pub pause_covered: bool,
-    /// Live video: pause while Windows battery saver is on.
-    pub pause_saver: bool,
-    /// Live video: mute audio (on by default).
-    pub muted: bool,
-    /// Live video: volume 0..=100 when unmuted.
-    pub volume: u32,
-    /// Live lock screen (Windows screensaver `.scr` mode).
-    pub saver: bool,
-    /// Idle wait before live lock screen starts (index into `SAVER_WAITS`).
-    pub saver_wait: usize,
-    /// Require Windows sign-in (PIN / Hello) when waking from the live lock screen.
-    pub saver_lock: bool,
-    /// Show sleek clock and date overlay on the live lock screen.
-    pub saver_clock: bool,
-}
-
-impl Default for Wallpaper {
-    fn default() -> Self {
-        Wallpaper {
-            on: false,
-            path: String::new(),
-            fit: 0,
-            sync_lock: true,
-            interval: 3,
-            shuffle: false,
-            on_unlock: false,
-            pause_covered: true,
-            pause_saver: true,
-            muted: true,
-            volume: 25,
-            saver: false,
-            saver_wait: 2,
-            saver_lock: true,
-            saver_clock: true,
-        }
-    }
-}
-
-/// Idle wait choices before the live lock screen starts: (label, seconds).
-pub const SAVER_WAITS: [(&str, u32); 6] = [
-    ("1 minute", 60),
-    ("2 minutes", 120),
-    ("5 minutes", 300),
-    ("10 minutes", 600),
-    ("15 minutes", 900),
-    ("30 minutes", 1800),
-];
-
-/// How the wallpaper is fitted to the screen.
-pub const WALL_FITS: [&str; 5] = ["Fill", "Fit", "Stretch", "Center", "Span"];
-/// Folder slideshow intervals: (label, seconds; None = manual only).
-pub const WALL_INTERVALS: [(&str, Option<u32>); 6] = [
-    ("Manual", None),
-    ("5 minutes", Some(5 * 60)),
-    ("15 minutes", Some(15 * 60)),
-    ("30 minutes", Some(30 * 60)),
-    ("1 hour", Some(3600)),
-    ("Daily", Some(24 * 3600)),
-];
 
 /// Paused music goes back to the clock after: (label, seconds; None = never).
 pub const PAUSED_HIDE: [(&str, Option<u32>); 5] = [("Never", None), ("10 s", Some(10)), ("30 s", Some(30)), ("1 min", Some(60)), ("5 min", Some(300))];
@@ -401,7 +320,7 @@ impl Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, follow_motion: true, clear: CLEAR, tuning: crate::glass::Tuning::USUAL, off: Vec::new(), redesigned: true, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, dock_h: 0, dock_len: 0, own_tiles: Vec::new(), pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, start_look: 0, overview: 0, glass: String::new(), liquid: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300, wall: Wallpaper::default() }
+        Prefs { order: ALL.to_vec(), hidden: Vec::new(), last: Page::Home, always_show: false, speed: 1, hover_ms: 300, open_mode: OPEN_HOVER, paused_hide: PAUSED_HIDE_DEFAULT, edge: Edge::Top, replace_flyouts: true, notes_large: false, lyrics: false, music_full: true, game_mode: true, classic: false, material: 0, pill: false, follow_motion: true, clear: CLEAR, tuning: crate::glass::Tuning::USUAL, off: Vec::new(), redesigned: true, bar: BAR_USUAL.to_vec(), bar_hides: false, dock_hides: false, their_hiding: Default::default(), dock_start: false, dock_h: 0, dock_len: 0, own_tiles: Vec::new(), pins: None, dock: Default::default(), peeks: true, middle_closes: true, eq: 0, nudges: Vec::new(), song_nudges: Vec::new(), keys_off: Vec::new(), weather: false, city: None, rates: false, screen_time: false, start_look: 0, overview: 0, glass: String::new(), liquid: String::new(), ai: vec![Who::Claude], ai_one: false, timer: 300 }
     }
 }
 
@@ -634,21 +553,6 @@ impl Prefs {
                 "shape" => prefs.pill = v.trim() == "pill",
                 "look" => prefs.classic = v.trim() == "classic",
                 "edge" => prefs.edge = Edge::from_key(v).unwrap_or_default(),
-                "wall_on" => prefs.wall.on = v.trim() == "1",
-                "wall_path" => prefs.wall.path = v.trim().to_string(),
-                "wall_fit" => prefs.wall.fit = choice(v, WALL_FITS.len(), 0),
-                "wall_lock" => prefs.wall.sync_lock = v.trim() != "0",
-                "wall_every" => prefs.wall.interval = choice(v, WALL_INTERVALS.len(), 3),
-                "wall_shuffle" => prefs.wall.shuffle = v.trim() == "1",
-                "wall_unlock" => prefs.wall.on_unlock = v.trim() == "1",
-                "wall_pause_covered" => prefs.wall.pause_covered = v.trim() != "0",
-                "wall_pause_saver" => prefs.wall.pause_saver = v.trim() != "0",
-                "wall_muted" => prefs.wall.muted = v.trim() != "0",
-                "wall_vol" => prefs.wall.volume = v.trim().parse().unwrap_or(25).min(100),
-                "wall_saver" => prefs.wall.saver = v.trim() == "1",
-                "wall_saver_wait" => prefs.wall.saver_wait = choice(v, SAVER_WAITS.len(), 2),
-                "wall_saver_lock" => prefs.wall.saver_lock = v.trim() != "0",
-                "wall_saver_clock" => prefs.wall.saver_clock = v.trim() != "0",
                 _ => {}
             }
         }
@@ -742,25 +646,8 @@ impl Prefs {
         let glass = if self.liquid.is_empty() { glass } else { format!("{glass}liquid={}\n", self.liquid) };
         let theirs = match self.their_hiding { crate::dock::Hides::Off => "", crate::dock::Hides::On => "taskbar_hides=on\n", crate::dock::Hides::Held => "taskbar_hides=held\n" };
         let own = if self.own_tiles.is_empty() { String::new() } else { format!("own_tiles={}\n", crate::tiles::text(&self.own_tiles)) };
-        let w = &self.wall;
-        let mut wall = String::new();
-        if w.on { wall.push_str("wall_on=1\n"); }
-        if !w.path.is_empty() { wall.push_str(&format!("wall_path={}\n", w.path.replace(['\r', '\n'], ""))); }
-        if w.fit != 0 { wall.push_str(&format!("wall_fit={}\n", w.fit)); }
-        if !w.sync_lock { wall.push_str("wall_lock=0\n"); }
-        if w.interval != 3 { wall.push_str(&format!("wall_every={}\n", w.interval)); }
-        if w.shuffle { wall.push_str("wall_shuffle=1\n"); }
-        if w.on_unlock { wall.push_str("wall_unlock=1\n"); }
-        if !w.pause_covered { wall.push_str("wall_pause_covered=0\n"); }
-        if !w.pause_saver { wall.push_str("wall_pause_saver=0\n"); }
-        if !w.muted { wall.push_str("wall_muted=0\n"); }
-        if w.volume != 25 { wall.push_str(&format!("wall_vol={}\n", w.volume)); }
-        if w.saver { wall.push_str("wall_saver=1\n"); }
-        if w.saver_wait != 2 { wall.push_str(&format!("wall_saver_wait={}\n", w.saver_wait)); }
-        if !w.saver_lock { wall.push_str("wall_saver_lock=0\n"); }
-        if !w.saver_clock { wall.push_str("wall_saver_clock=0\n"); }
         let size = [("dock_height", self.dock_h), ("dock_length", self.dock_len), ("start_look", self.start_look as u32), ("overview", self.overview as u32)].iter().filter(|v| v.1 > 0).map(|v| format!("{}={}\n", v.0, v.1)).collect::<String>();
-        text + &looks + &glass + &pins + theirs + &size + &own + &wall + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides"), (self.dock_start, "dock_start"), (self.weather, "weather"), (self.rates, "rates"), (self.screen_time, "screen_time")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
+        text + &looks + &glass + &pins + theirs + &size + &own + &[(self.bar_hides, "bar_hides"), (self.dock_hides, "dock_hides"), (self.dock_start, "dock_start"), (self.weather, "weather"), (self.rates, "rates"), (self.screen_time, "screen_time")].iter().filter(|o| o.0).map(|o| format!("{}=1\n", o.1)).collect::<String>()
     }
 
     /// Resting the pointer on the notch opens it (Hover or Both).

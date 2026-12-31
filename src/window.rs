@@ -141,15 +141,10 @@ pub(crate) unsafe fn app_covers_screen(notch: HWND) -> Cover {
     if fg.is_invalid() || fg == notch || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
         return Cover::None;
     }
-    let mut fg_pid = 0u32;
-    GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-    if fg_pid == std::process::id() {
-        return Cover::None;
-    }
     let mut class = [0u16; 64];
     let len = GetClassNameW(fg, &mut class).max(0) as usize;
     let class = String::from_utf16_lossy(&class[..len]);
-    if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "OpenNotchLiveWallpaper") {
+    if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
         return Cover::None;
     }
     let monitor = MonitorFromWindow(notch, MONITOR_DEFAULTTOPRIMARY);
@@ -226,8 +221,6 @@ pub(crate) fn run() -> Result<()> {
             banner::restore();
             osd::restore();
             winstart::restore();
-            wallpaper::restore_system();
-            screensaver::restore_system();
         }));
 
         // The notch's soft shadow lives in its own window just below it, which lets every
@@ -254,21 +247,6 @@ pub(crate) fn run() -> Result<()> {
 
         let app = App::new(hwnd, shadow)?;
         APP.with(|a| *a.borrow_mut() = Some(app));
-        // Apply Windows screensaver timing/registration and wallpaper settings *before* showing
-        // the OpenNotch UI so the desktop, lock screen, and screensaver are ready first.
-        with_app(|app| {
-            if app.prefs.wall.saver {
-                if let Err(e) = screensaver::apply_system(&app.prefs.wall) {
-                    app.wallpaper.error = Some(e);
-                }
-            } else {
-                screensaver::restore_system();
-            }
-            if app.prefs.wall.on {
-                let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(hwnd, windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION);
-            }
-            app.wallpaper.boot(hwnd, &app.prefs.wall);
-        });
         with_app(|app| {
             app.position_window();
             app.refresh_display_info();
@@ -1021,36 +999,6 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 with_app(|app| app.on_mirror());
                 LRESULT(0)
             }
-            wallpaper::WM_WALLPAPER => {
-                with_app(|app| {
-                    let changed = app.wallpaper.drain(hwnd, &mut app.prefs.wall);
-                    app.wallpaper.refresh_system_flags();
-                    if changed {
-                        app.prefs.save();
-                        if app.prefs.wall.on {
-                            let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(hwnd, windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION);
-                        }
-                    }
-                    if app.prefs_view.as_ref().is_some_and(|v| v.on_wallpaper()) {
-                        app.wallpaper.ensure_preview(hwnd);
-                    }
-                    app.prefs_changed();
-                });
-                LRESULT(0)
-            }
-            WM_TIMER if wparam.0 == wallpaper::WALLPAPER_TIMER => {
-                with_app(|app| {
-                    // Defer automatic slideshow advance while a full-screen game/video is active.
-                    if !(app.prefs.game_mode && app.fullscreen) {
-                        app.wallpaper.step(hwnd, &app.prefs.wall, 1);
-                        if app.prefs_view.as_ref().is_some_and(|v| v.on_wallpaper()) {
-                            app.wallpaper.ensure_preview(hwnd);
-                        }
-                        app.prefs_changed();
-                    }
-                });
-                LRESULT(0)
-            }
             layouts::WM_LAYOUT => {
                 with_app(|app| app.layout_done(wparam.0, lparam.0 as usize));
                 LRESULT(0)
@@ -1128,10 +1076,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             WM_POWERBROADCAST => {
                 match wparam.0 as u32 {
                     PBT_APMSUSPEND => with_app(|app| app.usage_shut(usage::ASLEEP, true)),
-                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => with_app(|app| {
-                        app.usage_shut(usage::ASLEEP, false);
-                        app.wallpaper.restart_live(hwnd, &app.prefs.wall);
-                    }),
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => with_app(|app| app.usage_shut(usage::ASLEEP, false)),
                     _ => None,
                 };
                 if let Some(dark) = usage::went_dark(wparam, lparam) {
@@ -1164,15 +1109,8 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
             WM_WTSSESSION_CHANGE => {
                 match wparam.0 as u32 {
-                    WTS_SESSION_LOCK | WTS_SESSION_LOGOFF | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => with_app(|app| {
-                        app.usage_shut(usage::LOCKED, true);
-                        app.wallpaper.on_lock(&app.prefs.wall);
-                    }),
-                    WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => with_app(|app| {
-                        app.usage_shut(usage::LOCKED, false);
-                        app.wallpaper.on_unlock(hwnd, &app.prefs.wall);
-                        app.prefs_changed();
-                    }),
+                    WTS_SESSION_LOCK | WTS_SESSION_LOGOFF | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => with_app(|app| app.usage_shut(usage::LOCKED, true)),
+                    WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => with_app(|app| app.usage_shut(usage::LOCKED, false)),
                     _ => None,
                 };
                 LRESULT(0)
@@ -1227,7 +1165,6 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     app.place_bar(false);
                     app.position_window();
                     app.refresh_display_info();
-                    app.wallpaper.on_display_change();
                     let _ = app.render();
                 });
                 LRESULT(0)
@@ -1235,12 +1172,7 @@ pub(crate) extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
             // Windows is closing: this may be all we hear.
             WM_ENDSESSION if wparam.0 != 0 => {
-                with_app(|app| {
-                    app.wallpaper.stop_live();
-                    wallpaper::restore_system();
-                    screensaver::restore_system();
-                    app.save_rest();
-                });
+                with_app(|app| app.save_rest());
                 LRESULT(0)
             }
 

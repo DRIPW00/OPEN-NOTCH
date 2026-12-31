@@ -59,7 +59,7 @@ static THEIRS: AtomicBool = AtomicBool::new(false);
 
 pub const SHORTCUT: usize = 10;
 /// The shortcuts (shortcuts.rs says what they do): a key with the Windows key, and Alt or not.
-const COMBOS: [(VIRTUAL_KEY, bool); 7] = [(VK_SPACE, true), (VK_T, true), (VK_C, true), (VK_P, true), (VK_M, true), (VK_V, false), (VK_L, true)];
+const COMBOS: [(VIRTUAL_KEY, bool); 6] = [(VK_SPACE, true), (VK_T, true), (VK_C, true), (VK_P, true), (VK_M, true), (VK_V, false)];
 /// Which of them we take, bit by bit.
 static SHORTCUTS: AtomicU32 = AtomicU32::new(0);
 
