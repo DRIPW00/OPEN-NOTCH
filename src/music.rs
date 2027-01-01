@@ -56,6 +56,16 @@ pub(crate) fn format_time(secs: f64) -> String {
     }
 }
 
+/// The lyric currently active on the closed notch, with its timing context for karaoke sweep
+/// and smooth scrolling.
+pub(crate) struct ClosedLyric<'a> {
+    pub line: &'a lyrics::Line,
+    pub prev: Option<&'a lyrics::Line>,
+    pub next_start: Option<f64>,
+    pub position: f64,
+    pub up_for: f64,
+}
+
 impl App {
 
     pub(crate) fn current(&self) -> Option<&Session> {
@@ -308,15 +318,29 @@ impl App {
         session.position_now() + self.prefs.lyrics_shift(session)
     }
 
-    /// The lyric being sung now, for the closed notch: its words, and how long it has been up
-    /// (s, by the song, so the music timer's own redraws are enough to animate it).
-    pub(crate) fn lyric_now(&self) -> Option<(f64, &str)> {
+    /// Closed-notch karaoke mode is active (Modern look + Settings > Music > Closed notch karaoke).
+    pub(crate) fn closed_karaoke(&self) -> bool {
+        self.fancy() && self.prefs.has(Part::Karaoke)
+    }
+
+    /// The lyric being sung now, for the closed notch: its line, timing context, and how long it
+    /// has been up (s, by the song, so the music timer's own redraws are enough to animate it).
+    pub(crate) fn closed_lyric(&self) -> Option<ClosedLyric<'_>> {
         let session = self.current().filter(|s| s.status == Status::Playing)?;
         let lines = self.lyric_lines()?;
         let position = self.lyrics_position(session);
         let i = lyrics::line_at(lines, position)?;
-        let words = lines[i].text.trim();
-        (!words.is_empty()).then_some((position - lines[i].start, words))
+        let line = &lines[i];
+        if line.is_break() {
+            if !self.closed_karaoke() {
+                return None;
+            }
+        } else if line.text.trim().is_empty() && line.words.is_empty() {
+            return None;
+        }
+        let prev = i.checked_sub(1).map(|p| &lines[p]).filter(|l| !l.is_break() && (!l.text.trim().is_empty() || !l.words.is_empty()));
+        let next_start = lines.get(i + 1).map(|n| n.start);
+        Some(ClosedLyric { line, prev, next_start, position, up_for: position - line.start })
     }
 
     /// The current song's timed lines, when there are any.
@@ -338,6 +362,22 @@ impl App {
             && self.current().is_some_and(|s| s.status == Status::Playing)
     }
 
+    /// The closed notch is showing a playing song that has synced lyrics.
+    pub(crate) fn closed_lyrics_live(&self) -> bool {
+        !self.hovered
+            && self.fancy()
+            && self.music
+            && !self.ai_shown_closed()
+            && !self.prefs.edge.sideways()
+            && self.lyric_lines().is_some()
+            && self.current().is_some_and(|s| s.status == Status::Playing)
+    }
+
+    /// Closed-notch karaoke active: tick at 64 fps for smooth word glow, lift, and horizontal scroll.
+    pub(crate) fn closed_karaoke_fast(&self) -> bool {
+        self.closed_lyrics_live() && self.closed_karaoke()
+    }
+
     /// Lyrics came or went: the Music page's height changes if it's open.
     unsafe fn resize_music(&mut self) {
         if self.hovered && self.page_kind() == Page::Music {
@@ -345,6 +385,7 @@ impl App {
         } else if !self.hovered {
             self.set_expanded(false); // the closed notch widens for the lyrics
         }
+        self.update_ticker();
         self.redraw();
     }
 
@@ -400,8 +441,8 @@ impl App {
             _ => true,
         };
         // Nor has a closed notch without the waveform, unless there's a line being sung.
-        let still = still || !self.hovered && !self.prefs.has(Part::Wave) && !self.lyrics_live();
-        let ms = if !playing || still { 0 } else if self.lyrics_live() { LYRICS_TICK_MS } else { WAVE_TICK_MS };
+        let still = still || !self.hovered && !self.prefs.has(Part::Wave) && !self.closed_lyrics_live();
+        let ms = if !playing || still { 0 } else if self.lyrics_live() || self.closed_karaoke_fast() { LYRICS_TICK_MS } else { WAVE_TICK_MS };
         if ms != self.tick_ms {
             self.tick_ms = ms;
             if ms == 0 {

@@ -212,7 +212,7 @@ pub const BAR_ITEMS: [(BarItem, &str, &str); 9] = [
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
     Notes, Song, Brightness, Caps, Battery, Device, Download, Limits,
-    Colours, Shadow, Wave, Dots, Chip, ClaudeBar, CodexBar, CopilotBar, AntigravityBar, Calendar, Facts,
+    Colours, Shadow, Wave, Karaoke, Dots, Chip, ClaudeBar, CodexBar, CopilotBar, AntigravityBar, Calendar, Facts,
     Mixer, Mic, Awake, Dark, Lock, ScreenOff, Shot, Desktop, GrabText, GrabColour, Mirror, Layouts,
     Bar, Dock, Start, Tidy, Often, Previews, Strips, Tiles, Fill, Wall, Overview,
     Forecast, Drives,
@@ -220,7 +220,7 @@ pub enum Part {
 }
 
 /// (part, name in the file, whether Classic has it as well, label, note).
-pub const PARTS: [(Part, &str, bool, &str, &str); 45] = [
+pub const PARTS: [(Part, &str, bool, &str, &str); 46] = [
     (Part::Notes, "notes", false, "Notifications", ""),
     (Part::Song, "song", false, "Announce new tracks", "Shows the cover, title and artist. Not available in the top bar."),
     (Part::Brightness, "brightness", false, "Brightness", ""),
@@ -232,6 +232,7 @@ pub const PARTS: [(Part, &str, bool, &str, &str); 45] = [
     (Part::Colours, "colours", false, "Album art colours", "Applies the colours of the cover to OpenNotch."),
     (Part::Shadow, "shadow", false, "Shadows", ""),
     (Part::Wave, "wave", false, "Waveform", ""),
+    (Part::Karaoke, "karaoke", false, "Karaoke mode", "Word-by-word glow, highlighting and smooth scroll."),
     (Part::Dots, "dots", false, "Camera and microphone indicators", "Shown while an app uses the camera or the microphone."),
     (Part::Chip, "chip", false, "Running timer", "Shown next to the clock or the current track."),
     (Part::ClaudeBar, "claude_bar", false, "Claude", ""),

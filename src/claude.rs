@@ -595,7 +595,10 @@ pub(crate) fn https_bytes(method: &str, host: &str, path: &str, headers: &str, b
         if session.is_null() {
             return None;
         }
-        let _ = WinHttpSetTimeouts(session, 10_000, 10_000, 10_000, 15_000);
+        let _ = WinHttpSetTimeouts(session, 10_000, 10_000, 10_000, 25_000);
+        // Transparent gzip/deflate decompression (shrinks LRCLIB YAML JSON by ~5–8×).
+        let flags: u32 = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+        let _ = WinHttpSetOption(Some(session), WINHTTP_OPTION_DECOMPRESSION, Some(&flags.to_ne_bytes()));
         let result = (|| {
             let connect = WinHttpConnect(session, &HSTRING::from(host), 443, 0);
             if connect.is_null() {

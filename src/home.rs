@@ -375,13 +375,18 @@ impl App {
             return; // the notch is mid-animation and too narrow for text
         }
         let fonts = &self.gfx.fonts;
-        if let (true, Some((up_for, words))) = (self.fancy(), self.lyric_now()) {
+        if let (true, Some(current)) = (self.fancy(), self.closed_lyric()) {
+            if self.closed_karaoke() {
+                self.draw_closed_lyric(t, brush, session, &current, text_left, text_right, h, alpha);
+                return;
+            }
             // The line being sung, rising into place as it changes.
-            let p = 1.0 - (1.0 - (up_for / 0.3).clamp(0.0, 1.0) as f32).powi(3);
+            let p = 1.0 - (1.0 - (current.up_for / 0.3).clamp(0.0, 1.0) as f32).powi(3);
             self.brush.SetColor(&rgb(0xFFFFFF, 1.0));
             self.brush.SetOpacity(alpha * p);
             let dy = (1.0 - p) * 10.0 * s;
-            self.gfx.text(t, words, &fonts.closed_song, rect(text_left, dy, text_right, h + dy), brush);
+            let words = lyrics_view::closed_text(current.line);
+            self.gfx.text(t, words.trim(), &fonts.closed_song, rect(text_left, dy, text_right, h + dy), brush);
             return;
         }
         let song = |title: &str, artist: &str, dy: f32, alpha: f32| {
